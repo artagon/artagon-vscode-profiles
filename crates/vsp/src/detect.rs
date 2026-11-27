@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::model::{DetectMatchMode, DetectRule, WorkspaceCatalog};
+use crate::types::SafeRelPath;
 
 /// Directories pruned during `glob` file searches.
 const GLOB_PRUNE_DIRS: &[&str] = &[".git", "node_modules", "target", "build", ".venv", ".cache"];
@@ -291,35 +292,50 @@ impl WorkspaceTreeCache {
         if rel.is_empty() {
             return Ok(false);
         }
-        if !rel.contains('/') && !rel.contains('\\') {
+        let safe_rel = SafeRelPath::try_new(rel)
+            .map_err(|err| VspError::SafetyRefusal(format!("detect: {err}")))?;
+        let rel_str = safe_rel.as_str();
+        if !rel_str.contains('/') {
             if let Some(entries) = self.read_dir_sorted(ws_root)? {
-                return Ok(match entries.iter().find(|e| e.name == rel) {
+                return Ok(match entries.iter().find(|e| e.name == rel_str) {
                     Some(e) if e.is_file => true,
-                    Some(e) if e.is_symlink => ws_root.join(rel).is_file(),
+                    Some(e) if e.is_symlink => ws_root.join(safe_rel.as_path()).is_file(),
                     _ => false,
                 });
             }
             return Ok(false);
         }
-        Ok(ws_root.join(rel).is_file())
+        Ok(ws_root.join(safe_rel.as_path()).is_file())
     }
 
     fn exists_in_workspace(&mut self, ws_root: &Path, rel: &str) -> VspResult<bool> {
         if rel.is_empty() {
             return Ok(false);
         }
-        if !rel.contains('/') && !rel.contains('\\') {
+        let safe_rel = SafeRelPath::try_new(rel)
+            .map_err(|err| VspError::SafetyRefusal(format!("detect: {err}")))?;
+        let rel_str = safe_rel.as_str();
+        if !rel_str.contains('/') {
             if let Some(entries) = self.read_dir_sorted(ws_root)? {
-                return Ok(match entries.iter().find(|e| e.name == rel) {
-                    Some(e) if e.is_symlink => ws_root.join(rel).exists(),
+                return Ok(match entries.iter().find(|e| e.name == rel_str) {
+                    Some(e) if e.is_symlink => ws_root.join(safe_rel.as_path()).exists(),
                     Some(_) => true,
                     None => false,
                 });
             }
             return Ok(false);
         }
-        Ok(ws_root.join(rel).exists())
+        Ok(ws_root.join(safe_rel.as_path()).exists())
     }
+}
+
+fn resolve_detect_search_dir(ws_root: &Path, dir: &str) -> VspResult<PathBuf> {
+    if dir == "." {
+        return Ok(ws_root.to_path_buf());
+    }
+    let safe_dir = SafeRelPath::try_new(dir)
+        .map_err(|err| VspError::SafetyRefusal(format!("detect: {err}")))?;
+    Ok(ws_root.join(safe_dir.as_path()))
 }
 
 #[cfg(test)]
@@ -383,11 +399,7 @@ fn eval_rule_with_cache(
             if pattern.is_empty() {
                 return Ok(None);
             }
-            let search_dir = if dir == "." {
-                ws_root.to_path_buf()
-            } else {
-                ws_root.join(dir)
-            };
+            let search_dir = resolve_detect_search_dir(ws_root, dir)?;
             if !search_dir.is_dir() {
                 return Ok(None);
             }
@@ -436,11 +448,7 @@ fn eval_rule_with_cache(
             if pattern.is_empty() {
                 return Ok(None);
             }
-            let search_base = if search_dir == "." {
-                ws_root.to_path_buf()
-            } else {
-                ws_root.join(search_dir)
-            };
+            let search_base = resolve_detect_search_dir(ws_root, search_dir)?;
             if !search_base.is_dir() {
                 return Ok(None);
             }

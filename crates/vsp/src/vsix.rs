@@ -3,7 +3,6 @@
 //! cache verification, and `--repair-pins`.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -13,15 +12,18 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::exit_codes::{VspError, VspResult};
+use crate::marketplace::{post_extension_query, ExtensionQueryRequest};
 use crate::model::{ExtensionPin, PinsLoadState, WorkspaceCatalog};
-use crate::policy::{check_vsix_url, is_valid_sha256_hex};
-use crate::provenance::resolve_xdg_cache_home;
 use crate::schema_loader::{
     embedded_snapshot_files, LockEntryStatus, LockfileManifest, EMBEDDED_ROOT_LABEL,
+};
+use crate::settings::RuntimeSettings;
+use crate::types::{
+    redact_url_userinfo, ExtensionId, MarketplaceVsixUrl, SemverVersion, Sha256Hex, TargetPlatform,
+    VsixDownloadUrl,
 };
 use crate::vscode::InstalledExtension;
 
@@ -80,24 +82,13 @@ pub fn catalog_is_embedded(catalog: &WorkspaceCatalog) -> bool {
 /// Returns the trimmed path from `ARTAGON_VSCODE_PINS_FILE` when set and non-empty.
 #[must_use]
 pub fn pins_file_override_path() -> Option<PathBuf> {
-    env::var("ARTAGON_VSCODE_PINS_FILE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    RuntimeSettings::from_env().pins_file_override
 }
 
 /// Returns the Marketplace/lockfile target platform key for the running host.
 #[must_use]
 pub fn current_lock_platform() -> &'static str {
-    match (env::consts::OS, env::consts::ARCH) {
-        ("macos", "aarch64") => "darwin-arm64",
-        ("macos", "x86_64") => "darwin-x64",
-        ("linux", "x86_64") => "linux-x64",
-        ("linux", "aarch64") => "linux-arm64",
-        ("windows", "x86_64") => "win32-x64",
-        _ => "universal",
-    }
+    TargetPlatform::current().as_str()
 }
 
 /// Builds a shared `ureq::Agent` configured for VSIX artifact downloads with manual
@@ -212,33 +203,28 @@ pub struct MarketplaceVersionInfo {
 /// Resolves the XDG VSIX cache directory (`VSCODE_VSIX_CACHE_DIR` or `${XDG_CACHE_HOME:-~/.cache}/vsp/vsix`).
 #[must_use]
 pub fn resolve_vsix_cache_dir(override_dir: Option<&Path>) -> PathBuf {
-    if let Some(dir) = override_dir {
-        return dir.to_path_buf();
-    }
-    if let Ok(env_dir) = env::var("VSCODE_VSIX_CACHE_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    resolve_xdg_cache_home().join("vsp/vsix")
+    RuntimeSettings::from_env().effective_vsix_cache_dir(override_dir)
 }
 
 /// Returns `true` when `ARTAGON_VSCODE_ALLOW_TEST_PIN_URL=1` enables local test URLs.
 #[must_use]
 pub fn allow_test_pin_urls() -> bool {
-    env::var("ARTAGON_VSCODE_ALLOW_TEST_PIN_URL")
-        .ok()
-        .as_deref()
-        == Some("1")
+    RuntimeSettings::from_env().allow_test_pin_urls
 }
 
 /// Returns `true` when explicit unlocked bypass is active via CLI flag or env hook.
 #[must_use]
 pub fn unlocked_bypass_active(cli_allow_unlocked: bool) -> bool {
-    cli_allow_unlocked
-        || env::var("ARTAGON_VSCODE_ALLOW_UNLOCKED").ok().as_deref() == Some("1")
-        || env::var("ARTAGON_VSCODE_BYPASS_PINS").ok().as_deref() == Some("1")
+    RuntimeSettings::from_env().unlocked_bypass_active(cli_allow_unlocked)
+}
+
+fn parse_download_url(url: &str, allow_test_urls: bool) -> VspResult<VsixDownloadUrl> {
+    let parsed = if allow_test_urls {
+        VsixDownloadUrl::parse(url, true)
+    } else {
+        MarketplaceVsixUrl::parse(url).map(VsixDownloadUrl::from)
+    };
+    parsed.map_err(|err| VspError::SafetyRefusal(format!("vsix: {err}")))
 }
 
 /// Validates a VSIX download URL against the strict Marketplace HTTPS allowlist:
@@ -246,17 +232,18 @@ pub fn unlocked_bypass_active(cli_allow_unlocked: bool) -> bool {
 /// - `https://*.gallerycdn.vsassets.io/...`
 /// - `https://*.gallery.vsassets.io/...`
 ///
-/// This is the same [`check_vsix_url`] validator that catalog validation uses. It rejects
-/// HTTP downgrades, userinfo (`@`), and off-host URLs with [`VspError::SafetyRefusal`]
-/// (exit `5`). When `allow_test_urls` is `true`, it also permits `http://` with a host that
-/// is exactly `localhost`, `127.0.0.1`, or `[::1]`, and `file://`, for offline fixtures.
+/// Uses [`MarketplaceVsixUrl`] (strict mode) and [`VsixDownloadUrl`] (test mode), matching
+/// [`crate::policy::check_vsix_url`] while redacting any authority userinfo before formatting
+/// diagnostics. Rejects HTTP downgrades, userinfo (`@`), and off-host URLs with
+/// [`VspError::SafetyRefusal`] (exit `5`). When `allow_test_urls` is `true`, it also permits
+/// `http://` with a host that is exactly `localhost`, `127.0.0.1`, or `[::1]`, and hostless
+/// `file://`, for offline fixtures.
 ///
 /// # Errors
 ///
 /// Returns [`VspError::SafetyRefusal`] (exit `5`) if the URL fails scheme or host validation.
 pub fn validate_vsix_url(url: &str, allow_test_urls: bool) -> VspResult<()> {
-    check_vsix_url(url, allow_test_urls)
-        .map_err(|reason| VspError::SafetyRefusal(format!("vsix: {reason}")))
+    parse_download_url(url, allow_test_urls).map(|_| ())
 }
 
 /// Unified fail-closed loader for the 4-tier `vsp.lock.json` lockfile shared by `vsix.rs`,
@@ -323,21 +310,23 @@ pub fn load_combined_pin_index(
     catalog: &WorkspaceCatalog,
     allow_unlocked: bool,
 ) -> VspResult<(BTreeMap<String, LockPinEntry>, bool, bool)> {
-    load_combined_pin_index_internal(catalog, allow_unlocked, true)
+    let settings = RuntimeSettings::from_env();
+    load_combined_pin_index_with_settings(catalog, allow_unlocked, true, &settings)
 }
 
-fn load_combined_pin_index_internal(
+fn load_combined_pin_index_with_settings(
     catalog: &WorkspaceCatalog,
     allow_unlocked: bool,
     emit_override_warning: bool,
+    settings: &RuntimeSettings,
 ) -> VspResult<(BTreeMap<String, LockPinEntry>, bool, bool)> {
-    let bypass = unlocked_bypass_active(allow_unlocked);
+    let bypass = settings.unlocked_bypass_active(allow_unlocked);
     let mut entries: BTreeMap<String, LockPinEntry> = BTreeMap::new();
     let mut pin_required = false;
-    let override_path = pins_file_override_path();
+    let override_path = settings.pins_file_override.as_deref();
 
     // 1. Authoritative 4-tier `vsp.lock.json` entries (unless explicitly overridden by ARTAGON_VSCODE_PINS_FILE).
-    if let Some(ref path) = override_path {
+    if let Some(path) = override_path {
         if emit_override_warning {
             eprintln!(
                 "vsix: WARNING: ARTAGON_VSCODE_PINS_FILE={} overrides catalog vsp.lock.json; supply-chain lock verification is overridden",
@@ -608,25 +597,19 @@ pub fn fetch_and_verify_vsix_with_agent(
     allow_test_urls: bool,
     agent: &ureq::Agent,
 ) -> VspResult<PathBuf> {
-    let id_lc = pin.id.to_ascii_lowercase();
-    if !is_valid_extension_id_syntax(&id_lc) {
-        return Err(VspError::SafetyRefusal(format!(
-            "vsix: invalid extension id '{}'",
-            pin.id
-        )));
-    }
-    let expected = pin.sha256.to_ascii_lowercase();
-    if !is_valid_sha256_hex(&expected) {
-        return Err(VspError::SafetyRefusal(format!(
+    let ext_id = ExtensionId::try_new(&pin.id)
+        .map_err(|_| VspError::SafetyRefusal(format!("vsix: invalid extension id '{}'", pin.id)))?;
+    let expected = Sha256Hex::parse_normalized(&pin.sha256).map_err(|_| {
+        VspError::SafetyRefusal(format!(
             "vsix: invalid expected sha256 for '{}': '{}'",
             pin.id, pin.sha256
-        )));
-    }
-    validate_vsix_url(&pin.vsix_url, allow_test_urls)?;
+        ))
+    })?;
+    let download_url = parse_download_url(&pin.vsix_url, allow_test_urls)?;
 
     ensure_private_cache_dir(cache_dir)?;
 
-    let final_cache_path = cache_dir.join(format!("{id_lc}-{expected}.vsix"));
+    let final_cache_path = cache_dir.join(format!("{ext_id}-{expected}.vsix"));
 
     // Direct streaming cache-hit SHA-256 verification on the open read-only file handle
     // (avoids staging copy + fsync + rename back over itself on cache hits).
@@ -656,7 +639,7 @@ pub fn fetch_and_verify_vsix_with_agent(
     let stage = make_staging_path(cache_dir, "dl");
     let download_result = stream_verified_download(
         agent,
-        &pin.vsix_url,
+        download_url,
         &expected,
         &stage,
         allow_test_urls,
@@ -710,17 +693,18 @@ fn ensure_private_cache_dir(cache_dir: &Path) -> VspResult<()> {
 
 fn stream_verified_download(
     agent: &ureq::Agent,
-    initial_url: &str,
-    expected_sha256: &str,
+    initial_url: VsixDownloadUrl,
+    expected_sha256: &Sha256Hex,
     stage_path: &Path,
     allow_test_urls: bool,
     ext_id: &str,
 ) -> VspResult<()> {
     let (actual, final_url) =
         download_to_stage_file(agent, initial_url, stage_path, allow_test_urls, ext_id)?;
-    if actual != expected_sha256 {
+    if actual != *expected_sha256 {
+        let safe_url = redact_url_userinfo(final_url.as_str());
         return Err(VspError::SafetyRefusal(format!(
-            "vsix: sha256 mismatch for '{ext_id}' (expected {expected_sha256}, got {actual}, url {final_url})"
+            "vsix: sha256 mismatch for '{ext_id}' (expected {expected_sha256}, got {actual}, url {safe_url})"
         )));
     }
     Ok(())
@@ -730,13 +714,13 @@ fn stream_verified_download(
 /// and returns `(sha256_hex, final_url)`.
 fn download_to_stage_file(
     agent: &ureq::Agent,
-    initial_url: &str,
+    initial_url: VsixDownloadUrl,
     stage_path: &Path,
     allow_test_urls: bool,
     ext_id: &str,
-) -> VspResult<(String, String)> {
+) -> VspResult<(Sha256Hex, VsixDownloadUrl)> {
     if allow_test_urls {
-        if let Some(file_path) = initial_url.strip_prefix("file://") {
+        if let Some(file_path) = initial_url.file_path_str() {
             let mut src = File::open(file_path).map_err(|err| {
                 VspError::Operational(format!(
                     "vsix: failed to open file:// fixture '{file_path}' for '{ext_id}': {err}"
@@ -754,18 +738,57 @@ fn download_to_stage_file(
             dst.sync_all().map_err(|err| {
                 VspError::Operational(format!("vsix: sync error for '{ext_id}': {err}"))
             })?;
-            return Ok((actual, initial_url.to_string()));
+            return Ok((actual, initial_url));
         }
     }
 
-    let mut current_url = initial_url.to_string();
+    fetch_vsix_following_validated_redirects(
+        agent,
+        initial_url,
+        allow_test_urls,
+        ext_id,
+        |reader| {
+            let mut dst = create_private_file(stage_path).map_err(|err| {
+                VspError::Operational(format!(
+                    "vsix: failed to create staging file {}: {err}",
+                    stage_path.display()
+                ))
+            })?;
+            let actual = copy_and_sha256(reader, &mut dst, MAX_VSIX_BYTES).map_err(|err| {
+                VspError::Operational(format!("vsix: stream read failed for '{ext_id}': {err}"))
+            })?;
+            dst.sync_all().map_err(|err| {
+                VspError::Operational(format!("vsix: failed syncing staging file: {err}"))
+            })?;
+            Ok(actual)
+        },
+    )
+}
+
+/// Fetches a validated [`VsixDownloadUrl`], following up to [`MAX_REDIRECT_HOPS`] 3xx redirects
+/// while keeping each hop on a parsed [`url::Url`] and re-validating every hop against the
+/// strict Marketplace allowlist (never permitting redirects to `file://`).
+fn fetch_vsix_following_validated_redirects<T, F>(
+    agent: &ureq::Agent,
+    initial_url: VsixDownloadUrl,
+    allow_test_urls: bool,
+    ext_id: &str,
+    mut handle_body: F,
+) -> VspResult<(T, VsixDownloadUrl)>
+where
+    F: FnMut(&mut dyn Read) -> VspResult<T>,
+{
+    let mut current_url = initial_url;
     for hop in 0..=MAX_REDIRECT_HOPS {
-        validate_vsix_url(&current_url, allow_test_urls)?;
-        let resp = agent.get(&current_url).call().map_err(|err| {
-            VspError::Operational(format!(
-                "vsix: HTTP fetch failed for '{ext_id}' ({current_url}): {err}"
-            ))
-        })?;
+        let resp = agent
+            .get(current_url.as_url().as_str())
+            .call()
+            .map_err(|err| {
+                let safe_url = redact_url_userinfo(current_url.as_str());
+                VspError::Operational(format!(
+                    "vsix: HTTP fetch failed for '{ext_id}' ({safe_url}): {err}"
+                ))
+            })?;
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECT_HOPS {
@@ -782,35 +805,20 @@ fn download_to_stage_file(
                         "vsix: redirect {status} missing Location header for '{ext_id}'"
                     ))
                 })?;
-            let next_url = resolve_redirect_url(&current_url, loc)?;
-            validate_vsix_url(&next_url, allow_test_urls).map_err(|err| {
-                VspError::SafetyRefusal(format!(
-                    "vsix: rejected redirect hop for '{ext_id}' -> {next_url}: {err}"
-                ))
-            })?;
-            current_url = next_url;
+            current_url =
+                resolve_and_validate_redirect_hop(&current_url, loc, allow_test_urls, ext_id)?;
             continue;
         }
         if status != 200 {
+            let safe_url = redact_url_userinfo(current_url.as_str());
             return Err(VspError::Operational(format!(
-                "vsix: HTTP {status} downloading '{ext_id}' from {current_url}"
+                "vsix: HTTP {status} downloading '{ext_id}' from {safe_url}"
             )));
         }
 
         let mut reader = resp.into_body().into_reader();
-        let mut dst = create_private_file(stage_path).map_err(|err| {
-            VspError::Operational(format!(
-                "vsix: failed to create staging file {}: {err}",
-                stage_path.display()
-            ))
-        })?;
-        let actual = copy_and_sha256(&mut reader, &mut dst, MAX_VSIX_BYTES).map_err(|err| {
-            VspError::Operational(format!("vsix: stream read failed for '{ext_id}': {err}"))
-        })?;
-        dst.sync_all().map_err(|err| {
-            VspError::Operational(format!("vsix: failed syncing staging file: {err}"))
-        })?;
-        return Ok((actual, current_url));
+        let output = handle_body(&mut reader)?;
+        return Ok((output, current_url));
     }
 
     Err(VspError::SafetyRefusal(format!(
@@ -818,20 +826,51 @@ fn download_to_stage_file(
     )))
 }
 
-/// Resolves an HTTP `Location` header against the current URL with [`url::Url::join`]
-/// (RFC 3986 reference resolution). The caller validates the result with
-/// [`validate_vsix_url`] before it follows the redirect.
-fn resolve_redirect_url(base: &str, location: &str) -> VspResult<String> {
+/// Resolves an HTTP `Location` header against the current parsed [`url::Url`] with
+/// [`url::Url::join`] (RFC 3986 reference resolution), rejecting raw control characters,
+/// whitespace, or backslashes before WHATWG normalization can alter them.
+fn resolve_redirect_url(base: &url::Url, location: &str) -> VspResult<url::Url> {
     let reject = |detail: String| {
+        let safe_loc = redact_url_userinfo(location);
+        let safe_base = redact_url_userinfo(base.as_str());
         VspError::SafetyRefusal(format!(
-            "vsix: cannot resolve redirect '{location}' against '{base}': {detail}"
+            "vsix: cannot resolve redirect '{safe_loc}' against '{safe_base}': {detail}"
         ))
     };
-    let base_url = url::Url::parse(base).map_err(|err| reject(err.to_string()))?;
-    let next = base_url
-        .join(location)
-        .map_err(|err| reject(err.to_string()))?;
-    Ok(next.into())
+    if location
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(reject(
+            "rejected redirect location with whitespace, control character, or backslash"
+                .to_string(),
+        ));
+    }
+    base.join(location).map_err(|err| reject(err.to_string()))
+}
+
+/// Resolves a redirect hop on a parsed [`url::Url`] and re-validates it against the strict
+/// Marketplace allowlist (refusing `file://` targets even when test URLs are enabled).
+fn resolve_and_validate_redirect_hop(
+    current: &VsixDownloadUrl,
+    location: &str,
+    allow_test_urls: bool,
+    ext_id: &str,
+) -> VspResult<VsixDownloadUrl> {
+    let next_url = resolve_redirect_url(current.as_url(), location)?;
+    let validated = parse_download_url(next_url.as_str(), allow_test_urls).map_err(|err| {
+        let safe_next = redact_url_userinfo(next_url.as_str());
+        VspError::SafetyRefusal(format!(
+            "vsix: rejected redirect hop for '{ext_id}' -> {safe_next}: {err}"
+        ))
+    })?;
+    if validated.is_file_scheme() {
+        let safe_next = redact_url_userinfo(validated.as_str());
+        return Err(VspError::SafetyRefusal(format!(
+            "vsix: rejected redirect hop to file:// for '{ext_id}' -> {safe_next}"
+        )));
+    }
+    Ok(validated)
 }
 
 /// Resolves and verifies a batch of extension IDs concurrently across at most
@@ -856,14 +895,15 @@ pub fn resolve_and_verify_batch(
     ext_ids: &[String],
     opts: &VsixVerifyOptions,
 ) -> VspResult<ResolvedInstallTargets> {
-    let bypass = unlocked_bypass_active(opts.allow_unlocked);
-    let pins_file_override = pins_file_override_path().is_some();
+    let settings = RuntimeSettings::from_env();
+    let bypass = settings.unlocked_bypass_active(opts.allow_unlocked);
+    let pins_file_override = settings.pins_file_override.is_some();
     let (pin_index, pin_required, manifest_bypassed) =
-        load_combined_pin_index_internal(catalog, opts.allow_unlocked, true)?;
+        load_combined_pin_index_with_settings(catalog, opts.allow_unlocked, true, &settings)?;
     let mut unlocked_bypass = manifest_bypassed;
 
-    let cache_dir = resolve_vsix_cache_dir(opts.cache_dir.as_deref());
-    let allow_test = allow_test_pin_urls();
+    let cache_dir = settings.effective_vsix_cache_dir(opts.cache_dir.as_deref());
+    let allow_test = settings.allow_test_pin_urls;
 
     // Partition into jobs (verified hash-locked downloads), Tier 2 version pins, relaxed entries,
     // or fail-closed refusal slots.
@@ -874,7 +914,8 @@ pub fn resolve_and_verify_batch(
 
     let host_platform = current_lock_platform();
     for (idx, id) in ext_ids.iter().enumerate() {
-        let lc = id.to_ascii_lowercase();
+        let lc = ExtensionId::try_new(id)
+            .map_or_else(|_| id.to_ascii_lowercase(), ExtensionId::into_inner);
         match pin_index.get(&lc) {
             // Hash-locked with a verified artifact: ALWAYS download & verify SHA-256,
             // even when `--allow-unlocked` is active!
@@ -907,7 +948,7 @@ pub fn resolve_and_verify_batch(
             }
             // Tier 2 with a recorded version: install exactly that version.
             Some(pin) if !pin.version.is_empty() => {
-                slots[idx] = Some(if semver::Version::parse(&pin.version).is_ok() {
+                slots[idx] = Some(if SemverVersion::parse(&pin.version).is_ok() {
                     Ok(format!("{id}@{}", pin.version))
                 } else {
                     Err((
@@ -1071,14 +1112,17 @@ pub fn compute_pin_repairs(
     installed: &[InstalledExtension],
     allow_unlocked: bool,
 ) -> VspResult<Vec<PinRepairItem>> {
-    let (pin_index, _, _) = load_combined_pin_index_internal(catalog, allow_unlocked, false)?;
+    let settings = RuntimeSettings::from_env();
+    let (pin_index, _, _) =
+        load_combined_pin_index_with_settings(catalog, allow_unlocked, false, &settings)?;
     let mut repairs = Vec::new();
 
     for ext in installed {
         let Some(inst_ver) = &ext.version else {
             continue;
         };
-        let lc = ext.id.to_ascii_lowercase();
+        let lc = ExtensionId::try_new(&ext.id)
+            .map_or_else(|_| ext.id.to_ascii_lowercase(), ExtensionId::into_inner);
         let Some(pin) = pin_index.get(&lc) else {
             continue;
         };
@@ -1190,7 +1234,7 @@ pub fn stage_pin_repairs(
     repairs: &[PinRepairItem],
     cache_dir: &Path,
 ) -> VspResult<Vec<(PinRepairItem, PathBuf)>> {
-    let allow_test = allow_test_pin_urls();
+    let allow_test = RuntimeSettings::from_env().allow_test_pin_urls;
     let agent = build_vsix_http_agent(allow_test);
     let mut staged = Vec::with_capacity(repairs.len());
     for item in repairs {
@@ -1207,8 +1251,8 @@ pub fn stage_pin_repairs(
 #[must_use]
 pub fn is_semver_downgrade(installed_ver: &str, target_ver: &str) -> bool {
     match (
-        semver::Version::parse(installed_ver.trim_start_matches('v')),
-        semver::Version::parse(target_ver.trim_start_matches('v')),
+        SemverVersion::parse(installed_ver.trim_start_matches('v')),
+        SemverVersion::parse(target_ver.trim_start_matches('v')),
     ) {
         (Ok(inst), Ok(target)) => target < inst,
         _ => true,
@@ -1230,12 +1274,15 @@ pub fn managed_extensions_fully_pinned(
     installed: &[InstalledExtension],
     managed_ids: &[String],
 ) -> VspResult<bool> {
-    let (pin_index, _, bypassed) = load_combined_pin_index_internal(catalog, false, false)?;
+    let settings = RuntimeSettings::from_env();
+    let (pin_index, _, bypassed) =
+        load_combined_pin_index_with_settings(catalog, false, false, &settings)?;
     if bypassed {
         return Ok(false);
     }
     for id in managed_ids {
-        let lc = id.to_ascii_lowercase();
+        let lc = ExtensionId::try_new(id)
+            .map_or_else(|_| id.to_ascii_lowercase(), ExtensionId::into_inner);
         let Some(pin) = pin_index.get(&lc) else {
             return Ok(false);
         };
@@ -1256,26 +1303,7 @@ pub fn managed_extensions_fully_pinned(
 /// with no `..`).
 #[must_use]
 pub fn is_valid_extension_id_syntax(id: &str) -> bool {
-    let lc = id.to_ascii_lowercase();
-    if lc.contains("..") {
-        return false;
-    }
-    let Some((pub_part, name_part)) = lc.split_once('.') else {
-        return false;
-    };
-    let valid_part = |s: &str| {
-        let mut bytes = s.bytes();
-        let Some(first) = bytes.next() else {
-            return false;
-        };
-        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-            return false;
-        }
-        bytes.all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_' || b == b'-'
-        })
-    };
-    valid_part(pub_part) && valid_part(name_part)
+    ExtensionId::try_new(id).is_ok()
 }
 
 /// Queries the Marketplace API for all returned version entries (universal and per-platform)
@@ -1290,92 +1318,21 @@ pub fn query_marketplace_extension_versions(
     ext_id: &str,
     api_url: &str,
 ) -> VspResult<Vec<MarketplaceVersionInfo>> {
-    let payload = serde_json::json!({
-        "filters": [{
-            "criteria": [{ "filterType": 7, "value": ext_id }],
-            "pageNumber": 1,
-            "pageSize": 1
-        }],
-        "assetTypes": ["Microsoft.VisualStudio.Services.VSIXPackage"],
-        "flags": 103
-    });
-
-    let mut resp = agent
-        .post(api_url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json;api-version=3.0-preview.1")
-        .send_json(&payload)
-        .map_err(|err| {
-            VspError::IncompleteObservation(format!(
-                "Marketplace API request failed for '{ext_id}': {err}"
-            ))
-        })?;
-
-    let body: Value = resp
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024 * 1024)
-        .read_json()
-        .map_err(|err| {
-            VspError::IncompleteObservation(format!(
-                "malformed Marketplace JSON for '{ext_id}': {err}"
-            ))
-        })?;
-
-    let versions = body
-        .pointer("/results/0/extensions/0/versions")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            VspError::IncompleteObservation(format!(
-                "Marketplace response missing versions array for '{ext_id}'"
-            ))
-        })?;
+    let request = ExtensionQueryRequest::for_vsix_versions(ext_id);
+    let context = format!("'{ext_id}'");
+    let response = post_extension_query(agent, api_url, &request, &context)?;
+    let versions = response.first_extension_versions(ext_id)?;
 
     let mut out = Vec::with_capacity(versions.len());
-    for ver_obj in versions {
-        let is_prerelease = ver_obj
-            .get("properties")
-            .and_then(Value::as_array)
-            .is_some_and(|props| {
-                props.iter().any(|p| {
-                    p.get("key").and_then(Value::as_str)
-                        == Some("Microsoft.VisualStudio.Code.PreRelease")
-                        && p.get("value").and_then(Value::as_str) == Some("true")
-                })
-            });
-        let target_platform = ver_obj
-            .get("targetPlatform")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let version = ver_obj
-            .get("version")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if version.is_empty() {
+    for ver in versions {
+        let Some(version) = ver.trimmed_version() else {
             continue;
-        }
-        let vsix_url = ver_obj
-            .get("files")
-            .and_then(Value::as_array)
-            .and_then(|files| {
-                files.iter().find(|f| {
-                    f.get("assetType").and_then(Value::as_str)
-                        == Some("Microsoft.VisualStudio.Services.VSIXPackage")
-                })
-            })
-            .and_then(|f| f.get("source").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        };
         out.push(MarketplaceVersionInfo {
-            version,
-            target_platform,
-            vsix_url,
-            is_prerelease,
+            version: version.to_string(),
+            target_platform: ver.trimmed_target_platform().map(ToString::to_string),
+            vsix_url: ver.vsix_package_url().map(ToString::to_string),
+            is_prerelease: ver.is_prerelease(),
         });
     }
     Ok(out)
@@ -1403,7 +1360,7 @@ pub fn query_marketplace_universal_pin_with_agent(
     api_url: &str,
 ) -> VspResult<ExtensionPin> {
     let versions = query_marketplace_extension_versions(agent, ext_id, api_url)?;
-    let allow_test = allow_test_pin_urls();
+    let allow_test = RuntimeSettings::from_env().allow_test_pin_urls;
 
     for ver in versions {
         let is_universal = ver
@@ -1443,18 +1400,15 @@ pub fn download_and_cache_vsix_with_agent(
     cache_dir: Option<&Path>,
     allow_test: bool,
 ) -> VspResult<String> {
-    validate_vsix_url(url, allow_test)?;
+    let initial_url = parse_download_url(url, allow_test)?;
 
     if let Some(dir) = cache_dir {
-        let id_lc = ext_id.to_ascii_lowercase();
-        if !is_valid_extension_id_syntax(&id_lc) {
-            return Err(VspError::SafetyRefusal(format!(
-                "vsix: invalid extension id '{ext_id}'"
-            )));
-        }
+        let ext_id_norm = ExtensionId::try_new(ext_id).map_err(|_| {
+            VspError::SafetyRefusal(format!("vsix: invalid extension id '{ext_id}'"))
+        })?;
         ensure_private_cache_dir(dir)?;
         let stage = make_staging_path(dir, "refresh");
-        let res = download_to_stage_file(agent, url, &stage, allow_test, ext_id);
+        let res = download_to_stage_file(agent, initial_url, &stage, allow_test, ext_id);
         let (digest, _) = match res {
             Ok(pair) => pair,
             Err(err) => {
@@ -1462,7 +1416,7 @@ pub fn download_and_cache_vsix_with_agent(
                 return Err(err);
             }
         };
-        let final_cache_path = dir.join(format!("{id_lc}-{digest}.vsix"));
+        let final_cache_path = dir.join(format!("{ext_id_norm}-{digest}.vsix"));
         if final_cache_path.is_symlink() || final_cache_path.is_dir() {
             let _ = fs::remove_file(&stage);
             return Err(VspError::SafetyRefusal(format!(
@@ -1477,65 +1431,37 @@ pub fn download_and_cache_vsix_with_agent(
                 final_cache_path.display()
             )));
         }
-        return Ok(digest);
+        return Ok(digest.into_inner());
     }
 
     // Dry-run / hash-only path: zero filesystem writes.
     if allow_test {
-        if let Some(file_path) = url.strip_prefix("file://") {
+        if let Some(file_path) = initial_url.file_path_str() {
             let mut src = File::open(file_path).map_err(|err| {
                 VspError::Operational(format!(
                     "vsix: failed to open file:// fixture '{file_path}' for '{ext_id}': {err}"
                 ))
             })?;
-            return hash_reader_sha256(&mut src, MAX_VSIX_BYTES).map_err(|err| {
+            return hash_reader_sha256(&mut src, MAX_VSIX_BYTES)
+                .map(Sha256Hex::into_inner)
+                .map_err(|err| {
+                    VspError::Operational(format!("vsix: failed hashing '{ext_id}': {err}"))
+                });
+        }
+    }
+
+    let (digest, _) = fetch_vsix_following_validated_redirects(
+        agent,
+        initial_url,
+        allow_test,
+        ext_id,
+        |reader| {
+            hash_reader_sha256(reader, MAX_VSIX_BYTES).map_err(|err| {
                 VspError::Operational(format!("vsix: failed hashing '{ext_id}': {err}"))
-            });
-        }
-    }
-
-    let mut current_url = url.to_string();
-    for hop in 0..=MAX_REDIRECT_HOPS {
-        validate_vsix_url(&current_url, allow_test)?;
-        let resp = agent.get(&current_url).call().map_err(|err| {
-            VspError::Operational(format!("vsix download failed for '{ext_id}': {err}"))
-        })?;
-        let status = resp.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if hop == MAX_REDIRECT_HOPS {
-                return Err(VspError::SafetyRefusal(format!(
-                    "vsix: too many redirects for '{ext_id}'"
-                )));
-            }
-            let loc = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| {
-                    VspError::SafetyRefusal(format!(
-                        "vsix: redirect missing Location header for '{ext_id}'"
-                    ))
-                })?;
-            let next_url = resolve_redirect_url(&current_url, loc)?;
-            validate_vsix_url(&next_url, allow_test)?;
-            current_url = next_url;
-            continue;
-        }
-        if status != 200 {
-            return Err(VspError::Operational(format!(
-                "vsix: HTTP {status} downloading '{ext_id}'"
-            )));
-        }
-        let mut reader = resp.into_body().into_reader();
-        let digest = hash_reader_sha256(&mut reader, MAX_VSIX_BYTES).map_err(|err| {
-            VspError::Operational(format!("vsix: failed hashing '{ext_id}': {err}"))
-        })?;
-        return Ok(digest);
-    }
-
-    Err(VspError::SafetyRefusal(format!(
-        "vsix: redirect loop for '{ext_id}'"
-    )))
+            })
+        },
+    )?;
+    Ok(digest.into_inner())
 }
 
 /// Streams a VSIX URL, validates redirects, and returns its SHA-256 hex digest.
@@ -1545,7 +1471,7 @@ pub fn download_and_cache_vsix_with_agent(
 /// Returns [`VspError::SafetyRefusal`] on URL/redirect policy rejection or [`VspError::Operational`]
 /// on download error.
 pub fn download_and_hash_vsix_url(url: &str, ext_id: &str) -> VspResult<String> {
-    let allow_test = allow_test_pin_urls();
+    let allow_test = RuntimeSettings::from_env().allow_test_pin_urls;
     let agent = build_vsix_http_agent(allow_test);
     download_and_cache_vsix_with_agent(&agent, url, ext_id, None, allow_test)
 }
@@ -1567,7 +1493,7 @@ fn create_private_file(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-fn hash_reader_sha256<R: Read>(reader: &mut R, max_bytes: u64) -> io::Result<String> {
+fn hash_reader_sha256<R: Read + ?Sized>(reader: &mut R, max_bytes: u64) -> io::Result<Sha256Hex> {
     let mut hasher = Sha256::new();
     // Heap buffer: several worker threads run this function concurrently.
     let mut buf = vec![0u8; 64 * 1024];
@@ -1588,14 +1514,15 @@ fn hash_reader_sha256<R: Read>(reader: &mut R, max_bytes: u64) -> io::Result<Str
         hasher.update(&buf[..n]);
     }
 
-    Ok(format_sha256_hex(hasher.finalize()))
+    Sha256Hex::try_new(format_sha256_hex(hasher.finalize()))
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-fn copy_and_sha256<R: Read, W: Write>(
+fn copy_and_sha256<R: Read + ?Sized, W: Write>(
     reader: &mut R,
     writer: &mut W,
     max_bytes: u64,
-) -> io::Result<String> {
+) -> io::Result<Sha256Hex> {
     let mut hasher = Sha256::new();
     // A heap buffer: several worker threads run this function, each on its own stack.
     let mut buf = vec![0u8; 64 * 1024];
@@ -1617,7 +1544,8 @@ fn copy_and_sha256<R: Read, W: Write>(
         writer.write_all(&buf[..n])?;
     }
 
-    Ok(format_sha256_hex(hasher.finalize()))
+    Sha256Hex::try_new(format_sha256_hex(hasher.finalize()))
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 fn format_sha256_hex(digest: impl AsRef<[u8]>) -> String {
@@ -2038,21 +1966,38 @@ mod tests {
 
     #[test]
     fn redirect_resolution_uses_rfc3986_join() {
-        let base = "https://marketplace.visualstudio.com/a/b/pkg?x=1";
+        let base =
+            url::Url::parse("https://marketplace.visualstudio.com/a/b/pkg?x=1").expect("base url");
         assert_eq!(
-            resolve_redirect_url(base, "https://x.gallerycdn.vsassets.io/p").expect("absolute"),
+            resolve_redirect_url(&base, "https://x.gallerycdn.vsassets.io/p")
+                .expect("absolute")
+                .as_str(),
             "https://x.gallerycdn.vsassets.io/p"
         );
         assert_eq!(
-            resolve_redirect_url(base, "/root").expect("root-relative"),
+            resolve_redirect_url(&base, "/root")
+                .expect("root-relative")
+                .as_str(),
             "https://marketplace.visualstudio.com/root"
         );
         assert_eq!(
-            resolve_redirect_url(base, "next").expect("relative"),
+            resolve_redirect_url(&base, "next")
+                .expect("relative")
+                .as_str(),
             "https://marketplace.visualstudio.com/a/b/next"
         );
-        let off = resolve_redirect_url(base, "//evil.example/p").expect("scheme-relative");
-        assert!(validate_vsix_url(&off, false).is_err());
+        let off = resolve_redirect_url(&base, "//evil.example/p").expect("scheme-relative");
+        assert!(validate_vsix_url(off.as_str(), false).is_err());
+
+        // Backslash/whitespace smuggling with userinfo is rejected and redacted before Url::join.
+        let smuggle_err = resolve_redirect_url(
+            &base,
+            "https://alice:topsecretpw@marketplace.visualstudio.com\\@evil.example/p",
+        )
+        .expect_err("backslash redirect must fail");
+        assert_eq!(smuggle_err.exit_code().as_i32(), 5);
+        assert!(!smuggle_err.to_string().contains("topsecretpw"));
+        assert!(!smuggle_err.to_string().contains("alice"));
     }
 
     /// Astra A16: a lock record with `universal: false` never falls back to a flat

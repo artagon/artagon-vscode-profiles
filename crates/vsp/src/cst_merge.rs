@@ -5,6 +5,8 @@
 //! clobbering user sub-keys, merges set-like union arrays without losing comments, and retires
 //! obsolete VSP-managed keys cleanly. Permanently retires `--allow-comment-loss`.
 
+use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jsonc_parser::cst::{CstArray, CstInputValue, CstNode, CstObject, CstObjectProp, CstRootNode};
@@ -14,6 +16,75 @@ use crate::exit_codes::{VspError, VspResult};
 use crate::jsonc::{default_parse_options, parse_jsonc_value};
 use crate::model::{WorkspaceExtensionsFile, COMPILER_UNION_KEYS};
 use crate::resolver::to_canonical_json_string;
+use crate::types::ExtensionId;
+use crate::validation::FieldPath;
+
+/// Case-insensitive extension identifier key preferring validated [`ExtensionId`] and falling
+/// back to an ASCII-lowercased string for arbitrary user-edited `.vscode/extensions.json` items.
+///
+/// Ordering and equality strictly match [`str`] so [`Borrow<str>`] zero-clone lookups are sound.
+#[derive(Debug, Clone)]
+enum NormalizedExtKey {
+    Valid(ExtensionId),
+    Fallback(String),
+}
+
+impl NormalizedExtKey {
+    fn parse(raw: &str) -> Self {
+        match ExtensionId::try_new(raw) {
+            Ok(id) => Self::Valid(id),
+            Err(_) => Self::Fallback(raw.to_ascii_lowercase()),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Valid(id) => id.as_str(),
+            Self::Fallback(s) => s.as_str(),
+        }
+    }
+}
+
+impl PartialEq for NormalizedExtKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for NormalizedExtKey {}
+
+impl PartialOrd for NormalizedExtKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NormalizedExtKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Borrow<str> for NormalizedExtKey {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+fn ext_set_contains(set: &BTreeSet<NormalizedExtKey>, raw: &str) -> bool {
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        return set.contains(raw);
+    }
+    let key = NormalizedExtKey::parse(raw);
+    set.contains(key.as_str())
+}
+
+fn ext_set_insert(set: &mut BTreeSet<NormalizedExtKey>, raw: &str) -> bool {
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) && set.contains(raw) {
+        return false;
+    }
+    set.insert(NormalizedExtKey::parse(raw))
+}
 
 /// Options controlling a lossless JSONC CST object merge.
 #[derive(Debug, Clone)]
@@ -147,24 +218,34 @@ fn verify_desired_applied(
     union_keys: &BTreeSet<String>,
     is_top_level: bool,
 ) -> Result<(), String> {
+    verify_desired_applied_path(desired, output, union_keys, is_top_level)
+        .map_err(|path| path.to_string())
+}
+
+fn verify_desired_applied_path(
+    desired: &Map<String, Value>,
+    output: &Map<String, Value>,
+    union_keys: &BTreeSet<String>,
+    is_top_level: bool,
+) -> Result<(), FieldPath> {
     for (key, desired_val) in desired {
         let Some(actual) = output.get(key) else {
-            return Err(key.clone());
+            return Err(FieldPath::from_key(key.clone()));
         };
         match (desired_val, actual) {
             (Value::Object(desired_sub), Value::Object(actual_sub)) => {
-                verify_desired_applied(desired_sub, actual_sub, union_keys, false)
-                    .map_err(|inner| format!("{key}.{inner}"))?;
+                verify_desired_applied_path(desired_sub, actual_sub, union_keys, false)
+                    .map_err(|inner| FieldPath::from_key(key.clone()).join(&inner))?;
             }
             (Value::Array(desired_arr), Value::Array(actual_arr))
                 if is_top_level && union_keys.contains(key) =>
             {
                 if !desired_arr.iter().all(|item| actual_arr.contains(item)) {
-                    return Err(key.clone());
+                    return Err(FieldPath::from_key(key.clone()));
                 }
             }
             _ if desired_val == actual => {}
-            _ => return Err(key.clone()),
+            _ => return Err(FieldPath::from_key(key.clone())),
         }
     }
     Ok(())
@@ -212,58 +293,52 @@ pub fn merge_workspace_extensions_jsonc(
     let existing_recs = string_array_field(existing_obj, "recommendations");
     let existing_unwanted = string_array_field(existing_obj, "unwantedRecommendations");
 
-    let prev_lc: BTreeSet<String> = prev_managed_recs
+    let prev_lc: BTreeSet<NormalizedExtKey> = prev_managed_recs
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| NormalizedExtKey::parse(s))
         .collect();
-    let incoming_recs_lc: BTreeSet<String> = desired
+    let incoming_recs_lc: BTreeSet<NormalizedExtKey> = desired
         .recommendations
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| NormalizedExtKey::parse(s))
         .collect();
 
     // Never subtract from unwantedRecommendations; union case-insensitively.
     let mut final_unwanted = Vec::new();
-    let mut unwanted_lc = BTreeSet::new();
+    let mut unwanted_lc: BTreeSet<NormalizedExtKey> = BTreeSet::new();
     for id in existing_unwanted
         .iter()
         .chain(desired.unwanted_recommendations.iter())
     {
-        let lc = id.to_ascii_lowercase();
-        if unwanted_lc.insert(lc) {
+        if ext_set_insert(&mut unwanted_lc, id) {
             final_unwanted.push(id.clone());
         }
     }
 
     // Keep user-owned recommendations (not in prev_managed) + still-desired recommendations.
     let mut final_recs = Vec::new();
-    let mut rec_seen = BTreeSet::new();
+    let mut rec_seen: BTreeSet<NormalizedExtKey> = BTreeSet::new();
     for id in &existing_recs {
-        let lc = id.to_ascii_lowercase();
-        let keep = !prev_lc.contains(&lc) || incoming_recs_lc.contains(&lc);
-        if keep && !unwanted_lc.contains(&lc) && rec_seen.insert(lc) {
+        let keep = !ext_set_contains(&prev_lc, id) || ext_set_contains(&incoming_recs_lc, id);
+        if keep && !ext_set_contains(&unwanted_lc, id) && ext_set_insert(&mut rec_seen, id) {
             final_recs.push(id.clone());
         }
     }
     for id in &desired.recommendations {
-        let lc = id.to_ascii_lowercase();
-        if !unwanted_lc.contains(&lc) && rec_seen.insert(lc) {
+        if !ext_set_contains(&unwanted_lc, id) && ext_set_insert(&mut rec_seen, id) {
             final_recs.push(id.clone());
         }
     }
 
     // Track which recommendations are VSP-managed (excluding pre-existing user-owned entries).
-    let existing_recs_lc: BTreeSet<String> = existing_recs
+    let existing_recs_lc: BTreeSet<NormalizedExtKey> = existing_recs
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| NormalizedExtKey::parse(s))
         .collect();
     let new_managed_recs: Vec<String> = desired
         .recommendations
         .iter()
-        .filter(|id| {
-            let lc = id.to_ascii_lowercase();
-            !existing_recs_lc.contains(&lc) || prev_lc.contains(&lc)
-        })
+        .filter(|id| !ext_set_contains(&existing_recs_lc, id) || ext_set_contains(&prev_lc, id))
         .cloned()
         .collect();
 
@@ -467,28 +542,26 @@ fn sync_cst_string_array_prop(
     key: &str,
     desired_items: &[String],
 ) -> VspResult<()> {
-    let desired_lc: BTreeSet<String> = desired_items
+    let desired_lc: BTreeSet<NormalizedExtKey> = desired_items
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| NormalizedExtKey::parse(s))
         .collect();
 
     if let Some(arr) = obj.array_value(key) {
         // Remove elements no longer in desired_items (or duplicates).
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeSet<NormalizedExtKey> = BTreeSet::new();
         for elem in arr.elements() {
             let val = cst_node_to_value(&elem)?;
-            let keep = val.as_str().is_some_and(|s| {
-                let lc = s.to_ascii_lowercase();
-                desired_lc.contains(&lc) && seen.insert(lc)
-            });
+            let keep = val
+                .as_str()
+                .is_some_and(|s| ext_set_contains(&desired_lc, s) && ext_set_insert(&mut seen, s));
             if !keep {
                 elem.remove();
             }
         }
         // Append any missing desired items cleanly.
         for item in desired_items {
-            let lc = item.to_ascii_lowercase();
-            if seen.insert(lc) {
+            if ext_set_insert(&mut seen, item) {
                 append_value_to_cst_array(&arr, &Value::String(item.clone()))?;
             }
         }

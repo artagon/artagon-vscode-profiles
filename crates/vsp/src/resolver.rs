@@ -5,6 +5,8 @@
 //! `scripts/export-profiles.sh` so resolved profiles and bundles achieve 100%
 //! byte-for-byte parity with tracked artifacts.
 
+use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,74 @@ use crate::model::{
     WorkspaceExtensionsFile, COMPILER_UNION_KEYS,
 };
 use crate::provenance::write_file_atomic;
+use crate::types::ExtensionId;
+
+/// Case-insensitive extension identifier key preferring validated [`ExtensionId`] and falling
+/// back to an ASCII-lowercased string for synthetic fixtures.
+///
+/// Ordering and equality strictly match [`str`] so [`Borrow<str>`] zero-clone lookups are sound.
+#[derive(Debug, Clone)]
+enum NormalizedExtKey {
+    Valid(ExtensionId),
+    Fallback(String),
+}
+
+impl NormalizedExtKey {
+    fn parse(raw: &str) -> Self {
+        match ExtensionId::try_new(raw) {
+            Ok(id) => Self::Valid(id),
+            Err(_) => Self::Fallback(raw.to_ascii_lowercase()),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Valid(id) => id.as_str(),
+            Self::Fallback(s) => s.as_str(),
+        }
+    }
+}
+
+impl PartialEq for NormalizedExtKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for NormalizedExtKey {}
+
+impl PartialOrd for NormalizedExtKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NormalizedExtKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Borrow<str> for NormalizedExtKey {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+fn ext_set_contains(set: &BTreeSet<NormalizedExtKey>, raw: &str) -> bool {
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        return set.contains(raw);
+    }
+    let key = NormalizedExtKey::parse(raw);
+    set.contains(key.as_str())
+}
+
+fn ext_set_insert(set: &mut BTreeSet<NormalizedExtKey>, raw: &str) -> bool {
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) && set.contains(raw) {
+        return false;
+    }
+    set.insert(NormalizedExtKey::parse(raw))
+}
 
 /// Scope selector when compiling module settings fragments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,13 +179,23 @@ pub struct BundleAdditions {
 /// Returns [`VspError::UsageOrConfig`] (exit `4`) on unknown module IDs, invalid ID syntax,
 /// cycles, excluded required dependencies, or conflicting module selections.
 pub fn resolve_modules(catalog: &WorkspaceCatalog, req: &ResolveRequest) -> VspResult<Vec<String>> {
-    let roots = split_csv_items(&req.roots);
-    let recipe_excludes = split_csv_items(&req.recipe_excludes);
-    let cli_with = split_csv_items(&req.cli_with);
-    let cli_without = split_csv_items(&req.cli_without);
+    let roots = split_csv_items_borrowed(&req.roots);
+    let recipe_excludes = split_csv_items_borrowed(&req.recipe_excludes);
+    let cli_with = split_csv_items_borrowed(&req.cli_with);
+    let cli_without = split_csv_items_borrowed(&req.cli_without);
 
-    for item in &cli_with {
-        if cli_without.iter().any(|w| w == item) {
+    resolve_modules_core(catalog, &roots, &recipe_excludes, &cli_with, &cli_without)
+}
+
+fn resolve_modules_core<'cat>(
+    catalog: &'cat WorkspaceCatalog,
+    roots: &[&str],
+    recipe_excludes: &[&str],
+    cli_with: &[&str],
+    cli_without: &[&str],
+) -> VspResult<Vec<String>> {
+    for &item in cli_with {
+        if cli_without.contains(&item) {
             return Err(VspError::UsageOrConfig(format!(
                 "contradictory selection: '{item}' passed in both --with and --without"
             )));
@@ -123,18 +203,18 @@ pub fn resolve_modules(catalog: &WorkspaceCatalog, req: &ResolveRequest) -> VspR
     }
 
     // Unified effective exclusion set: (recipe_excludes + cli_without) - cli_with.
-    let mut eff_excluded: Vec<String> = Vec::new();
-    for item in &recipe_excludes {
-        if cli_with.iter().any(|w| w == item) {
+    let mut eff_excluded: Vec<&str> = Vec::with_capacity(recipe_excludes.len() + cli_without.len());
+    for &item in recipe_excludes {
+        if cli_with.contains(&item) {
             continue;
         }
-        push_unique(&mut eff_excluded, item);
+        push_unique_str(&mut eff_excluded, item);
     }
-    for item in &cli_without {
-        push_unique(&mut eff_excluded, item);
+    for &item in cli_without {
+        push_unique_str(&mut eff_excluded, item);
     }
 
-    for item in &eff_excluded {
+    for &item in &eff_excluded {
         if !is_valid_module_id(item) {
             return Err(VspError::UsageOrConfig(format!(
                 "invalid excluded module id '{item}'"
@@ -143,24 +223,26 @@ pub fn resolve_modules(catalog: &WorkspaceCatalog, req: &ResolveRequest) -> VspR
     }
 
     // Combine roots (minus eff_excluded) + cli_with.
-    let mut initial: Vec<String> = Vec::new();
-    for item in &roots {
-        if eff_excluded.iter().any(|e| e == item) {
+    let mut initial: Vec<&str> = Vec::with_capacity(roots.len() + cli_with.len());
+    for &item in roots {
+        if eff_excluded.contains(&item) {
             continue;
         }
-        push_unique(&mut initial, item);
+        push_unique_str(&mut initial, item);
     }
-    for item in &cli_with {
-        push_unique(&mut initial, item);
+    for &item in cli_with {
+        push_unique_str(&mut initial, item);
     }
 
-    // Phase 1: Transitive requires[] DFS.
-    let mut visited: Vec<String> = Vec::new();
-    for item in &initial {
+    // Phase 1: Transitive requires[] DFS borrowing &'cat str directly from `catalog`.
+    let mut visiting: Vec<&'cat str> = Vec::new();
+    let mut visited: Vec<&'cat str> = Vec::new();
+    for &item in &initial {
+        visiting.clear();
         dfs_visit(
             catalog,
             item,
-            &mut Vec::new(),
+            &mut visiting,
             None,
             &eff_excluded,
             &mut visited,
@@ -168,20 +250,31 @@ pub fn resolve_modules(catalog: &WorkspaceCatalog, req: &ResolveRequest) -> VspR
     }
 
     // Phase 2: Fixed-point conditional defaultWith[] expansion.
+    let mut snapshot: Vec<&'cat str> = Vec::new();
+    let mut closure: Vec<&'cat str> = Vec::new();
     loop {
         let mut added = false;
-        let snapshot = visited.clone();
-        for mod_id in &snapshot {
+        snapshot.clear();
+        snapshot.extend_from_slice(&visited);
+        for &mod_id in &snapshot {
             let def = catalog
                 .modules
                 .get(mod_id)
                 .ok_or_else(|| VspError::UsageOrConfig(format!("unknown module '{mod_id}'")))?;
             for comp in &def.manifest.default_with {
-                if can_add_default_companion(catalog, comp, &visited, &eff_excluded) {
+                if can_add_default_companion(
+                    catalog,
+                    comp,
+                    &visited,
+                    &eff_excluded,
+                    &mut visiting,
+                    &mut closure,
+                ) {
+                    visiting.clear();
                     dfs_visit(
                         catalog,
                         comp,
-                        &mut Vec::new(),
+                        &mut visiting,
                         Some(mod_id),
                         &eff_excluded,
                         &mut visited,
@@ -196,13 +289,13 @@ pub fn resolve_modules(catalog: &WorkspaceCatalog, req: &ResolveRequest) -> VspR
     }
 
     // Phase 3: Pairwise symmetric conflict check.
-    for m1 in &visited {
+    for &m1 in &visited {
         let def1 = catalog
             .modules
             .get(m1)
             .ok_or_else(|| VspError::UsageOrConfig(format!("unknown module '{m1}'")))?;
         for m2 in &def1.manifest.conflicts {
-            if visited.iter().any(|v| v == m2) {
+            if visited.contains(&m2.as_str()) {
                 return Err(VspError::UsageOrConfig(format!(
                     "conflicting modules selected: '{m1}' conflicts with '{m2}' (resolve with --without <id>)"
                 )));
@@ -211,26 +304,26 @@ pub fn resolve_modules(catalog: &WorkspaceCatalog, req: &ResolveRequest) -> VspR
     }
 
     // Phase 4: Deterministic total order preserving parent-first invariant.
-    let mut keyed: Vec<(String, String)> = Vec::with_capacity(visited.len());
-    for mod_id in &visited {
-        let sk = module_sort_key(catalog, mod_id)?;
-        keyed.push((sk, mod_id.clone()));
+    let mut keyed: Vec<(u8, u32, &'cat str)> = Vec::with_capacity(visited.len());
+    for &mod_id in &visited {
+        keyed.push(module_sort_key(catalog, mod_id)?);
     }
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.sort_unstable();
 
-    let mut ordered: Vec<String> = Vec::with_capacity(visited.len());
-    for (_, seed) in keyed {
+    let mut ordered: Vec<&'cat str> = Vec::with_capacity(visited.len());
+    for (_, _, seed) in keyed {
+        visiting.clear();
         dfs_visit(
             catalog,
-            &seed,
-            &mut Vec::new(),
+            seed,
+            &mut visiting,
             None,
             &eff_excluded,
             &mut ordered,
         )?;
     }
 
-    Ok(ordered)
+    Ok(ordered.into_iter().map(str::to_string).collect())
 }
 
 /// Resolves a canonical profile recipe (`profiles/<name>/profile.json`) with optional
@@ -252,30 +345,59 @@ pub fn resolve_profile_recipe(
         VspError::TargetMissing(format!("unknown profile recipe '{profile_name}'"))
     })?;
 
-    let mut roots: Vec<String> = Vec::new();
+    let mut roots: Vec<&str> = Vec::with_capacity(
+        usize::from(recipe.use_defaults) * catalog.defaults.capabilities.len()
+            + recipe.modules.len()
+            + 1,
+    );
     if recipe.use_defaults {
-        roots.extend(catalog.defaults.capabilities.iter().cloned());
+        roots.extend(catalog.defaults.capabilities.iter().map(String::as_str));
     }
-    roots.extend(recipe.modules.iter().cloned());
+    roots.extend(recipe.modules.iter().map(String::as_str));
 
-    let effective_ux = ux_override.map_or_else(|| recipe.ux.clone(), |u| u.as_str().to_string());
+    let effective_ux: &str = match ux_override {
+        Some(u) => u.as_str(),
+        None => recipe.ux.as_str(),
+    };
     if !effective_ux.is_empty() && effective_ux != "default" {
         roots.push(effective_ux);
     }
 
-    let mut effective_with = cli_with.to_vec();
-    let mut effective_without = cli_without.to_vec();
-    apply_ai_mode_to_lists(ai_mode, &mut effective_with, &mut effective_without);
+    // Recipe excludes are already split module IDs; only CLI `--with`/`--without` may carry CSV.
+    let recipe_excludes: Vec<&str> = recipe.exclude_modules.iter().map(String::as_str).collect();
+    let mut effective_with = split_csv_items_borrowed(cli_with);
+    let mut effective_without = split_csv_items_borrowed(cli_without);
+    apply_ai_mode_to_borrowed_lists(ai_mode, &mut effective_with, &mut effective_without);
 
-    resolve_modules(
+    resolve_modules_core(
         catalog,
-        &ResolveRequest {
-            roots,
-            recipe_excludes: recipe.exclude_modules.clone(),
-            cli_with: effective_with,
-            cli_without: effective_without,
-        },
+        &roots,
+        &recipe_excludes,
+        &effective_with,
+        &effective_without,
     )
+}
+
+fn apply_ai_mode_to_borrowed_lists<'a>(
+    ai_mode: Option<AiMode>,
+    cli_with: &mut Vec<&'a str>,
+    cli_without: &mut Vec<&'a str>,
+) {
+    match ai_mode {
+        Some(AiMode::Full) => {
+            push_unique_str(cli_with, "ai-agents");
+            push_unique_str(cli_without, "ai-copilot");
+        }
+        Some(AiMode::Copilot) => {
+            push_unique_str(cli_with, "ai-copilot");
+            push_unique_str(cli_without, "ai-agents");
+        }
+        Some(AiMode::Off) => {
+            push_unique_str(cli_without, "ai-agents");
+            push_unique_str(cli_without, "ai-copilot");
+        }
+        None => {}
+    }
 }
 
 /// Applies `--ai full|copilot|off` adjustments to `--with` and `--without` module lists.
@@ -478,7 +600,7 @@ pub fn compile_profile_extensions(
     catalog: &WorkspaceCatalog,
     resolved_modules: &[String],
 ) -> VspResult<Vec<VsCodeExtensionEntry>> {
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<NormalizedExtKey> = BTreeSet::new();
     let mut out: Vec<VsCodeExtensionEntry> = Vec::new();
 
     for mod_id in resolved_modules {
@@ -493,8 +615,7 @@ pub fn compile_profile_extensions(
             .iter()
             .chain(def.manifest.extensions.profile.iter())
         {
-            let lc = ext_id.to_ascii_lowercase();
-            if seen.insert(lc) {
+            if ext_set_insert(&mut seen, ext_id) {
                 out.push(VsCodeExtensionEntry {
                     identifier: VsCodeExtensionIdentifier { id: ext_id.clone() },
                 });
@@ -515,10 +636,10 @@ pub fn compile_workspace_extensions(
     catalog: &WorkspaceCatalog,
     resolved_modules: &[String],
 ) -> VspResult<WorkspaceExtensionsFile> {
-    let mut rec_seen: BTreeSet<String> = BTreeSet::new();
+    let mut rec_seen: BTreeSet<NormalizedExtKey> = BTreeSet::new();
     let mut recs: Vec<String> = Vec::new();
 
-    let mut unw_seen: BTreeSet<String> = BTreeSet::new();
+    let mut unw_seen: BTreeSet<NormalizedExtKey> = BTreeSet::new();
     let mut unwanted: Vec<String> = Vec::new();
 
     for mod_id in resolved_modules {
@@ -528,8 +649,7 @@ pub fn compile_workspace_extensions(
             .ok_or_else(|| VspError::UsageOrConfig(format!("unknown module '{mod_id}'")))?;
 
         for ext_id in &def.manifest.extensions.workspace {
-            let lc = ext_id.to_ascii_lowercase();
-            if rec_seen.insert(lc) {
+            if ext_set_insert(&mut rec_seen, ext_id) {
                 recs.push(ext_id.clone());
             }
         }
@@ -538,8 +658,7 @@ pub fn compile_workspace_extensions(
             || def.manifest.settings.workspace.is_some();
         if is_ws_active {
             for ext_id in &def.manifest.extensions.unwanted {
-                let lc = ext_id.to_ascii_lowercase();
-                if unw_seen.insert(lc) {
+                if ext_set_insert(&mut unw_seen, ext_id) {
                     unwanted.push(ext_id.clone());
                 }
             }
@@ -548,7 +667,7 @@ pub fn compile_workspace_extensions(
 
     let recommendations: Vec<String> = recs
         .into_iter()
-        .filter(|r| !unw_seen.contains(&r.to_ascii_lowercase()))
+        .filter(|r| !ext_set_contains(&unw_seen, r))
         .collect();
 
     Ok(WorkspaceExtensionsFile {
@@ -807,14 +926,17 @@ pub fn export_profiles_with_options(
         let mut bundle = compile_code_profile_bundle(catalog, profile)?;
         if let Some(extra) = additions.get(profile) {
             merge_json_object_into(&mut bundle.settings, extra.settings.clone());
-            for id in &extra.extensions {
-                if !bundle
+            if !extra.extensions.is_empty() {
+                let mut seen: BTreeSet<NormalizedExtKey> = bundle
                     .extensions
                     .enabled
                     .iter()
-                    .any(|e| e.eq_ignore_ascii_case(id))
-                {
-                    bundle.extensions.enabled.push(id.clone());
+                    .map(|id| NormalizedExtKey::parse(id))
+                    .collect();
+                for id in &extra.extensions {
+                    if ext_set_insert(&mut seen, id) {
+                        bundle.extensions.enabled.push(id.clone());
+                    }
                 }
             }
         }
@@ -973,17 +1095,30 @@ fn list_code_profile_files(dir: &Path) -> VspResult<Vec<String>> {
     Ok(names)
 }
 
-fn split_csv_items(raw: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+fn split_csv_items_borrowed(raw: &[String]) -> Vec<&str> {
+    let mut out = Vec::with_capacity(raw.len());
     for entry in raw {
-        for part in entry.split([',', '\n']) {
-            let trimmed = part.trim();
+        if entry.contains([',', '\n']) {
+            for part in entry.split([',', '\n']) {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed);
+                }
+            }
+        } else {
+            let trimmed = entry.trim();
             if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
+                out.push(trimmed);
             }
         }
     }
     out
+}
+
+fn push_unique_str<'a>(list: &mut Vec<&'a str>, item: &'a str) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
 }
 
 fn push_unique(list: &mut Vec<String>, item: &str) {
@@ -1004,18 +1139,18 @@ fn pair_conflicts(catalog: &WorkspaceCatalog, a: &str, b: &str) -> bool {
     a_conf || b_conf
 }
 
-fn dfs_visit(
-    catalog: &WorkspaceCatalog,
+fn dfs_visit<'cat>(
+    catalog: &'cat WorkspaceCatalog,
     id: &str,
-    visiting: &mut Vec<String>,
+    visiting: &mut Vec<&'cat str>,
     requester: Option<&str>,
-    excluded: &[String],
-    visited: &mut Vec<String>,
+    excluded: &[&str],
+    visited: &mut Vec<&'cat str>,
 ) -> VspResult<()> {
     if !is_valid_module_id(id) {
         return Err(VspError::UsageOrConfig(format!("invalid module id '{id}'")));
     }
-    if excluded.iter().any(|e| e == id) {
+    if excluded.contains(&id) {
         if let Some(req) = requester {
             return Err(VspError::UsageOrConfig(format!(
                 "module '{req}' requires excluded module '{id}'"
@@ -1023,53 +1158,55 @@ fn dfs_visit(
         }
         return Ok(());
     }
-    if visiting.iter().any(|v| v == id) {
+    if visiting.contains(&id) {
         return Err(VspError::UsageOrConfig(format!(
             "dependency cycle detected involving '{id}'"
         )));
     }
-    if visited.iter().any(|v| v == id) {
+    if visited.contains(&id) {
         return Ok(());
     }
 
-    let def = catalog
+    let (canonical_id, def) = catalog
         .modules
-        .get(id)
+        .get_key_value(id)
         .ok_or_else(|| VspError::UsageOrConfig(format!("unknown module '{id}'")))?;
+    let canonical_id = canonical_id.as_str();
 
-    visiting.push(id.to_string());
+    visiting.push(canonical_id);
     for req in &def.manifest.requires {
-        dfs_visit(catalog, req, visiting, Some(id), excluded, visited)?;
+        dfs_visit(
+            catalog,
+            req,
+            visiting,
+            Some(canonical_id),
+            excluded,
+            visited,
+        )?;
     }
     visiting.pop();
-    visited.push(id.to_string());
+    visited.push(canonical_id);
     Ok(())
 }
 
-fn can_add_default_companion(
-    catalog: &WorkspaceCatalog,
+fn can_add_default_companion<'cat>(
+    catalog: &'cat WorkspaceCatalog,
     candidate: &str,
-    current_set: &[String],
-    excluded: &[String],
+    current_set: &[&'cat str],
+    excluded: &[&str],
+    visiting: &mut Vec<&'cat str>,
+    closure: &mut Vec<&'cat str>,
 ) -> bool {
-    if excluded.iter().any(|e| e == candidate) || current_set.iter().any(|m| m == candidate) {
+    if excluded.contains(&candidate) || current_set.contains(&candidate) {
         return false;
     }
-    let mut closure = Vec::new();
-    if dfs_visit(
-        catalog,
-        candidate,
-        &mut Vec::new(),
-        None,
-        excluded,
-        &mut closure,
-    )
-    .is_err()
-    {
+    visiting.clear();
+    closure.clear();
+    if dfs_visit(catalog, candidate, visiting, None, excluded, closure).is_err() {
         return false;
     }
-    for c in &closure {
-        for m in current_set {
+    for &c in closure.iter() {
+        for &m in current_set {
             if pair_conflicts(catalog, c, m) {
                 return false;
             }
@@ -1078,34 +1215,37 @@ fn can_add_default_companion(
     true
 }
 
-fn module_sort_key(catalog: &WorkspaceCatalog, id: &str) -> VspResult<String> {
+fn module_sort_key<'cat>(
+    catalog: &'cat WorkspaceCatalog,
+    id: &'cat str,
+) -> VspResult<(u8, u32, &'cat str)> {
     let def = catalog
         .modules
         .get(id)
         .ok_or_else(|| VspError::UsageOrConfig(format!("unknown module '{id}'")))?;
 
     if id == "core-editor" {
-        return Ok(format!("00:000:{id}"));
+        return Ok((0, 0, id));
     }
     if def.manifest.kind == ModuleKind::Ux {
-        return Ok(format!("40:000:{id}"));
+        return Ok((40, 0, id));
     }
     if let Some(pos) = catalog.defaults.capabilities.iter().position(|d| d == id) {
-        return Ok(format!("01:{:03}:{id}", pos + 1));
+        return Ok((1, u32::try_from(pos + 1).unwrap_or(u32::MAX), id));
     }
     if def.manifest.kind == ModuleKind::Toolchain {
         return match &def.manifest.detect {
             None => {
                 if id.ends_with("-base") {
-                    Ok(format!("10:000:{id}"))
+                    Ok((10, 0, id))
                 } else {
-                    Ok(format!("25:050:{id}"))
+                    Ok((25, 50, id))
                 }
             }
-            Some(det) => Ok(format!("20:{:03}:{id}", det.priority)),
+            Some(det) => Ok((20, det.priority, id)),
         };
     }
-    Ok(format!("30:000:{id}"))
+    Ok((30, 0, id))
 }
 
 #[cfg(test)]
