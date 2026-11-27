@@ -2,7 +2,7 @@
 //! and parallelized live VS Code auditor powering `vsp doctor [--strict]`.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -13,16 +13,18 @@ use serde_json::Value;
 
 use crate::exit_codes::{ExitCode, VspError};
 use crate::jsonc::parse_jsonc_value;
-use crate::model::{ExtensionStatus, WorkspaceCatalog};
+use crate::model::{ExtensionStatus, JsonValueType, TypedJsonValue, WorkspaceCatalog};
 use crate::policy::validate_repository;
 use crate::provenance::{load_profile_provenance, ProfileProvenance};
 use crate::schema_loader::{LockEntry, LockEntryStatus, Tier1Lock, Tier2Lock};
+use crate::settings::RuntimeSettings;
+use crate::types::ProfileName;
 use crate::user_config::{ExtensionTrustTier, UserConfig, UserOverlay, USER_UNLOCKED_LABEL};
 use crate::vscode::{
-    find_code_binary, list_installed_extensions, list_storage_profiles, resolve_vscode_store,
-    resolve_xdg_config_home, InstalledExtension,
+    find_code_binary, list_installed_extensions, list_storage_profiles,
+    resolve_vscode_store_with_settings, InstalledExtension,
 };
-use crate::vsix::{load_lockfile_strict, pins_file_override_path, MAX_VSIX_WORKERS};
+use crate::vsix::{load_lockfile_strict, MAX_VSIX_WORKERS};
 
 const OPTIONAL_RTK_NOT_ENABLED_MSG: &str = "optional rtk-terminal wrappers not enabled";
 
@@ -38,13 +40,144 @@ pub enum CheckSeverity {
     Fail,
 }
 
+/// Exhaustive diagnostic category emitted by `vsp doctor`.
+///
+/// Serializes to the exact kebab-case wire strings (`"catalog"`, `"default-profile"`,
+/// `"user-config"`, etc.) and implements [`PartialEq<&str>`] so callers comparing
+/// `check.category == "rtk"` continue compiling alongside exhaustive `match` checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DoctorCategory {
+    /// Repository catalog, module DAG, security deny-list, and UX symmetry audit (`"catalog"`).
+    Catalog,
+    /// VS Code `code` CLI availability check (`"code"`).
+    Code,
+    /// Default-profile APPLICATION-scope security expectations (`"default-profile"`).
+    DefaultProfile,
+    /// Live extension enumeration across Default and named profiles (`"extensions"`).
+    Extensions,
+    /// Unified `vsp.lock.json` integrity and pending pin summary (`"lockfile"`).
+    Lockfile,
+    /// Pin override (`ARTAGON_VSCODE_PINS_FILE`) or installed pin version drift (`"pins"`).
+    Pins,
+    /// Recorded sync provenance warnings (`--allow-unlocked`, trust bypass, unpinned Tier 2; `"provenance"`).
+    Provenance,
+    /// Conditional XDG RTK shell wrapper presence audit (`"rtk"`).
+    Rtk,
+    /// Live security findings such as installed compromised extensions (`"security"`).
+    Security,
+    /// VS Code `globalStorage/storage.json` profile enumeration audit (`"storage"`).
+    Storage,
+    /// VS Code store path resolution audit (`"store"`).
+    Store,
+    /// Personal `${XDG_CONFIG_HOME:-~/.config}/vsp/config.jsonc` audit (`"user-config"`).
+    UserConfig,
+}
+
+impl DoctorCategory {
+    /// Returns the canonical kebab-case wire string for this diagnostic category.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Catalog => "catalog",
+            Self::Code => "code",
+            Self::DefaultProfile => "default-profile",
+            Self::Extensions => "extensions",
+            Self::Lockfile => "lockfile",
+            Self::Pins => "pins",
+            Self::Provenance => "provenance",
+            Self::Rtk => "rtk",
+            Self::Security => "security",
+            Self::Storage => "storage",
+            Self::Store => "store",
+            Self::UserConfig => "user-config",
+        }
+    }
+}
+
+impl fmt::Display for DoctorCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for DoctorCategory {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<&str> for DoctorCategory {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for DoctorCategory {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<String> for DoctorCategory {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<DoctorCategory> for &str {
+    fn eq(&self, other: &DoctorCategory) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<DoctorCategory> for str {
+    fn eq(&self, other: &DoctorCategory) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<DoctorCategory> for String {
+    fn eq(&self, other: &DoctorCategory) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+/// Typed APPLICATION-scope Default-profile setting expectation evaluated by `vsp doctor`.
+///
+/// Pairs each setting key with a strictly typed [`TypedJsonValue`] (guaranteeing JSON type and
+/// expected value match by construction) and its human-readable security rationale.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpectationSpec {
+    /// VS Code setting key audited in the Default profile (for example `"telemetry.telemetryLevel"`).
+    pub key: String,
+    /// Strictly typed expected JSON value.
+    pub expected: TypedJsonValue,
+    /// Human-readable security rationale emitted when the setting is missing or mismatched.
+    pub reason: String,
+}
+
+impl ExpectationSpec {
+    /// Returns the expected [`JsonValueType`] implied by [`Self::expected`].
+    #[must_use]
+    pub const fn expected_type(&self) -> JsonValueType {
+        self.expected.value_type()
+    }
+
+    /// Returns `true` when `actual` matches [`Self::expected`] in both JSON type and value.
+    #[must_use]
+    pub fn matches(&self, actual: &Value) -> bool {
+        self.expected.matches_json(actual)
+    }
+}
+
 /// Single diagnostic finding emitted by [`run_doctor`].
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
     /// Severity (`pass`, `warn`, or `fail`).
     pub severity: CheckSeverity,
     /// Logical check category (e.g. `catalog`, `lockfile`, `default-profile`, `extensions`, `rtk`).
-    pub category: String,
+    pub category: DoctorCategory,
     /// Human-readable diagnostic message.
     pub message: String,
 }
@@ -92,7 +225,12 @@ impl DoctorReport {
         }
     }
 
-    fn record(&mut self, severity: CheckSeverity, category: &str, message: impl Into<String>) {
+    fn record(
+        &mut self,
+        severity: CheckSeverity,
+        category: DoctorCategory,
+        message: impl Into<String>,
+    ) {
         match severity {
             CheckSeverity::Pass => self.passes += 1,
             CheckSeverity::Warn => self.warns += 1,
@@ -100,7 +238,7 @@ impl DoctorReport {
         }
         self.checks.push(DoctorCheck {
             severity,
-            category: category.to_string(),
+            category,
             message: message.into(),
         });
     }
@@ -148,6 +286,7 @@ pub fn run_doctor_with_options(
     strict: bool,
     user_config: Option<&UserConfig>,
 ) -> DoctorReport {
+    let settings = RuntimeSettings::from_env();
     let mut report = DoctorReport {
         checks: Vec::new(),
         passes: 0,
@@ -165,7 +304,7 @@ pub fn run_doctor_with_options(
     if validation.is_ok() {
         report.record(
             CheckSeverity::Pass,
-            "catalog",
+            DoctorCategory::Catalog,
             format!(
                 "catalog, modules, profiles, pins, and security invariants valid ({} files)",
                 validation.checked_files
@@ -174,7 +313,7 @@ pub fn run_doctor_with_options(
     } else {
         report.record(
             CheckSeverity::Fail,
-            "catalog",
+            DoctorCategory::Catalog,
             format!(
                 "repository validation reported {} error(s) (run 'vsp dev validate' for details)",
                 validation.violations.len()
@@ -183,11 +322,11 @@ pub fn run_doctor_with_options(
     }
 
     // 2. Unified fail-closed `vsp.lock.json` audit + ARTAGON_VSCODE_PINS_FILE override warning.
-    let pins_override = pins_file_override_path();
-    if let Some(ref override_path) = pins_override {
+    let pins_override = settings.pins_file_override.as_ref();
+    if let Some(override_path) = pins_override {
         report.record(
             CheckSeverity::Warn,
-            "pins",
+            DoctorCategory::Pins,
             format!(
                 "ARTAGON_VSCODE_PINS_FILE={} overrides catalog vsp.lock.json (supply-chain lock verification overridden)",
                 override_path.display()
@@ -200,7 +339,7 @@ pub fn run_doctor_with_options(
         Err(err) => {
             report.record(
                 CheckSeverity::Fail,
-                "lockfile",
+                DoctorCategory::Lockfile,
                 format!("vsp.lock.json is unreadable or malformed: {err}"),
             );
         }
@@ -227,7 +366,7 @@ pub fn run_doctor_with_options(
             report.pending_tier2_pins = pending_t2;
             report.record(
                 CheckSeverity::Pass,
-                "lockfile",
+                DoctorCategory::Lockfile,
                 format!(
                     "vsp.lock.json valid ({} entries; pending_tier1_pins={pending_t1}, pending_tier2_pins={pending_t2})",
                     lockfile.extensions.len()
@@ -238,7 +377,7 @@ pub fn run_doctor_with_options(
     }
 
     // 3. VS Code store resolution & Default profile APPLICATION-scope security keys.
-    let store = match resolve_vscode_store(vscode_data_dir, true) {
+    let store = match resolve_vscode_store_with_settings(vscode_data_dir, true, &settings) {
         Ok(s) => Some(s),
         Err(err) => {
             // The live profile scan cannot run against an unresolved store, so the audit
@@ -246,10 +385,10 @@ pub fn run_doctor_with_options(
             report.incomplete_observation = true;
             report.record(
                 CheckSeverity::Fail,
-                "store",
+                DoctorCategory::Store,
                 format!("audit incomplete — VS Code store configuration mismatch: {err}"),
             );
-            resolve_vscode_store(vscode_data_dir, false).ok()
+            resolve_vscode_store_with_settings(vscode_data_dir, false, &settings).ok()
         }
     };
 
@@ -258,23 +397,32 @@ pub fn run_doctor_with_options(
         audit_default_profile_settings(catalog, &user_settings, &mut report);
     }
 
-    // Collect profile names + provenance upfront so both the conditional RTK wrapper check
-    // and the parallelized live extension scan share one consistent view.
-    let mut scan_profiles = vec!["default".to_string()];
+    // Collect and validate profile names + provenance upfront so both the conditional RTK wrapper
+    // check and the parallelized live extension scan share one consistent typed view.
+    let mut raw_profile_names = vec!["default".to_string()];
     let mut storage_enum_err: Option<String> = None;
     if let Some(ref st) = store {
         match list_storage_profiles(&st.user_dir) {
-            Ok(named) => scan_profiles.extend(named),
+            Ok(named) => raw_profile_names.extend(named),
             Err(err) => {
                 storage_enum_err = Some(err.to_string());
             }
         }
     }
 
+    let mut scan_profiles: Vec<ProfileName> = Vec::with_capacity(raw_profile_names.len());
+    let mut invalid_profile_errors: Vec<VspError> = Vec::new();
+    for raw in raw_profile_names {
+        match ProfileName::try_new(raw) {
+            Ok(valid) => scan_profiles.push(valid),
+            Err(err) => invalid_profile_errors.push(err.into_vsp_error()),
+        }
+    }
+
     let provenances: Vec<Option<ProfileProvenance>> = match &store {
         Some(st) => scan_profiles
             .iter()
-            .map(|prof| load_profile_provenance(&st.user_dir, prof))
+            .map(|prof| load_profile_provenance(&st.user_dir, prof.as_str()))
             .collect(),
         None => vec![None; scan_profiles.len()],
     };
@@ -291,7 +439,13 @@ pub fn run_doctor_with_options(
                 .map(|_| prof.as_str())
         });
     let rtk_enabled_in_config = user_config.is_some_and(|c| c.defaults.rtk_terminal == Some(true));
-    audit_rtk_wrappers(&mut report, rtk_enabled_in_config, rtk_profile_requiring);
+    let xdg_base = settings.effective_xdg_config_home();
+    audit_rtk_wrappers_at(
+        &mut report,
+        &xdg_base,
+        rtk_enabled_in_config,
+        rtk_profile_requiring,
+    );
 
     // 5. Live VS Code extension scan across Default + all registered profiles (parallelized
     //    across at most MAX_VSIX_WORKERS = 4 workers with deterministic result ordering).
@@ -303,14 +457,14 @@ pub fn run_doctor_with_options(
             report.incomplete_observation = true;
             report.record(
                 CheckSeverity::Fail,
-                "code",
+                DoctorCategory::Code,
                 "audit incomplete — VS Code 'code' CLI not on PATH (live profile inspection was not done)",
             );
         }
         Some(code_bin) => {
             report.record(
                 CheckSeverity::Pass,
-                "code",
+                DoctorCategory::Code,
                 format!("tool available: {}", code_bin.display()),
             );
 
@@ -318,7 +472,7 @@ pub fn run_doctor_with_options(
                 report.incomplete_observation = true;
                 report.record(
                     CheckSeverity::Fail,
-                    "storage",
+                    DoctorCategory::Storage,
                     format!(
                         "storage.json is malformed; could not enumerate named VS Code profiles: {err_msg}"
                     ),
@@ -326,6 +480,15 @@ pub fn run_doctor_with_options(
             }
 
             if let Some(ref st) = store {
+                for err in invalid_profile_errors {
+                    report.incomplete_observation = true;
+                    report.record(
+                        CheckSeverity::Fail,
+                        DoctorCategory::Extensions,
+                        err.to_string(),
+                    );
+                }
+
                 let scan_results = scan_profiles_parallel(&code_bin, st, &scan_profiles);
 
                 for ((prof, prov_opt), list_res) in scan_profiles
@@ -337,7 +500,7 @@ pub fn run_doctor_with_options(
                         if prov.publisher_trust_bypass {
                             report.record(
                                 CheckSeverity::Warn,
-                                "provenance",
+                                DoctorCategory::Provenance,
                                 format!(
                                     "profile '{}' was last synced with ARTAGON_VSCODE_TRUST_UNKNOWN_PUBLISHER=1 (publisher allowlist bypassed at {})",
                                     prof, prov.last_sync_at
@@ -347,7 +510,7 @@ pub fn run_doctor_with_options(
                         if prov.unlocked_bypass {
                             report.record(
                                 CheckSeverity::Warn,
-                                "provenance",
+                                DoctorCategory::Provenance,
                                 format!(
                                     "profile '{}' was last synced with --allow-unlocked (unverified VSIX state recorded at {})",
                                     prof, prov.last_sync_at
@@ -357,7 +520,7 @@ pub fn run_doctor_with_options(
                         if prov.pins_file_override {
                             report.record(
                                 CheckSeverity::Warn,
-                                "provenance",
+                                DoctorCategory::Provenance,
                                 format!(
                                     "profile '{}' was synced with ARTAGON_VSCODE_PINS_FILE override (re-run --repair-pins without the override to clear; recorded at {})",
                                     prof, prov.last_sync_at
@@ -367,7 +530,7 @@ pub fn run_doctor_with_options(
                         if !prov.tier2_unpinned.is_empty() {
                             report.record(
                                 CheckSeverity::Warn,
-                                "provenance",
+                                DoctorCategory::Provenance,
                                 format!(
                                     "profile '{}' has {} unpinned Tier 2 extension(s) ({}) installed without a verified version lock (recorded at {})",
                                     prof,
@@ -382,7 +545,11 @@ pub fn run_doctor_with_options(
                     match list_res {
                         Err(err) => {
                             report.incomplete_observation = true;
-                            report.record(CheckSeverity::Fail, "extensions", err.to_string());
+                            report.record(
+                                CheckSeverity::Fail,
+                                DoctorCategory::Extensions,
+                                err.to_string(),
+                            );
                         }
                         Ok(installed) => {
                             for ext in installed {
@@ -394,13 +561,13 @@ pub fn run_doctor_with_options(
                                             let _ =
                                                 write!(hint, " --user-data-dir '{}'", dr.display());
                                         }
-                                        if prof != "default" {
+                                        if !prof.is_default() {
                                             let _ = write!(hint, " --profile '{prof}'");
                                         }
                                         let _ = write!(hint, " --uninstall-extension {}", ext.id);
                                         report.record(
                                             CheckSeverity::Fail,
-                                            "security",
+                                            DoctorCategory::Security,
                                             format!(
                                                 "SECURITY: compromised extension '{}' installed in profile '{}' (remove via: {hint})",
                                                 ext.id, prof
@@ -422,7 +589,7 @@ pub fn run_doctor_with_options(
                                     if pin_ver != *inst_ver {
                                         report.record(
                                             CheckSeverity::Warn,
-                                            "pins",
+                                            DoctorCategory::Pins,
                                             format!(
                                                 "profile '{}': pinned extension '{}' version drift (installed={}, pinned={})",
                                                 prof, ext.id, inst_ver, pin_ver
@@ -444,23 +611,18 @@ pub fn run_doctor_with_options(
 fn scan_profiles_parallel(
     code_bin: &Path,
     store: &crate::vscode::VsCodeStore,
-    profiles: &[String],
+    profiles: &[ProfileName],
 ) -> Vec<crate::exit_codes::VspResult<Vec<InstalledExtension>>> {
     if profiles.len() <= 1 {
         return profiles
             .iter()
-            .map(|p| list_installed_extensions(code_bin, store, p))
+            .map(|p| list_installed_extensions(code_bin, store, p.as_str()))
             .collect();
     }
 
     let worker_count = profiles.len().min(MAX_VSIX_WORKERS);
-    let queue: Mutex<VecDeque<(usize, &str)>> = Mutex::new(
-        profiles
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (i, p.as_str()))
-            .collect(),
-    );
+    let queue: Mutex<VecDeque<(usize, &ProfileName)>> =
+        Mutex::new(profiles.iter().enumerate().collect());
     let mut slots: Vec<Option<crate::exit_codes::VspResult<Vec<InstalledExtension>>>> =
         (0..profiles.len()).map(|_| None).collect();
     let results: Mutex<Vec<(usize, crate::exit_codes::VspResult<Vec<InstalledExtension>>)>> =
@@ -479,7 +641,7 @@ fn scan_profiles_parallel(
                     let Some((idx, prof)) = next else {
                         break;
                     };
-                    let outcome = list_installed_extensions(code_bin, store, prof);
+                    let outcome = list_installed_extensions(code_bin, store, prof.as_str());
                     results_ref
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -505,25 +667,11 @@ fn scan_profiles_parallel(
             slot.unwrap_or_else(|| {
                 Err(VspError::IncompleteObservation(format!(
                     "audit incomplete — doctor scan worker missing result for profile '{}'",
-                    profiles.get(idx).map_or("unknown", String::as_str)
+                    profiles.get(idx).map_or("unknown", ProfileName::as_str)
                 )))
             })
         })
         .collect()
-}
-
-fn audit_rtk_wrappers(
-    report: &mut DoctorReport,
-    rtk_enabled_in_config: bool,
-    rtk_profile_requiring: Option<&str>,
-) {
-    let xdg_base = resolve_xdg_config_home();
-    audit_rtk_wrappers_at(
-        report,
-        &xdg_base,
-        rtk_enabled_in_config,
-        rtk_profile_requiring,
-    );
 }
 
 fn audit_rtk_wrappers_at(
@@ -542,19 +690,19 @@ fn audit_rtk_wrappers_at(
     if has_rtk(&vsp_rtk) {
         report.record(
             CheckSeverity::Pass,
-            "rtk",
+            DoctorCategory::Rtk,
             format!("XDG RTK wrappers installed at {}", vsp_rtk.display()),
         );
     } else if has_rtk(&legacy_rtk) {
         report.record(
             CheckSeverity::Pass,
-            "rtk",
+            DoctorCategory::Rtk,
             format!("XDG RTK wrappers installed at {}", legacy_rtk.display()),
         );
     } else if let Some(prof) = rtk_profile_requiring {
         report.record(
             CheckSeverity::Warn,
-            "rtk",
+            DoctorCategory::Rtk,
             format!(
                 "XDG RTK wrappers not yet installed at {} (profile '{prof}' enables rtk-terminal)",
                 vsp_rtk.display()
@@ -563,14 +711,18 @@ fn audit_rtk_wrappers_at(
     } else if rtk_enabled_in_config {
         report.record(
             CheckSeverity::Warn,
-            "rtk",
+            DoctorCategory::Rtk,
             format!(
                 "XDG RTK wrappers not yet installed at {} (user config sets defaults.rtkTerminal = true)",
                 vsp_rtk.display()
             ),
         );
     } else {
-        report.record(CheckSeverity::Pass, "rtk", OPTIONAL_RTK_NOT_ENABLED_MSG);
+        report.record(
+            CheckSeverity::Pass,
+            DoctorCategory::Rtk,
+            OPTIONAL_RTK_NOT_ENABLED_MSG,
+        );
     }
 }
 
@@ -594,7 +746,7 @@ pub fn audit_user_config(
     let Some(cfg) = config else {
         report.record(
             CheckSeverity::Pass,
-            "user-config",
+            DoctorCategory::UserConfig,
             format!(
                 "no user config at {} (built-in defaults in use)",
                 config_path.display()
@@ -605,11 +757,13 @@ pub fn audit_user_config(
 
     if cfg.defaults.rtk_terminal == Some(true) {
         if let Some(rtk_check) = report.checks.iter_mut().find(|c| {
-            c.category == "rtk"
+            c.category == DoctorCategory::Rtk
                 && c.severity == CheckSeverity::Pass
                 && c.message == OPTIONAL_RTK_NOT_ENABLED_MSG
         }) {
-            let vsp_rtk = resolve_xdg_config_home().join("vsp/rtk");
+            let vsp_rtk = RuntimeSettings::from_env()
+                .effective_xdg_config_home()
+                .join("vsp/rtk");
             rtk_check.severity = CheckSeverity::Warn;
             rtk_check.message = format!(
                 "XDG RTK wrappers not yet installed at {} (user config sets defaults.rtkTerminal = true)",
@@ -622,7 +776,7 @@ pub fn audit_user_config(
 
     report.record(
         CheckSeverity::Pass,
-        "user-config",
+        DoctorCategory::UserConfig,
         format!(
             "user config valid: {} ({} custom profile(s))",
             cfg.path.display(),
@@ -636,7 +790,7 @@ pub fn audit_user_config(
             if extra.tier == ExtensionTrustTier::UserUnlocked {
                 report.record(
                     CheckSeverity::Warn,
-                    "user-config",
+                    DoctorCategory::UserConfig,
                     format!(
                         "{USER_UNLOCKED_LABEL} (Tier 3): profile '{name}' enables catalog-external extension '{}' by exact ID (no publisher allowlist entry and no VSIX pin verification)",
                         extra.id
@@ -661,7 +815,7 @@ pub fn audit_user_config(
 pub fn audit_user_config_error(report: &mut DoctorReport, config_path: &Path, error: &VspError) {
     report.record(
         CheckSeverity::Fail,
-        "user-config",
+        DoctorCategory::UserConfig,
         format!(
             "user config {} cannot be used (exit {} when a command needs it): {error}",
             config_path.display(),
@@ -689,7 +843,7 @@ fn audit_default_profile_settings(
     if !settings_path.is_file() {
         report.record(
             CheckSeverity::Warn,
-            "default-profile",
+            DoctorCategory::DefaultProfile,
             format!(
                 "Default profile settings.json not found: {}",
                 settings_path.display()
@@ -703,7 +857,7 @@ fn audit_default_profile_settings(
         Err(err) => {
             report.record(
                 CheckSeverity::Warn,
-                "default-profile",
+                DoctorCategory::DefaultProfile,
                 format!(
                     "Default profile settings.json unreadable ({}): {err}",
                     settings_path.display()
@@ -717,7 +871,7 @@ fn audit_default_profile_settings(
     else {
         report.record(
             CheckSeverity::Warn,
-            "default-profile",
+            DoctorCategory::DefaultProfile,
             format!(
                 "Default profile settings.json could not be parsed as a JSON object: {}",
                 settings_path.display()
@@ -729,32 +883,29 @@ fn audit_default_profile_settings(
     // Merge built-in security floor with declarative `catalog/policy.jsonc`
     // `defaultProfileExpectations` (policy can add expectations and refine rationale, never
     // weaken the built-in 3-key floor).
-    let mut expectations: Vec<(String, Value, String, String)> = vec![
-        (
-            "telemetry.telemetryLevel".to_string(),
-            Value::String("off".to_string()),
-            "string".to_string(),
-            "application-scope requires \"off\" in Default profile".to_string(),
-        ),
-        (
-            "security.workspace.trust.untrustedFiles".to_string(),
-            Value::String("prompt".to_string()),
-            "string".to_string(),
-            "application-scope requires \"prompt\" in Default profile".to_string(),
-        ),
-        (
-            "extensions.autoUpdate".to_string(),
-            Value::Bool(false),
-            "boolean".to_string(),
-            "application-scope requires boolean false to prevent auto-updates advancing install-time VSIX pins".to_string(),
-        ),
+    let mut expectations: Vec<ExpectationSpec> = vec![
+        ExpectationSpec {
+            key: "telemetry.telemetryLevel".to_string(),
+            expected: TypedJsonValue::String("off".to_string()),
+            reason: "application-scope requires \"off\" in Default profile".to_string(),
+        },
+        ExpectationSpec {
+            key: "security.workspace.trust.untrustedFiles".to_string(),
+            expected: TypedJsonValue::String("prompt".to_string()),
+            reason: "application-scope requires \"prompt\" in Default profile".to_string(),
+        },
+        ExpectationSpec {
+            key: "extensions.autoUpdate".to_string(),
+            expected: TypedJsonValue::Boolean(false),
+            reason: "application-scope requires boolean false to prevent auto-updates advancing install-time VSIX pins".to_string(),
+        },
     ];
 
     if let Some(policy) = &catalog.policy {
         for (key, exp) in &policy.default_profile_expectations {
-            if let Some(existing) = expectations.iter_mut().find(|(k, _, _, _)| k == key) {
-                if !exp.reason.is_empty() && exp.expected.matches_json(&existing.1) {
-                    existing.3 = format!(
+            if let Some(existing) = expectations.iter_mut().find(|spec| spec.key == *key) {
+                if !exp.reason.is_empty() && exp.expected == existing.expected {
+                    existing.reason = format!(
                         "application-scope requires {} ({})",
                         exp.expected, exp.reason
                     );
@@ -770,31 +921,31 @@ fn audit_default_profile_settings(
                         exp.reason
                     )
                 };
-                expectations.push((
-                    key.clone(),
-                    exp.expected.to_json_value(),
-                    exp.value_type().as_str().to_string(),
+                expectations.push(ExpectationSpec {
+                    key: key.clone(),
+                    expected: exp.expected.clone(),
                     reason,
-                ));
+                });
             }
         }
     }
 
-    for (key, expected, _expected_type, reason) in expectations {
-        match obj.get(&key) {
-            Some(actual) if actual == &expected => {
-                let expected_disp = expected
-                    .as_str()
-                    .map_or_else(|| expected.to_string(), ToString::to_string);
+    for spec in expectations {
+        match obj.get(&spec.key) {
+            Some(actual) if spec.matches(actual) => {
+                let expected_disp = match &spec.expected {
+                    TypedJsonValue::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
                 report.record(
                     CheckSeverity::Pass,
-                    "default-profile",
-                    format!("Default profile {key} == {expected_disp}"),
+                    DoctorCategory::DefaultProfile,
+                    format!("Default profile {} == {expected_disp}", spec.key),
                 );
             }
             Some(actual) => {
                 let vtype = json_value_type(actual);
-                let actual_disp = if expected.is_string() {
+                let actual_disp = if matches!(spec.expected, TypedJsonValue::String(_)) {
                     actual
                         .as_str()
                         .map_or_else(|| actual.to_string(), ToString::to_string)
@@ -803,20 +954,24 @@ fn audit_default_profile_settings(
                 };
                 report.record(
                     CheckSeverity::Warn,
-                    "default-profile",
+                    DoctorCategory::DefaultProfile,
                     format!(
-                        "Default profile ({}) has {key}={actual_disp} (type={vtype}; {reason})",
-                        settings_path.display()
+                        "Default profile ({}) has {}={actual_disp} (type={vtype}; {})",
+                        settings_path.display(),
+                        spec.key,
+                        spec.reason
                     ),
                 );
             }
             None => {
                 report.record(
                     CheckSeverity::Warn,
-                    "default-profile",
+                    DoctorCategory::DefaultProfile,
                     format!(
-                        "Default profile ({}) has {key}=MISSING (type=missing; {reason})",
-                        settings_path.display()
+                        "Default profile ({}) has {}=MISSING (type=missing; {})",
+                        settings_path.display(),
+                        spec.key,
+                        spec.reason
                     ),
                 );
             }
