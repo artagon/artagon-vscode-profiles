@@ -41,17 +41,19 @@
 //! Generator and migration commands (`build`, `compose`, `install`, `--open-profiles`,
 //! `migrate`) have no equivalent and exit `4` with guidance.
 
-use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 
 use clap::error::ErrorKind;
 use clap::Parser;
 
-use crate::cli::{execute, Cli};
+use crate::cli::{execute, Cli, CompletionShell};
 use crate::exit_codes::{ExitCode, VspError, VspResult};
 use crate::model::{ModuleKind, WorkspaceCatalog};
 use crate::schema_loader::load_catalog_auto;
+use crate::settings::RuntimeSettings;
 use crate::sync::install_single_extension;
 
 /// Environment variable that forces compatibility mode when its value is exactly `1`.
@@ -95,6 +97,61 @@ const LEGACY_FLAGS: &[&str] = &[
     "--help",
     "--version",
 ];
+
+/// Legacy `vspcli apply --target` scope (`workspace`, `profile`, or `global`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum LegacyTarget {
+    /// Team-shareable workspace target (`--target=workspace`, default).
+    #[default]
+    Workspace,
+    /// Named VS Code profile target (`--target=profile --profile <name>`).
+    Profile,
+    /// VS Code Default user profile target (`--target=global` -> `vsp sync --user`).
+    Global,
+}
+
+impl LegacyTarget {
+    /// Returns the canonical lowercase legacy `--target` string (`"workspace"`, `"profile"`, or
+    /// `"global"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Profile => "profile",
+            Self::Global => "global",
+        }
+    }
+
+    /// Parses a legacy `--target` value (`"workspace"`, `"profile"`, or `"global"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::UsageOrConfig`] (exit `4`) for any unrecognized target string.
+    pub fn parse(raw: &str) -> VspResult<Self> {
+        match raw {
+            "workspace" => Ok(Self::Workspace),
+            "profile" => Ok(Self::Profile),
+            "global" => Ok(Self::Global),
+            other => Err(VspError::UsageOrConfig(format!(
+                "apply: invalid --target '{other}' (expected workspace, profile, or global)"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for LegacyTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LegacyTarget {
+    type Err = VspError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
 
 /// How a `vsp` exit code is reported for one legacy command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,14 +216,16 @@ pub fn is_vspcli_invocation(argv0: &OsStr) -> bool {
     name == "vspcli" || name.eq_ignore_ascii_case("vspcli.exe")
 }
 
-/// Returns the legacy arguments when the process arguments select compatibility mode.
+/// Returns the legacy arguments when the process arguments or `settings` select compatibility mode.
 ///
 /// `argv` is the full process argument list, including `argv[0]`. `None` means that the
 /// normal `vsp` command-line parser must handle the arguments.
 #[must_use]
-pub fn legacy_args_from_argv(argv: &[OsString]) -> Option<Vec<OsString>> {
+pub fn legacy_args_from_argv_with_settings(
+    argv: &[OsString],
+    settings: &RuntimeSettings,
+) -> Option<Vec<OsString>> {
     let argv0_is_vspcli = argv.first().is_some_and(|a| is_vspcli_invocation(a));
-    let env_forces = env::var(COMPAT_ENV_VAR).ok().as_deref() == Some("1");
     let explicit_subcommand = argv
         .get(1)
         .is_some_and(|a| a.as_os_str() == OsStr::new(COMPAT_SUBCOMMAND));
@@ -174,10 +233,37 @@ pub fn legacy_args_from_argv(argv: &[OsString]) -> Option<Vec<OsString>> {
     if explicit_subcommand {
         return Some(argv[2..].to_vec());
     }
-    if argv0_is_vspcli || env_forces {
+    if argv0_is_vspcli || settings.compat_vspcli {
         return Some(argv.get(1..).unwrap_or(&[]).to_vec());
     }
     None
+}
+
+/// Returns the legacy arguments when the process arguments select compatibility mode.
+///
+/// `argv` is the full process argument list, including `argv[0]`. `None` means that the
+/// normal `vsp` command-line parser must handle the arguments.
+#[must_use]
+pub fn legacy_args_from_argv(argv: &[OsString]) -> Option<Vec<OsString>> {
+    legacy_args_from_argv_with_settings(argv, &RuntimeSettings::from_env())
+}
+
+/// Returns a hint for the case where only `VSP_COMPAT_VSPCLI=1` in `settings` selected
+/// compatibility mode (`argv[0]` is not `vspcli` and the hidden subcommand is not used).
+#[must_use]
+pub fn env_forced_mode_hint_with_settings(
+    argv: &[OsString],
+    settings: &RuntimeSettings,
+) -> Option<String> {
+    let argv0_is_vspcli = argv.first().is_some_and(|a| is_vspcli_invocation(a));
+    let explicit_subcommand = argv
+        .get(1)
+        .is_some_and(|a| a.as_os_str() == OsStr::new(COMPAT_SUBCOMMAND));
+    (settings.compat_vspcli && !argv0_is_vspcli && !explicit_subcommand).then(|| {
+        format!(
+            "{COMPAT_ENV_VAR}=1 is set, so this command ran in legacy vspcli mode; unset {COMPAT_ENV_VAR} to use the native vsp command line"
+        )
+    })
 }
 
 /// Returns a hint for the case where only the environment variable selected compatibility
@@ -188,16 +274,7 @@ pub fn legacy_args_from_argv(argv: &[OsString]) -> Option<Vec<OsString>> {
 /// and exits `4`. The caller prints this hint after a usage error, so the cause is clear.
 #[must_use]
 pub fn env_forced_mode_hint(argv: &[OsString]) -> Option<String> {
-    let argv0_is_vspcli = argv.first().is_some_and(|a| is_vspcli_invocation(a));
-    let explicit_subcommand = argv
-        .get(1)
-        .is_some_and(|a| a.as_os_str() == OsStr::new(COMPAT_SUBCOMMAND));
-    let env_forces = env::var(COMPAT_ENV_VAR).ok().as_deref() == Some("1");
-    (env_forces && !argv0_is_vspcli && !explicit_subcommand).then(|| {
-        format!(
-            "{COMPAT_ENV_VAR}=1 is set, so this command ran in legacy vspcli mode; unset {COMPAT_ENV_VAR} to use the native vsp command line"
-        )
-    })
+    env_forced_mode_hint_with_settings(argv, &RuntimeSettings::from_env())
 }
 
 /// Runs one legacy `vspcli` command line and returns the legacy exit code.
@@ -402,13 +479,10 @@ pub fn usage_text() -> String {
     )
 }
 
-/// Renders the `vspcli` completion script for `shell` (`bash`, `zsh`, or `fish`) with the
+/// Renders the `vspcli` completion script for a validated [`CompletionShell`] with the
 /// preset and pack names of `catalog`.
-///
-/// # Errors
-///
-/// Returns [`VspError::UsageOrConfig`] (exit `4`) for an unsupported shell name.
-pub fn render_completions(shell: &str, catalog: &WorkspaceCatalog) -> VspResult<String> {
+#[must_use]
+pub fn render_completions_for_shell(shell: CompletionShell, catalog: &WorkspaceCatalog) -> String {
     let verbs = LEGACY_VERBS.join(" ");
     let flags = LEGACY_FLAGS.join(" ");
     let profiles = catalog
@@ -426,7 +500,7 @@ pub fn render_completions(shell: &str, catalog: &WorkspaceCatalog) -> VspResult<
         .join(" ");
 
     match shell {
-        "bash" => Ok(format!(
+        CompletionShell::Bash => format!(
             concat!(
                 "_vspcli_completions() {{\n",
                 "  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n",
@@ -439,8 +513,8 @@ pub fn render_completions(shell: &str, catalog: &WorkspaceCatalog) -> VspResult<
             flags = flags,
             profiles = profiles,
             packs = packs
-        )),
-        "zsh" => Ok(format!(
+        ),
+        CompletionShell::Zsh => format!(
             concat!(
                 "#compdef vspcli\n",
                 "_vspcli() {{\n",
@@ -452,8 +526,8 @@ pub fn render_completions(shell: &str, catalog: &WorkspaceCatalog) -> VspResult<
             flags = flags,
             profiles = profiles,
             packs = packs
-        )),
-        "fish" => Ok(format!(
+        ),
+        CompletionShell::Fish => format!(
             concat!(
                 "complete -c vspcli -f\n",
                 "complete -c vspcli -a \"{verbs}\" -d \"vspcli command\"\n",
@@ -465,22 +539,26 @@ pub fn render_completions(shell: &str, catalog: &WorkspaceCatalog) -> VspResult<
             verbs = verbs,
             profiles = profiles,
             packs = packs
-        )),
-        other => Err(VspError::UsageOrConfig(format!(
-            "unsupported shell '{other}' (supported: bash, zsh, fish)"
-        ))),
+        ),
     }
+}
+
+/// Renders the `vspcli` completion script for `shell` (`bash`, `zsh`, or `fish`) with the
+/// preset and pack names of `catalog`.
+///
+/// # Errors
+///
+/// Returns [`VspError::UsageOrConfig`] (exit `4`) for an unsupported shell name.
+pub fn render_completions(shell: &str, catalog: &WorkspaceCatalog) -> VspResult<String> {
+    let parsed = CompletionShell::parse(shell)?;
+    Ok(render_completions_for_shell(parsed, catalog))
 }
 
 fn run_completions(shell: &str) -> VspResult<String> {
     // Reject an unsupported shell before the catalog is loaded.
-    if !matches!(shell, "bash" | "zsh" | "fish") {
-        return Err(VspError::UsageOrConfig(format!(
-            "unsupported shell '{shell}' (supported: bash, zsh, fish)"
-        )));
-    }
+    let parsed = CompletionShell::parse(shell)?;
     let catalog = load_catalog_auto(None)?;
-    render_completions(shell, &catalog)
+    Ok(render_completions_for_shell(parsed, &catalog))
 }
 
 fn vsp(argv: &[&str], exit: ExitMapping) -> Translation {
@@ -825,8 +903,16 @@ fn translate_apply(rest: &[String]) -> Translation {
         argv.push("--force".to_string());
     }
 
-    match target.as_deref().unwrap_or("workspace") {
-        "workspace" => {
+    let resolved_target = match target {
+        Some(raw) => match LegacyTarget::parse(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => return Translation::Reject(err.to_string()),
+        },
+        None => LegacyTarget::default(),
+    };
+
+    match resolved_target {
+        LegacyTarget::Workspace => {
             if profile.is_some() {
                 return Translation::Reject(
                     "apply: --profile requires --target=profile".to_string(),
@@ -835,7 +921,7 @@ fn translate_apply(rest: &[String]) -> Translation {
             argv.push("--".to_string());
             argv.push(path.unwrap_or_else(|| ".".to_string()));
         }
-        "profile" => {
+        LegacyTarget::Profile => {
             let Some(name) = profile else {
                 return Translation::Reject(
                     "apply: --target=profile requires --profile <name>".to_string(),
@@ -849,18 +935,13 @@ fn translate_apply(rest: &[String]) -> Translation {
             argv.push("-p".to_string());
             argv.push(name);
         }
-        "global" => {
+        LegacyTarget::Global => {
             if profile.is_some() || path.is_some() {
                 return Translation::Reject(
                     "apply: --target=global accepts no --profile and no path".to_string(),
                 );
             }
             argv.push("--user".to_string());
-        }
-        other => {
-            return Translation::Reject(format!(
-                "apply: invalid --target '{other}' (expected workspace, profile, or global)"
-            ));
         }
     }
 

@@ -19,9 +19,10 @@ use std::process;
 use clap::error::ErrorKind;
 use clap::Parser;
 
-use vsp::cli::{execute, Cli};
+use vsp::cli::{execute, Cli, JsonErrorDetail, JsonErrorEnvelope};
 use vsp::compat_vspcli;
 use vsp::exit_codes::ExitCode;
+use vsp::settings::RuntimeSettings;
 
 fn argv_has_json_flag(argv: &[OsString]) -> bool {
     for arg in argv.iter().skip(1) {
@@ -36,14 +37,16 @@ fn argv_has_json_flag(argv: &[OsString]) -> bool {
 }
 
 fn emit_json_error(code: ExitCode, kind: &str, message: &str) {
-    let payload = serde_json::json!({
-        "error": {
-            "code": code.as_i32(),
-            "kind": kind,
-            "message": message,
-        }
-    });
-    let _ = writeln!(io::stderr(), "{payload}");
+    let payload = JsonErrorEnvelope {
+        error: JsonErrorDetail {
+            code: code.as_i32(),
+            kind: kind.to_string(),
+            message: message.to_string(),
+        },
+    };
+    if let Ok(line) = serde_json::to_string(&payload) {
+        let _ = writeln!(io::stderr(), "{line}");
+    }
 }
 
 fn is_broken_pipe_panic(msg: &str) -> bool {
@@ -68,7 +71,9 @@ fn main() {
     }));
 
     let argv: Vec<OsString> = std::env::args_os().collect();
-    if let Some(legacy_args) = compat_vspcli::legacy_args_from_argv(&argv) {
+    let settings = RuntimeSettings::from_env();
+    if let Some(legacy_args) = compat_vspcli::legacy_args_from_argv_with_settings(&argv, &settings)
+    {
         let code = match panic::catch_unwind(AssertUnwindSafe(|| compat_vspcli::run(&legacy_args)))
         {
             Ok(c) => c,
@@ -81,7 +86,8 @@ fn main() {
             }
         };
         if code == ExitCode::UsageOrConfig {
-            if let Some(hint) = compat_vspcli::env_forced_mode_hint(&argv) {
+            if let Some(hint) = compat_vspcli::env_forced_mode_hint_with_settings(&argv, &settings)
+            {
                 let _ = writeln!(io::stderr(), "vspcli: note: {hint}");
             }
         }

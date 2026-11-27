@@ -4,28 +4,33 @@ use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Instant;
 
 use clap::builder::PossibleValuesParser;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Map;
+use serde_with::skip_serializing_none;
 
 use crate::detect::detect_workspace;
 use crate::dev_ops::{
-    run_dev_compat, run_dev_docs_with_options, run_dev_hooks_with_options,
-    run_dev_pins_with_options, CompatOptions, DevDocsOptions, DevHooksOptions, DevPinsOptions,
+    run_dev_compat, run_dev_docs_with_action, run_dev_hooks_with_options, run_dev_pins_with_action,
+    CompatOptions, DevDocsOptions, DevHooksOptions, DevPinsOptions, DocsAction, PinsAction,
 };
 use crate::doctor::{
     audit_user_config, audit_user_config_error, run_doctor_with_options, CheckSeverity,
 };
 use crate::exit_codes::{ExitCode, VspError, VspResult};
-use crate::model::{AiMode, ModuleKind, UxPreset, WorkspaceCatalog, LEGACY_BUNDLE_ALIASES};
-use crate::open::{run_open, run_use, OpenOptions};
+use crate::model::{
+    AiMode, ModuleExtensions, ModuleKind, UxPreset, WorkspaceCatalog, LEGACY_BUNDLE_ALIASES,
+};
+use crate::open::{run_validated_open_report, OpenOptions, ValidatedOpenRequest};
 use crate::plan::{
-    compute_plan_with_extras, validate_selector_combination, ExtensionChangeKind, Plan, PlanExtras,
-    PlanOptions, PlanScopeKind, SelectorKinds, SettingChangeKind, TaskChangeKind,
+    compute_validated_plan, ExtensionChangeKind, Plan, PlanExtras, PlanOptions, PlanScopeKind,
+    PlanTarget, SettingChangeKind, TaskChangeKind, ValidatedPlanRequest,
 };
 use crate::policy::validate_repository;
 use crate::resolver::{
@@ -34,12 +39,17 @@ use crate::resolver::{
 };
 use crate::schema_loader::{load_catalog_auto, resolve_repo_dir};
 use crate::self_ops::{self, LinkAction, SelfLinkReport};
-use crate::sync::{prepare_bundle_import, run_sync, PruneMode, SyncOptions, SyncReport};
+use crate::settings::RuntimeSettings;
+use crate::sync::{
+    prepare_bundle_import, run_validated_sync, BundleImportPlan, PruneMode, SyncOptions,
+    SyncReport, SyncTarget, ValidatedSyncRequest,
+};
+use crate::types::CleanSemver;
 use crate::user_config::{
     apply_user_config, check_user_config_target, load_user_config_scoped, parse_user_config,
     render_starter_config, resolve_user_config_path, trusted_default_user_config_path,
-    write_user_config_with_backup, StarterSeed, UserConfig, UserConfigScope, UserDefaults,
-    UserOverlay, UserProfile,
+    write_user_config_with_backup, ExtraExtension, StarterSeed, UserConfig, UserConfigScope,
+    UserDefaults, UserOverlay, UserProfile,
 };
 use crate::vscode::{list_storage_profiles, resolve_vscode_store};
 
@@ -133,6 +143,205 @@ pub struct RunContext {
     pub verbose: bool,
     /// Assume yes for interactive confirmations (`-y/--yes`).
     pub yes: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Typed `--json` output wire DTOs (exact wire keys & mixed casing frozen)
+// ---------------------------------------------------------------------------
+
+/// Structured error detail nested inside [`JsonErrorEnvelope`].
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct JsonErrorDetail {
+    /// Canonical process exit code (`1..=7`).
+    pub code: i32,
+    /// Stable `snake_case` machine-readable error kind.
+    pub kind: String,
+    /// Human-readable error diagnostic message.
+    pub message: String,
+}
+
+/// Top-level structured JSON error envelope emitted to stderr when `--json` fails.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct JsonErrorEnvelope {
+    /// Error payload (`{"error":{"code":N,"kind":"...","message":"..."}}`).
+    pub error: JsonErrorDetail,
+}
+
+/// Typed `--json` envelope emitted by `vsp sync --dry-run` for `--all`, `--from`, and
+/// `--compromised-only` targets.
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncDryRunMetaDto {
+    /// Whether `--all` sweep mode was requested.
+    pub all: bool,
+    /// Validated bundle import preview, when `--from` was specified.
+    pub bundle: Option<BundleImportPlan>,
+    /// Whether `--compromised-only` emergency remediation was requested.
+    pub compromised_only: bool,
+    /// Always `true` for dry-run previews.
+    pub dry_run: bool,
+    /// Bundle path passed via `--from`, when present.
+    pub from: Option<String>,
+    /// Target profile passed via `-p/--profile`, when present.
+    pub profile: Option<String>,
+}
+
+/// Typed `--json` envelope emitted by `vsp init --dry-run`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct InitDryRunDto {
+    /// Always `false` during `--dry-run`.
+    pub applied: bool,
+    /// Rendered starter JSONC configuration content.
+    pub content: String,
+    /// Always `false` during `--dry-run`.
+    pub created: bool,
+    /// Always `true` for dry-run previews.
+    pub dry_run: bool,
+    /// Resolved user configuration path that would be written.
+    pub path: String,
+}
+
+/// Typed `--json` envelope emitted by `vsp init` after writing the starter configuration.
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize)]
+pub struct InitAppliedDto {
+    /// `true` when `--apply` also synchronized the target profile or Default user profile.
+    pub applied: bool,
+    /// Backup path of any replaced configuration file (`--force`), when present.
+    pub backup: Option<String>,
+    /// Always `true` after writing the configuration file.
+    pub created: bool,
+    /// Always `false` for applied writes.
+    pub dry_run: bool,
+    /// Written user configuration file path.
+    pub path: String,
+    /// Structured sync report from `--apply`, when executed.
+    pub sync: Option<SyncReport>,
+}
+
+/// Typed `--json` envelope emitted by `vsp self path`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct SelfPathDto {
+    /// Canonical filesystem path of the running `vsp` executable.
+    pub path: String,
+}
+
+/// Typed `--json` envelope emitted by `vsp list installed`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ListInstalledDto {
+    /// Resource list kind (`"installed"`).
+    pub kind: String,
+    /// Registered VS Code profile names (`"default"` followed by `storage.json` profiles).
+    pub profiles: Vec<String>,
+    /// Resolved VS Code `User` directory path.
+    pub user_dir: String,
+}
+
+/// Typed `--json` entry emitted in `vsp list presets|packs|ux` arrays.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ListItemDto {
+    /// Identifier of the preset, user profile, pack, or UX preset.
+    pub id: String,
+    /// Kind label (`"preset"`, `"user-profile"`, `"core"`, `"toolchain"`, `"capability"`, or `"ux"`).
+    pub kind: String,
+    /// Human-readable description.
+    pub description: String,
+}
+
+/// Typed `--json` envelope emitted by `vsp show` for a canonical preset, user profile, or legacy alias.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowPresetDto {
+    /// Legacy alias resolution notice when looked up via a legacy alias.
+    pub alias: Option<String>,
+    /// Human-readable preset or user-profile description.
+    pub description: String,
+    /// Pack IDs explicitly excluded by the recipe.
+    pub exclude_modules: Vec<String>,
+    /// Catalog preset or pack extended by a custom user profile.
+    pub extends: Option<String>,
+    /// Compiled extension IDs included in this preset or user profile.
+    pub extensions: Vec<String>,
+    /// Extra exact-ID extensions and trust tiers for a custom user profile.
+    pub extra_extensions: Option<Vec<ExtraExtension>>,
+    /// Target kind (`"preset"` or `"user-profile"`).
+    pub kind: String,
+    /// Directly declared pack/module IDs in the recipe.
+    pub modules: Vec<String>,
+    /// Canonical preset or user-profile name.
+    pub name: String,
+    /// Topologically resolved pack/module IDs.
+    pub resolved_modules: Vec<String>,
+    /// Count of compiled profile setting keys.
+    pub settings_count: usize,
+    /// Whether the recipe inherits catalog defaults (`useDefaults`).
+    pub use_defaults: bool,
+}
+
+/// Typed `--json` envelope emitted by `vsp show` for a capability, toolchain, or UX pack.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowPackDto {
+    /// Mutually exclusive pack IDs.
+    pub conflicts: Vec<String>,
+    /// Companion packs enabled by default alongside this pack.
+    pub default_with: Vec<String>,
+    /// Human-readable pack description.
+    pub description: String,
+    /// Extension lists (`workspace`, `profile`, `unwanted`) declared by the pack.
+    pub extensions: ModuleExtensions,
+    /// Whether the pack declares workspace auto-detection rules.
+    pub has_detect: bool,
+    /// Whether the pack contributes workspace tasks (`tasks.json`).
+    pub has_tasks: bool,
+    /// Pack identifier.
+    pub id: String,
+    /// Pack kind (`"core"`, `"toolchain"`, `"capability"`, or `"ux"`).
+    pub kind: String,
+    /// Number of profile-scoped setting keys contributed by the pack.
+    pub profile_settings_count: usize,
+    /// Required dependency pack IDs.
+    pub requires: Vec<String>,
+    /// Number of workspace-scoped setting keys contributed by the pack.
+    pub workspace_settings_count: usize,
+}
+
+/// Typed `--json` envelope emitted by `vsp export` and `vsp dev dist`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ExportDistReportDto {
+    /// Filenames of materialized legacy alias `.code-profile` bundles generated.
+    pub alias_bundles: Vec<String>,
+    /// Filenames of canonical `.code-profile` bundles generated.
+    pub canonical_bundles: Vec<String>,
+    /// Number of SHA-256 digest entries written (or planned).
+    pub checksum_count: usize,
+    /// Whether `--dry-run` prevented file writes.
+    pub dry_run: bool,
+    /// Output directory containing generated `.code-profile` bundles.
+    pub out_dir: String,
+    /// Deterministic list of output file paths written (or planned under `--dry-run`).
+    pub planned_paths: Vec<String>,
+    /// Path to the generated `SHA256SUMS` manifest.
+    pub sha256sums: String,
+}
+
+/// Typed `--json` envelope emitted by `vsp dev test`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DevTestReportDto {
+    /// Command to run the full Bash/BATS test suite.
+    pub bats_suite: String,
+    /// Command to run the Rust unit and integration test suite.
+    pub rust_suite: String,
 }
 
 /// Unified CLI for Artagon VS Code profiles, capability packs, and workspace plans.
@@ -332,7 +541,7 @@ pub enum ListKind {
     Installed,
 }
 
-/// Shell targets accepted by `vsp completions`.
+/// Shell targets accepted by `vsp completions` and legacy `vspcli completions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CompletionShell {
     /// GNU Bash completion script.
@@ -341,6 +550,314 @@ pub enum CompletionShell {
     Zsh,
     /// Fish completion script.
     Fish,
+}
+
+impl CompletionShell {
+    /// Parses a shell name (`"bash"`, `"zsh"`, or `"fish"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::UsageOrConfig`] (exit `4`) for an unsupported shell name.
+    pub fn parse(raw: &str) -> VspResult<Self> {
+        match raw {
+            "bash" => Ok(Self::Bash),
+            "zsh" => Ok(Self::Zsh),
+            "fish" => Ok(Self::Fish),
+            other => Err(VspError::UsageOrConfig(format!(
+                "unsupported shell '{other}' (supported: bash, zsh, fish)"
+            ))),
+        }
+    }
+
+    /// Returns the canonical lowercase shell name (`"bash"`, `"zsh"`, or `"fish"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+        }
+    }
+}
+
+impl fmt::Display for CompletionShell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CompletionShell {
+    type Err = VspError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Validated AI selection combining `--ai <MODE>` and `--no-ai`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiSelection {
+    /// No explicit CLI AI flag was given (personal or preset defaults apply).
+    Unspecified,
+    /// Explicit CLI AI mode (`--ai full|copilot|off` or `--no-ai`).
+    Explicit(AiMode),
+}
+
+impl AiSelection {
+    /// Resolves `--ai` and `--no-ai` flags, rejecting contradictory `--no-ai` + `--ai full|copilot`
+    /// combinations with [`VspError::UsageOrConfig`] (exit `4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::UsageOrConfig`] (exit `4`) when `--no-ai` is combined with
+    /// `--ai full` or `--ai copilot`.
+    pub fn from_flags(ai: Option<AiArg>, no_ai: bool) -> VspResult<Self> {
+        match (ai, no_ai) {
+            (Some(AiArg::Full | AiArg::Copilot), true) => Err(VspError::UsageOrConfig(
+                "contradictory flags: --no-ai cannot be combined with --ai full|copilot"
+                    .to_string(),
+            )),
+            (_, true) => Ok(Self::Explicit(AiMode::Off)),
+            (Some(mode), false) => Ok(Self::Explicit(mode.into())),
+            (None, false) => Ok(Self::Unspecified),
+        }
+    }
+
+    /// Converts this selection into `Option<AiMode>`.
+    #[must_use]
+    pub const fn into_option(self) -> Option<AiMode> {
+        match self {
+            Self::Unspecified => None,
+            Self::Explicit(mode) => Some(mode),
+        }
+    }
+}
+
+/// Validated extension pruning selection combining `--prune`, `--prune-mode`, `--prune-retired`,
+/// and `--prune-unmanaged`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneSelection {
+    /// Extension pruning is disabled.
+    None,
+    /// Prune catalog-retired (plus superseded/removed) extensions.
+    Retired,
+    /// Prune retired AND catalog-known unmanaged extensions.
+    Unmanaged,
+}
+
+impl PruneSelection {
+    /// Resolves the effective pruning mode with precedence:
+    /// `--prune-mode` > `--prune-unmanaged` > `--prune[=MODE]` > `--prune-retired`.
+    #[must_use]
+    pub fn from_flags(
+        prune: Option<PruneArg>,
+        prune_mode: Option<PruneArg>,
+        prune_retired: bool,
+        prune_unmanaged: bool,
+    ) -> Self {
+        let mode = if let Some(pm) = prune_mode {
+            Some(PruneMode::from(pm))
+        } else if prune_unmanaged {
+            Some(PruneMode::Unmanaged)
+        } else if let Some(p) = prune {
+            Some(PruneMode::from(p))
+        } else if prune_retired {
+            Some(PruneMode::Retired)
+        } else {
+            None
+        };
+        match mode {
+            None => Self::None,
+            Some(PruneMode::Retired) => Self::Retired,
+            Some(PruneMode::Unmanaged) => Self::Unmanaged,
+        }
+    }
+
+    /// Converts this selection into `Option<PruneMode>`.
+    #[must_use]
+    pub const fn into_option(self) -> Option<PruneMode> {
+        match self {
+            Self::None => None,
+            Self::Retired => Some(PruneMode::Retired),
+            Self::Unmanaged => Some(PruneMode::Unmanaged),
+        }
+    }
+}
+
+/// Validated target selector for `vsp show`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShowTarget {
+    /// Force lookup as a capability, toolchain, or UX pack (`--pack` or `pack:<id>`).
+    Pack(String),
+    /// Force lookup as a preset, user profile, or legacy alias (`--preset` or `preset:<name>`).
+    Preset(String),
+    /// Auto-resolve preset/alias first, then pack.
+    Auto(String),
+}
+
+impl ShowTarget {
+    /// Parses `vsp show <NAME> [--pack|--preset]`, validating prefix/flag compatibility before
+    /// any catalog or configuration load.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::UsageOrConfig`] (exit `4`) when `--pack` and `--preset` conflict,
+    /// when a prefix contradicts a flag, or when a prefixed name is empty.
+    pub fn parse(raw: &str, pack_flag: bool, preset_flag: bool) -> VspResult<Self> {
+        if pack_flag && preset_flag {
+            return Err(VspError::UsageOrConfig(
+                "cannot combine --pack and --preset".to_string(),
+            ));
+        }
+        if let Some(stripped) = raw.strip_prefix("pack:") {
+            if preset_flag {
+                return Err(VspError::UsageOrConfig(
+                    "cannot combine --preset with 'pack:' prefix".to_string(),
+                ));
+            }
+            if stripped.is_empty() {
+                return Err(VspError::UsageOrConfig(
+                    "missing pack ID after 'pack:' prefix".to_string(),
+                ));
+            }
+            return Ok(Self::Pack(stripped.to_string()));
+        }
+        if let Some(stripped) = raw.strip_prefix("preset:") {
+            if pack_flag {
+                return Err(VspError::UsageOrConfig(
+                    "cannot combine --pack with 'preset:' prefix".to_string(),
+                ));
+            }
+            if stripped.is_empty() {
+                return Err(VspError::UsageOrConfig(
+                    "missing preset name after 'preset:' prefix".to_string(),
+                ));
+            }
+            return Ok(Self::Preset(stripped.to_string()));
+        }
+        if pack_flag {
+            Ok(Self::Pack(raw.to_string()))
+        } else if preset_flag {
+            Ok(Self::Preset(raw.to_string()))
+        } else {
+            Ok(Self::Auto(raw.to_string()))
+        }
+    }
+
+    /// Returns the resolved pack or preset name without any `pack:`/`preset:` prefix.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Pack(n) | Self::Preset(n) | Self::Auto(n) => n.as_str(),
+        }
+    }
+}
+
+/// Validated target selection for `vsp init`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitTarget {
+    /// Starter config with defaults only (no custom profile or `--user` target).
+    DefaultsOnly,
+    /// Target VS Code Default user profile (`--user`, optionally with `--apply`).
+    User,
+    /// Target a named profile (`-p/--profile <NAME>`, optionally with `--apply`).
+    Profile(String),
+}
+
+/// Validated pre-filesystem request model for `vsp init`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedInitRequest {
+    /// Validated target (`DefaultsOnly`, `User`, or `Profile(name)`).
+    pub target: InitTarget,
+    /// Whether to synchronize the target after writing the config (`--apply`).
+    pub apply: bool,
+    /// Whether to replace an existing config file (`--force`).
+    pub force: bool,
+    /// Optional catalog preset/pack for the custom profile (`--preset`).
+    pub preset: Option<String>,
+    /// Additional pack IDs (`--with`).
+    pub with: Vec<String>,
+    /// Excluded pack IDs (`--without`).
+    pub without: Vec<String>,
+    /// Optional `defaults.ux` value (`--ux`).
+    pub ux: Option<UxPreset>,
+    /// Validated AI selection (`--ai` / `--no-ai`).
+    pub ai: AiSelection,
+    /// Optional `defaults.rtkTerminal` value (`--rtk-terminal` -> `Some(true)`, `--no-rtk` -> `Some(false)`).
+    pub rtk_terminal: Option<bool>,
+}
+
+impl ValidatedInitRequest {
+    /// Returns `true` when any composition flag (`--preset`, `--with`, or `--without`) is present.
+    #[must_use]
+    pub fn has_composition(&self) -> bool {
+        self.preset.is_some() || !self.with.is_empty() || !self.without.is_empty()
+    }
+
+    /// Returns the target profile name when [`Self::target`] is [`InitTarget::Profile`].
+    #[must_use]
+    pub fn profile_name(&self) -> Option<&str> {
+        match &self.target {
+            InitTarget::Profile(name) => Some(name.as_str()),
+            InitTarget::DefaultsOnly | InitTarget::User => None,
+        }
+    }
+}
+
+impl TryFrom<&InitArgs> for ValidatedInitRequest {
+    type Error = VspError;
+
+    fn try_from(args: &InitArgs) -> Result<Self, Self::Error> {
+        let ai = AiSelection::from_flags(args.ai, args.no_ai)?;
+        if args.rtk_terminal && args.no_rtk {
+            return Err(VspError::UsageOrConfig(
+                "contradictory flags: --rtk-terminal cannot be combined with --no-rtk".to_string(),
+            ));
+        }
+        if args.user && args.profile.is_some() {
+            return Err(VspError::UsageOrConfig(
+                "cannot combine --user with -p/--profile".to_string(),
+            ));
+        }
+        if args.apply && !args.user && args.profile.is_none() {
+            return Err(VspError::UsageOrConfig(
+                "vsp init --apply requires a target: -p/--profile <NAME> or --user".to_string(),
+            ));
+        }
+        let has_composition =
+            args.preset.is_some() || !args.with.is_empty() || !args.without.is_empty();
+        if has_composition && args.profile.is_none() && !(args.user && args.apply) {
+            return Err(VspError::UsageOrConfig(
+                "--preset, --with, and --without require -p/--profile <NAME> (or --user --apply)"
+                    .to_string(),
+            ));
+        }
+        let rtk_terminal = if args.rtk_terminal {
+            Some(true)
+        } else if args.no_rtk {
+            Some(false)
+        } else {
+            None
+        };
+        let target = if args.user {
+            InitTarget::User
+        } else if let Some(ref name) = args.profile {
+            InitTarget::Profile(name.clone())
+        } else {
+            InitTarget::DefaultsOnly
+        };
+        Ok(Self {
+            target,
+            apply: args.apply,
+            force: args.force,
+            preset: args.preset.clone(),
+            with: args.with.clone(),
+            without: args.without.clone(),
+            ux: args.ux.map(Into::into),
+            ai,
+            rtk_terminal,
+        })
+    }
 }
 
 /// UX preset CLI value enum.
@@ -389,13 +906,14 @@ impl From<AiArg> for AiMode {
 #[derive(Debug, Clone, Args)]
 pub struct SelectorArgs {
     /// Workspace directory path.
-    #[arg(help_heading = "Target Selectors")]
+    #[arg(conflicts_with = "workspace", help_heading = "Target Selectors")]
     pub path: Option<PathBuf>,
 
     /// Explicit workspace path alias for positional `PATH`.
     #[arg(
         long = "workspace",
         value_name = "PATH",
+        conflicts_with = "path",
         help_heading = "Target Selectors"
     )]
     pub workspace: Option<PathBuf>,
@@ -460,15 +978,7 @@ impl SelectorArgs {
     /// Returns [`VspError::UsageOrConfig`] (exit `4`) when `--no-ai` is combined with
     /// `--ai full` or `--ai copilot`.
     pub fn effective_ai(&self) -> VspResult<Option<AiMode>> {
-        match (self.ai, self.no_ai) {
-            (Some(AiArg::Full | AiArg::Copilot), true) => Err(VspError::UsageOrConfig(
-                "contradictory flags: --no-ai cannot be combined with --ai full|copilot"
-                    .to_string(),
-            )),
-            (_, true) => Ok(Some(AiMode::Off)),
-            (Some(mode), false) => Ok(Some(mode.into())),
-            (None, false) => Ok(None),
-        }
+        AiSelection::from_flags(self.ai, self.no_ai).map(AiSelection::into_option)
     }
 
     /// Resolves effective workspace path, rejecting conflicting positional + `--workspace`.
@@ -548,7 +1058,7 @@ impl DiffArgs {
     /// Resolves the effective [`PruneMode`] combining `--prune-mode` and `--prune`.
     #[must_use]
     pub fn effective_prune(&self) -> Option<PruneMode> {
-        self.prune_mode.or(self.prune).map(Into::into)
+        PruneSelection::from_flags(self.prune, self.prune_mode, false, false).into_option()
     }
 
     /// Builds [`PlanExtras`] from this command's prune and lock-preview flags.
@@ -667,19 +1177,13 @@ impl SyncArgs {
     /// Resolves the effective [`PruneMode`] combining `--prune-mode`, `--prune`, `--prune-retired`, and `--prune-unmanaged`.
     #[must_use]
     pub fn effective_prune(&self) -> Option<PruneMode> {
-        if let Some(pm) = self.prune_mode {
-            return Some(pm.into());
-        }
-        if self.prune_unmanaged {
-            return Some(PruneMode::Unmanaged);
-        }
-        if let Some(p) = self.prune {
-            return Some(p.into());
-        }
-        if self.prune_retired {
-            return Some(PruneMode::Retired);
-        }
-        None
+        PruneSelection::from_flags(
+            self.prune,
+            self.prune_mode,
+            self.prune_retired,
+            self.prune_unmanaged,
+        )
+        .into_option()
     }
 }
 
@@ -798,11 +1302,11 @@ pub enum DevCommand {
     /// Validate (`--check`) or refresh (`--refresh`) `vsp.lock.json` / `catalog/extension-pins.json`.
     Pins {
         /// Verify pin manifest digests, semver versions, and Marketplace URLs.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "refresh")]
         check: bool,
 
         /// Refresh pins from the VS Code Marketplace and rewrite lockfile/manifest.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "check")]
         refresh: bool,
 
         /// Fail `--check` on any `pending_refresh` or unpinned Tier 2 entry (release gate).
@@ -822,7 +1326,7 @@ pub enum DevCommand {
 
         /// Override target VS Code semver version (e.g. `1.147.0`).
         #[arg(long = "vscode-version", value_name = "VER")]
-        vscode_version: Option<String>,
+        vscode_version: Option<CleanSemver>,
 
         /// Legacy no-op flag (`vsp dev compat` always queries Marketplace directly).
         #[arg(long = "marketplace-only", hide = true)]
@@ -835,11 +1339,11 @@ pub enum DevCommand {
     /// Check (`--check`) or synchronize (`--write`) Rust docs policy markers and `README.md` matrix.
     Docs {
         /// Verify agent doc policy markers and README matrix are in sync without modifying files.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "write")]
         check: bool,
 
         /// Rewrite agent doc policy markers and README matrix atomically.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "check")]
         write: bool,
     },
 
@@ -1082,54 +1586,6 @@ fn run_completions(
     Ok(ExitCode::Ok)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShowTargetKind {
-    Auto,
-    Pack,
-    Preset,
-}
-
-fn parse_show_target(
-    raw: &str,
-    pack_flag: bool,
-    preset_flag: bool,
-) -> VspResult<(ShowTargetKind, &str)> {
-    if let Some(stripped) = raw.strip_prefix("pack:") {
-        if preset_flag {
-            return Err(VspError::UsageOrConfig(
-                "cannot combine --preset with 'pack:' prefix".to_string(),
-            ));
-        }
-        if stripped.is_empty() {
-            return Err(VspError::UsageOrConfig(
-                "missing pack ID after 'pack:' prefix".to_string(),
-            ));
-        }
-        return Ok((ShowTargetKind::Pack, stripped));
-    }
-    if let Some(stripped) = raw.strip_prefix("preset:") {
-        if pack_flag {
-            return Err(VspError::UsageOrConfig(
-                "cannot combine --pack with 'preset:' prefix".to_string(),
-            ));
-        }
-        if stripped.is_empty() {
-            return Err(VspError::UsageOrConfig(
-                "missing preset name after 'preset:' prefix".to_string(),
-            ));
-        }
-        return Ok((ShowTargetKind::Preset, stripped));
-    }
-    let kind = if pack_flag {
-        ShowTargetKind::Pack
-    } else if preset_flag {
-        ShowTargetKind::Preset
-    } else {
-        ShowTargetKind::Auto
-    };
-    Ok((kind, raw))
-}
-
 fn run_show_cmd(
     raw_name: &str,
     pack_flag: bool,
@@ -1138,8 +1594,8 @@ fn run_show_cmd(
     config_override: Option<&Path>,
     ctx: RunContext,
 ) -> VspResult<ExitCode> {
-    let (target_kind, name) = parse_show_target(raw_name, pack_flag, preset_flag)?;
-    let scope = if target_kind == ShowTargetKind::Pack {
+    let target = ShowTarget::parse(raw_name, pack_flag, preset_flag)?;
+    let scope = if matches!(target, ShowTarget::Pack(_)) {
         UserConfigScope::SkipDefault
     } else {
         UserConfigScope::FallbackOnDefaultError
@@ -1147,10 +1603,10 @@ fn run_show_cmd(
     let (mut catalog, mut user) =
         load_catalog_with_user_scoped(catalog_override, config_override, scope, ctx)?;
 
-    let is_builtin = match target_kind {
-        ShowTargetKind::Pack => catalog.modules.contains_key(name),
-        ShowTargetKind::Preset => is_builtin_preset_or_alias(&catalog, name),
-        ShowTargetKind::Auto => {
+    let is_builtin = match &target {
+        ShowTarget::Pack(name) => catalog.modules.contains_key(name),
+        ShowTarget::Preset(name) => is_builtin_preset_or_alias(&catalog, name),
+        ShowTarget::Auto(name) => {
             catalog.modules.contains_key(name) || is_builtin_preset_or_alias(&catalog, name)
         }
     };
@@ -1162,25 +1618,22 @@ fn run_show_cmd(
         user.emit_fallback_warnings(ctx);
     }
 
-    match target_kind {
-        ShowTargetKind::Preset => {
+    match &target {
+        ShowTarget::Preset(name) => {
             catalog.materialize_implicit_preset(name);
         }
-        ShowTargetKind::Auto => {
+        ShowTarget::Auto(name) => {
             // A toolchain pack ID shows the pack. `--preset <toolchain>` uses its implicit
             // preset, which `show` reports for a name that is not a pack or preset alias.
             if !catalog.modules.contains_key(name) {
                 catalog.materialize_implicit_preset(name);
             }
         }
-        ShowTargetKind::Pack => {}
+        ShowTarget::Pack(_) => {}
     }
 
-    verbose_log(
-        ctx,
-        format_args!("target: show name={name} mode={target_kind:?}"),
-    );
-    run_show(&catalog, &user.overlay, name, target_kind, ctx)
+    verbose_log(ctx, format_args!("target: show {target:?}"));
+    run_show(&catalog, &user.overlay, &target, ctx)
 }
 
 fn run_diff_cmd(
@@ -1190,32 +1643,17 @@ fn run_diff_cmd(
     vscode_data_dir: Option<PathBuf>,
     ctx: RunContext,
 ) -> VspResult<ExitCode> {
-    // 1. Validate empty and conflicting selectors BEFORE loading config or catalog (ASTRA-04).
-    let has_selector = args.selector.path.is_some()
-        || args.selector.workspace.is_some()
-        || args.selector.profile.is_some()
-        || args.selector.preset.is_some()
-        || args.selector.user;
-    if !has_selector {
-        return Err(VspError::UsageOrConfig(
-            "vsp diff requires an explicit selector (<PATH>, -p/--profile <NAME>, --preset <NAME>, or --user)"
-                .to_string(),
-        ));
-    }
-    let _ = args.selector.effective_ai()?;
-    let effective_ws = args.selector.effective_workspace()?;
-    validate_selector_combination(SelectorKinds {
-        workspace: effective_ws.is_some(),
-        profile: args.selector.profile.is_some(),
-        user: args.selector.user,
-        from_bundle: false,
-        all: false,
-    })?;
+    // 1. Validate empty/conflicting selectors, contradictory flags, and ProfileName BEFORE
+    //    loading config or catalog (ASTRA-04).
+    let opts = args.selector.to_plan_options(vscode_data_dir)?;
+    let extras = args.to_plan_extras();
+    let mut plan_req = ValidatedPlanRequest::try_from((&opts, &extras))?;
 
     // 2. Scope user config loading: workspace diff tolerates malformed default config when
     //    using auto-detect or a built-in preset, while explicit `--config` and custom profile
     //    lookups always fail closed.
-    let scope = if effective_ws.is_some() {
+    let is_workspace = matches!(plan_req.target, PlanTarget::Workspace { .. });
+    let scope = if is_workspace {
         UserConfigScope::FallbackOnDefaultError
     } else {
         UserConfigScope::Required
@@ -1223,10 +1661,12 @@ fn run_diff_cmd(
     let (mut catalog, mut user) =
         load_catalog_with_user_scoped(catalog_override, config_override, scope, ctx)?;
 
-    if effective_ws.is_some() {
-        let needs_custom_preset = args
-            .selector
-            .preset
+    if let PlanTarget::Workspace {
+        ref path,
+        ref preset,
+    } = plan_req.target
+    {
+        let needs_custom_preset = preset
             .as_deref()
             .is_some_and(|p| !is_builtin_preset_or_alias(&catalog, p));
         if needs_custom_preset {
@@ -1234,29 +1674,19 @@ fn run_diff_cmd(
         } else {
             user.emit_fallback_warnings(ctx);
         }
-    }
-
-    if let Some(ref ws_path) = effective_ws {
-        check_workspace_path_profile_hint("diff", ws_path, &catalog, &user.overlay)?;
+        check_workspace_path_profile_hint("diff", path, &catalog, &user.overlay)?;
     }
 
     materialize_selector_presets(&mut catalog, &args.selector);
-    let mut opts = args.selector.to_plan_options(vscode_data_dir)?;
-    apply_user_context_to_plan(&catalog, &mut opts, &args.selector, &user, false);
-    let extras = args.to_plan_extras();
+    apply_user_context_to_plan_req(&catalog, &mut plan_req, &args.selector, &user, false);
     verbose_log(
         ctx,
         format_args!(
-            "target: diff workspace={:?} profile={:?} preset={:?} user={} prune={:?} allow_unlocked={}",
-            opts.workspace_path,
-            opts.profile,
-            opts.preset,
-            opts.user,
-            extras.effective_prune(),
-            extras.allow_unlocked
+            "target: diff target={:?} prune={:?} allow_unlocked={}",
+            plan_req.target, plan_req.prune, plan_req.allow_unlocked
         ),
     );
-    let plan = compute_plan_with_extras(&catalog, &opts, &extras)
+    let plan = compute_validated_plan(&catalog, &plan_req)
         .map_err(|err| enrich_unknown_profile_error("diff", &args.selector, err))?;
     print_plan(&plan, ctx)?;
     Ok(plan_exit_code(&plan, args.check))
@@ -1381,41 +1811,45 @@ fn run_sync_cmd(
     vscode_data_dir: Option<PathBuf>,
     ctx: RunContext,
 ) -> VspResult<ExitCode> {
-    let has_phase2_selector = args.from.is_some() || args.all;
-    let has_std_selector = args.selector.path.is_some()
-        || args.selector.workspace.is_some()
-        || args.selector.profile.is_some()
-        || args.selector.preset.is_some()
-        || args.selector.user;
-    if !has_std_selector && !has_phase2_selector {
-        return Err(VspError::UsageOrConfig(
-            "vsp sync requires an explicit selector (<PATH>, -p/--profile, --preset, --user, --from, or --all)"
-                .to_string(),
-        ));
-    }
+    // 1. Validate selectors, contradictory flags, --extensions-only rules, and ProfileName
+    //    BEFORE loading config or catalog (`sync --dry-run --all -p x` is exit 4, not a preview).
     let effective_ai = args.selector.effective_ai()?;
     let effective_ws = args.selector.effective_workspace()?;
-    // The same contradictory-selector rules as the mutating engine, applied before
-    // any preview is printed (`sync --dry-run --all -p x` is exit 4, not a preview).
-    validate_selector_combination(SelectorKinds {
-        workspace: effective_ws.is_some(),
-        profile: args.selector.profile.is_some(),
+    let effective_prune = args.effective_prune();
+    let initial_sync_opts = SyncOptions {
+        workspace_path: effective_ws,
+        profile: args.selector.profile.clone(),
+        preset: args.selector.preset.clone(),
+        from_bundle: args.from.clone(),
         user: args.selector.user,
-        from_bundle: args.from.is_some(),
         all: args.all,
-    })?;
-    if args.extensions_only && (effective_ws.is_some() || args.selector.user || args.from.is_some())
+        compromised_only: args.compromised_only,
+        with_modules: args.selector.with.clone(),
+        without_modules: args.selector.without.clone(),
+        ux: args.selector.ux.map(Into::into),
+        ai: effective_ai,
+        prune: effective_prune,
+        repair_pins: args.repair_pins,
+        allow_unlocked: args.allow_unlocked,
+        allow_unsafe_settings: args.allow_unsafe_settings,
+        force: args.force,
+        yes: ctx.yes,
+        no_batch: args.no_batch,
+        no_rtk: args.no_rtk,
+        vscode_data_dir,
+        user_overlay: UserOverlay::default(),
+        extensions_only: args.extensions_only,
+    };
+    let mut sync_req = ValidatedSyncRequest::try_from(&initial_sync_opts)?;
+
+    if let SyncTarget::Bundle {
+        ref bundle_path, ..
+    } = sync_req.target
     {
-        return Err(VspError::UsageOrConfig(
-            "--extensions-only applies to a profile target (-p/--profile, --preset) or --all only"
-                .to_string(),
-        ));
-    }
-    if let Some(ref bundle) = args.from {
-        if !bundle.is_file() {
+        if !bundle_path.is_file() {
             return Err(VspError::TargetMissing(format!(
                 "bundle file not found: {}",
-                bundle.display()
+                bundle_path.display()
             )));
         }
     }
@@ -1424,8 +1858,10 @@ fn run_sync_cmd(
     // import (`--from`) must work when the personal user config is broken or stale
     // after a catalog update. Workspace sync using built-in presets/auto-detect also
     // falls back on default config errors while explicit `--config` always fails closed.
-    let is_emergency_or_bundle = args.compromised_only || args.from.is_some();
-    let scope = if is_emergency_or_bundle || effective_ws.is_some() {
+    let is_emergency_or_bundle =
+        args.compromised_only || matches!(sync_req.target, SyncTarget::Bundle { .. });
+    let is_workspace = matches!(sync_req.target, SyncTarget::Workspace { .. });
+    let scope = if is_emergency_or_bundle || is_workspace {
         UserConfigScope::FallbackOnDefaultError
     } else {
         UserConfigScope::Required
@@ -1445,10 +1881,8 @@ fn run_sync_cmd(
                 "vsp: WARNING: custom profiles, defaults, and extraExtensions are not applied; fix the config (see 'vsp doctor')"
             );
         }
-    } else if effective_ws.is_some() {
-        let needs_custom_preset = args
-            .selector
-            .preset
+    } else if let SyncTarget::Workspace { ref preset, .. } = sync_req.target {
+        let needs_custom_preset = preset
             .as_deref()
             .is_some_and(|p| !is_builtin_preset_or_alias(&catalog, p));
         if needs_custom_preset {
@@ -1458,38 +1892,52 @@ fn run_sync_cmd(
         }
     }
 
-    if let Some(ref ws_path) = effective_ws {
-        check_workspace_path_profile_hint("sync", ws_path, &catalog, &user.overlay)?;
+    if let SyncTarget::Workspace { ref path, .. } = sync_req.target {
+        check_workspace_path_profile_hint("sync", path, &catalog, &user.overlay)?;
     }
 
     materialize_selector_presets(&mut catalog, &args.selector);
-    let effective_prune = args.effective_prune();
 
     // Unified read-only planner path: `vsp sync --dry-run` emits the EXACT same
     // `vsp-plan/v1` JSON and text output as `vsp diff`, and exits `5` when `would_refuse`
     // is non-empty so dry-run accurately predicts apply refusals.
-    if ctx.dry_run && has_std_selector && args.from.is_none() && !args.all && !args.compromised_only
+    if ctx.dry_run
+        && !args.compromised_only
+        && matches!(
+            sync_req.target,
+            SyncTarget::Workspace { .. } | SyncTarget::Profile { .. } | SyncTarget::User { .. }
+        )
     {
-        let mut opts = args.selector.to_plan_options(vscode_data_dir)?;
-        apply_user_context_to_plan(&catalog, &mut opts, &args.selector, &user, args.no_rtk);
-        let extras = PlanExtras {
-            prune: effective_prune.is_some(),
-            prune_mode: effective_prune,
-            allow_unlocked: args.allow_unlocked,
+        let plan_target = match sync_req.target {
+            SyncTarget::Workspace { path, preset } => PlanTarget::Workspace { path, preset },
+            SyncTarget::Profile { name, preset, .. } => PlanTarget::Profile { name, preset },
+            SyncTarget::User { preset } => PlanTarget::User { preset },
+            SyncTarget::Bundle { .. } | SyncTarget::AllSweep { .. } => {
+                return Err(VspError::Operational(
+                    "internal error: non-plan sync target reached planner dry-run".to_string(),
+                ));
+            }
         };
+        let mut plan_req = ValidatedPlanRequest {
+            target: plan_target,
+            with_modules: sync_req.with_modules,
+            without_modules: sync_req.without_modules,
+            ux: sync_req.ux,
+            ai: sync_req.ai,
+            vscode_data_dir: sync_req.vscode_data_dir,
+            user_overlay: UserOverlay::default(),
+            prune: sync_req.prune,
+            allow_unlocked: sync_req.allow_unlocked,
+        };
+        apply_user_context_to_plan_req(&catalog, &mut plan_req, &args.selector, &user, args.no_rtk);
         verbose_log(
             ctx,
             format_args!(
-                "target: sync --dry-run workspace={:?} profile={:?} preset={:?} user={} prune={:?} allow_unlocked={}",
-                opts.workspace_path,
-                opts.profile,
-                opts.preset,
-                opts.user,
-                extras.effective_prune(),
-                extras.allow_unlocked
+                "target: sync --dry-run target={:?} prune={:?} allow_unlocked={}",
+                plan_req.target, plan_req.prune, plan_req.allow_unlocked
             ),
         );
-        let mut plan = compute_plan_with_extras(&catalog, &opts, &extras)
+        let mut plan = compute_validated_plan(&catalog, &plan_req)
             .map_err(|err| enrich_unknown_profile_error("sync", &args.selector, err))?;
         if args.extensions_only {
             // An extensions-only sync writes no settings, so the preview shows none.
@@ -1509,65 +1957,34 @@ fn run_sync_cmd(
 
     // Personal defaults apply to a single personal target only: not to workspaces,
     // bundle imports, `--all` sweeps, or `--compromised-only` remediation.
-    let defaults_apply = personal_defaults_apply(&args.selector)
-        && args.from.is_none()
-        && !args.all
-        && !args.compromised_only;
-    let personal = if defaults_apply {
-        resolve_personal_defaults(
+    let defaults_apply = matches!(
+        sync_req.target,
+        SyncTarget::Profile {
+            compromised_only: false,
+            ..
+        } | SyncTarget::User { .. }
+    ) && !args.compromised_only;
+    if defaults_apply {
+        let personal = resolve_personal_defaults(
             &catalog,
             &args.selector,
-            args.selector.ux.map(Into::into),
-            effective_ai,
+            sync_req.ux,
+            sync_req.ai,
             args.no_rtk,
             user.defaults(),
-        )
-    } else {
-        PersonalDefaults {
-            ux: args.selector.ux.map(Into::into),
-            ai: effective_ai,
-            with_modules: args.selector.with.clone(),
-            no_rtk: args.no_rtk,
-        }
-    };
-
-    let sync_opts = SyncOptions {
-        workspace_path: effective_ws,
-        profile: args.selector.profile.clone(),
-        preset: args.selector.preset.clone(),
-        from_bundle: args.from.clone(),
-        user: args.selector.user,
-        all: args.all,
-        compromised_only: args.compromised_only,
-        with_modules: personal.with_modules,
-        without_modules: args.selector.without.clone(),
-        ux: personal.ux,
-        ai: personal.ai,
-        prune: effective_prune,
-        repair_pins: args.repair_pins,
-        allow_unlocked: args.allow_unlocked,
-        allow_unsafe_settings: args.allow_unsafe_settings,
-        force: args.force,
-        yes: ctx.yes,
-        no_batch: args.no_batch,
-        no_rtk: personal.no_rtk,
-        vscode_data_dir,
-        user_overlay: user.overlay,
-        extensions_only: args.extensions_only,
-    };
+        );
+        sync_req.ux = personal.ux;
+        sync_req.ai = personal.ai;
+        sync_req.with_modules = personal.with_modules;
+        sync_req.no_rtk = personal.no_rtk;
+    }
+    sync_req.user_overlay = user.overlay;
 
     verbose_log(
         ctx,
         format_args!(
-            "target: sync workspace={:?} profile={:?} preset={:?} user={} all={} from={:?} extensions_only={} dry_run={}",
-            sync_opts.workspace_path,
-            sync_opts.profile,
-            sync_opts.preset,
-            sync_opts.user,
-            sync_opts.all,
-            sync_opts.from_bundle,
-            sync_opts.extensions_only,
-            ctx.dry_run
+            "target: sync target={:?} dry_run={}",
+            sync_req.target, ctx.dry_run
         ),
     );
 
@@ -1575,19 +1992,23 @@ fn run_sync_cmd(
         // `--from`, `--all`, and `--compromised-only` previews. A bundle goes
         // through the full pre-mutation validation of the real import (checksum,
         // schema, deny-list, profile name, extension IDs, publisher allowlist).
-        let bundle_plan = match &sync_opts.from_bundle {
-            Some(bundle) => Some(prepare_bundle_import(&catalog, bundle, &sync_opts)?),
-            None => None,
+        let bundle_plan = match &sync_req.target {
+            SyncTarget::Bundle { bundle_path, .. } => Some(prepare_bundle_import(
+                &catalog,
+                bundle_path,
+                &initial_sync_opts,
+            )?),
+            _ => None,
         };
         if ctx.json {
-            let payload = serde_json::json!({
-                "dry_run": true,
-                "all": args.all,
-                "compromised_only": args.compromised_only,
-                "from": args.from.as_ref().map(|p| p.display().to_string()),
-                "profile": args.selector.profile,
-                "bundle": bundle_plan,
-            });
+            let payload = SyncDryRunMetaDto {
+                all: args.all,
+                bundle: bundle_plan,
+                compromised_only: args.compromised_only,
+                dry_run: true,
+                from: args.from.as_ref().map(|p| p.display().to_string()),
+                profile: args.selector.profile.clone(),
+            };
             write_stdout(&to_canonical_json_string(&payload)?)?;
         } else if !ctx.quiet {
             let mut out = String::new();
@@ -1618,7 +2039,7 @@ fn run_sync_cmd(
         return Ok(ExitCode::Ok);
     }
 
-    let report = run_sync(&catalog, &sync_opts)
+    let report = run_validated_sync(&catalog, &sync_req)
         .map_err(|err| enrich_unknown_profile_error("sync", &args.selector, err))?;
     print_sync_report(&report, ctx)?;
     Ok(ExitCode::Ok)
@@ -1631,38 +2052,37 @@ fn run_open_cmd(
     vscode_data_dir: Option<PathBuf>,
     ctx: RunContext,
 ) -> VspResult<ExitCode> {
-    if args.profile.is_none() && args.path.is_none() {
-        return Err(VspError::UsageOrConfig(
-            "vsp open requires -p/--profile <NAME> or <PATH>".to_string(),
-        ));
-    }
+    let pre_opts = OpenOptions {
+        path: args.path.clone(),
+        profile: args.profile.clone(),
+        sync_first: args.sync,
+        dry_run: ctx.dry_run,
+        json: ctx.json,
+        quiet: ctx.quiet,
+        vscode_data_dir,
+        yes: ctx.yes,
+        force: args.force,
+        ..Default::default()
+    };
+    let mut open_req = ValidatedOpenRequest::try_from(&pre_opts)?;
     let (mut catalog, user) = load_catalog_with_user_scoped(
         catalog_override,
         config_override,
         UserConfigScope::Required,
         ctx,
     )?;
-    if let Some(name) = &args.profile {
-        catalog.materialize_implicit_preset(name);
+    if let Some(profile) = open_req.target.profile() {
+        catalog.materialize_implicit_preset(profile.as_str());
     }
-    let open_opts = build_open_options(
-        &catalog,
-        args.profile.clone(),
-        args.path.clone(),
-        args.sync,
-        args.force,
-        vscode_data_dir,
-        &user,
-        ctx,
-    );
+    apply_user_context_to_open_req(&catalog, &mut open_req, &user);
     verbose_log(
         ctx,
         format_args!(
-            "target: open profile={:?} path={:?} sync={} dry_run={}",
-            open_opts.profile, open_opts.path, open_opts.sync_first, open_opts.dry_run
+            "target: open target={:?} sync={} dry_run={}",
+            open_req.target, open_req.sync_first, open_req.dry_run
         ),
     );
-    run_open(&catalog, &open_opts)
+    run_validated_open_report(&catalog, &open_req).map(|_| ExitCode::Ok)
 }
 
 fn run_use_cmd(
@@ -1672,6 +2092,20 @@ fn run_use_cmd(
     vscode_data_dir: Option<PathBuf>,
     ctx: RunContext,
 ) -> VspResult<ExitCode> {
+    let pre_opts = OpenOptions {
+        path: args.path.clone(),
+        profile: Some(args.profile.clone()),
+        sync_first: args.sync,
+        dry_run: ctx.dry_run,
+        json: ctx.json,
+        quiet: ctx.quiet,
+        vscode_data_dir,
+        yes: ctx.yes,
+        force: args.force,
+        ..Default::default()
+    };
+    let mut open_req =
+        ValidatedOpenRequest::from_use(&args.profile, args.path.as_deref(), &pre_opts)?;
     let (mut catalog, user) = load_catalog_with_user_scoped(
         catalog_override,
         config_override,
@@ -1679,16 +2113,7 @@ fn run_use_cmd(
         ctx,
     )?;
     catalog.materialize_implicit_preset(&args.profile);
-    let open_opts = build_open_options(
-        &catalog,
-        Some(args.profile.clone()),
-        args.path.clone(),
-        args.sync,
-        args.force,
-        vscode_data_dir,
-        &user,
-        ctx,
-    );
+    apply_user_context_to_open_req(&catalog, &mut open_req, &user);
     verbose_log(
         ctx,
         format_args!(
@@ -1696,24 +2121,18 @@ fn run_use_cmd(
             args.profile, args.path, args.sync, ctx.dry_run
         ),
     );
-    run_use(&catalog, &args.profile, args.path.as_deref(), &open_opts).map(|_| ExitCode::Ok)
+    run_validated_open_report(&catalog, &open_req).map(|_| ExitCode::Ok)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_open_options(
+fn apply_user_context_to_open_req(
     catalog: &WorkspaceCatalog,
-    profile: Option<String>,
-    path: Option<PathBuf>,
-    sync_first: bool,
-    force: bool,
-    vscode_data_dir: Option<PathBuf>,
+    req: &mut ValidatedOpenRequest,
     user: &UserContext,
-    ctx: RunContext,
-) -> OpenOptions {
+) {
     let profile_selector = SelectorArgs {
         path: None,
         workspace: None,
-        profile: profile.clone(),
+        profile: req.target.profile().map(|p| p.as_str().to_string()),
         preset: None,
         user: false,
         with: Vec::new(),
@@ -1730,33 +2149,18 @@ fn build_open_options(
         false,
         user.defaults(),
     );
-    OpenOptions {
-        path,
-        profile,
-        sync_first,
-        dry_run: ctx.dry_run,
-        json: ctx.json,
-        quiet: ctx.quiet,
-        vscode_data_dir,
-        yes: ctx.yes,
-        force,
-        user_overlay: user.overlay.clone(),
-        ux: personal.ux,
-        ai: personal.ai,
-        with_modules: personal.with_modules,
-        no_rtk: personal.no_rtk,
-    }
+    req.user_overlay = user.overlay.clone();
+    req.ux = personal.ux;
+    req.ai = personal.ai;
+    req.with_modules = personal.with_modules;
+    req.no_rtk = personal.no_rtk;
 }
 
 fn load_catalog(catalog_override: Option<&Path>, ctx: RunContext) -> VspResult<WorkspaceCatalog> {
     let source_desc = if let Some(p) = catalog_override {
         format!("dir={}", p.display())
-    } else if let Some(env_dir) = std::env::var("VSPCLI_ROOT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        format!("env(VSPCLI_ROOT)={env_dir}")
+    } else if let Some(env_dir) = RuntimeSettings::from_env().catalog_root_override {
+        format!("env(VSPCLI_ROOT)={}", env_dir.display())
     } else {
         "embedded".to_string()
     };
@@ -1983,11 +2387,6 @@ struct PersonalDefaults {
     no_rtk: bool,
 }
 
-/// Returns `true` when the selector names a personal target (no workspace path).
-fn personal_defaults_apply(selector: &SelectorArgs) -> bool {
-    selector.path.is_none() && selector.workspace.is_none()
-}
-
 /// Combines command-line values with personal defaults. Command-line values have priority.
 ///
 /// - `defaults.ux` fills a missing `--ux`, unless the profile or preset name is a legacy
@@ -2028,7 +2427,6 @@ fn resolve_personal_defaults(
             let excluded = selector
                 .without
                 .iter()
-                .flat_map(|entry| entry.split(','))
                 .any(|id| id.trim() == "rtk-terminal");
             if !cli_no_rtk && !excluded && !out.with_modules.iter().any(|m| m == "rtk-terminal") {
                 out.with_modules.push("rtk-terminal".to_string());
@@ -2040,27 +2438,27 @@ fn resolve_personal_defaults(
     out
 }
 
-/// Applies the user overlay and (for personal targets) the personal defaults to a plan.
-fn apply_user_context_to_plan(
+/// Applies the user overlay and (for personal targets) personal defaults to a [`ValidatedPlanRequest`].
+fn apply_user_context_to_plan_req(
     catalog: &WorkspaceCatalog,
-    opts: &mut PlanOptions,
+    req: &mut ValidatedPlanRequest,
     selector: &SelectorArgs,
     user: &UserContext,
     cli_no_rtk: bool,
 ) {
-    opts.user_overlay = user.overlay.clone();
-    if personal_defaults_apply(selector) {
+    req.user_overlay = user.overlay.clone();
+    if !matches!(req.target, PlanTarget::Workspace { .. }) {
         let personal = resolve_personal_defaults(
             catalog,
             selector,
-            opts.ux,
-            opts.ai,
+            req.ux,
+            req.ai,
             cli_no_rtk,
             user.defaults(),
         );
-        opts.ux = personal.ux;
-        opts.ai = personal.ai;
-        opts.with_modules = personal.with_modules;
+        req.ux = personal.ux;
+        req.ai = personal.ai;
+        req.with_modules = personal.with_modules;
     }
 }
 
@@ -2092,7 +2490,8 @@ fn plan_exit_code(plan: &Plan, check: bool) -> ExitCode {
 /// generated completion scripts offer presets, legacy aliases, packs, and UX presets.
 ///
 /// Use the result for completion generation only. Argument parsing stays unrestricted.
-fn command_with_live_values(catalog: &WorkspaceCatalog) -> clap::Command {
+#[must_use]
+pub fn command_with_live_values(catalog: &WorkspaceCatalog) -> clap::Command {
     // The `string` feature of `clap` lets a possible value own its `String`, so the live
     // names need no `'static` lifetime.
     fn values(names: &[String]) -> PossibleValuesParser {
@@ -2146,72 +2545,33 @@ fn run_init(
     vscode_data_dir: Option<PathBuf>,
     ctx: RunContext,
 ) -> VspResult<ExitCode> {
-    // 1. Validate the flag combination before any filesystem access.
-    let ai: Option<AiMode> = match (args.ai, args.no_ai) {
-        (Some(AiArg::Full | AiArg::Copilot), true) => {
-            return Err(VspError::UsageOrConfig(
-                "contradictory flags: --no-ai cannot be combined with --ai full|copilot"
-                    .to_string(),
-            ));
-        }
-        (_, true) => Some(AiMode::Off),
-        (Some(mode), false) => Some(mode.into()),
-        (None, false) => None,
-    };
-    if args.rtk_terminal && args.no_rtk {
-        return Err(VspError::UsageOrConfig(
-            "contradictory flags: --rtk-terminal cannot be combined with --no-rtk".to_string(),
-        ));
-    }
-    if args.user && args.profile.is_some() {
-        return Err(VspError::UsageOrConfig(
-            "cannot combine --user with -p/--profile".to_string(),
-        ));
-    }
-    if args.apply && !args.user && args.profile.is_none() {
-        return Err(VspError::UsageOrConfig(
-            "vsp init --apply requires a target: -p/--profile <NAME> or --user".to_string(),
-        ));
-    }
-    let has_composition =
-        args.preset.is_some() || !args.with.is_empty() || !args.without.is_empty();
-    if has_composition && args.profile.is_none() && !(args.user && args.apply) {
-        return Err(VspError::UsageOrConfig(
-            "--preset, --with, and --without require -p/--profile <NAME> (or --user --apply)"
-                .to_string(),
-        ));
-    }
-    let rtk_terminal = if args.rtk_terminal {
-        Some(true)
-    } else if args.no_rtk {
-        Some(false)
-    } else {
-        None
-    };
+    // 1. Validate the flag combination before any catalog or filesystem access.
+    let req = ValidatedInitRequest::try_from(args)?;
+    let ai = req.ai.into_option();
 
     // 2. Build the starter text. Reject composition flags targeting a reserved built-in preset
     //    name when `--apply` is not set so user composition intent is never silently discarded.
     let catalog = load_catalog(catalog_override, ctx)?;
-    if let Some(name) = &args.profile {
+    if let Some(name) = req.profile_name() {
         let is_reserved_preset =
             catalog.profiles.contains_key(name) || catalog.resolve_alias(name).is_some();
-        if is_reserved_preset && has_composition && !args.apply {
+        if is_reserved_preset && req.has_composition() && !req.apply {
             return Err(VspError::UsageOrConfig(format!(
                 "cannot attach --preset/--with/--without to reserved built-in preset name '{name}' without --apply; pick a custom -p <name> (e.g. 'vsp init -p my-{name} --preset {name}')"
             )));
         }
     }
 
-    let custom_profile = match &args.profile {
+    let custom_profile = match req.profile_name() {
         Some(name)
             if !catalog.profiles.contains_key(name) && catalog.resolve_alias(name).is_none() =>
         {
             Some(UserProfile {
-                name: name.clone(),
+                name: name.to_string(),
                 description: String::new(),
-                extends: args.preset.clone(),
-                with: args.with.clone(),
-                without: args.without.clone(),
+                extends: req.preset.clone(),
+                with: req.with.clone(),
+                without: req.without.clone(),
                 overrides: Map::new(),
                 extra_extensions: Vec::new(),
             })
@@ -2219,9 +2579,9 @@ fn run_init(
         _ => None,
     };
     let content = render_starter_config(&StarterSeed {
-        ux: args.ux.map(Into::into),
+        ux: req.ux,
         ai,
-        rtk_terminal,
+        rtk_terminal: req.rtk_terminal,
         profile: custom_profile.clone(),
     });
 
@@ -2241,7 +2601,7 @@ fn run_init(
         format_args!(
             "target: init path={} apply={} dry_run={}",
             path.display(),
-            args.apply,
+            req.apply,
             ctx.dry_run
         ),
     );
@@ -2250,17 +2610,17 @@ fn run_init(
     let overlay = apply_user_config(&mut user_catalog, &parsed)?;
 
     // 4. Refuse to replace an existing config unless --force is given (exit 5).
-    check_user_config_target(&path, args.force)?;
+    check_user_config_target(&path, req.force)?;
 
     if ctx.dry_run {
         if ctx.json {
-            let payload = serde_json::json!({
-                "dry_run": true,
-                "path": path.display().to_string(),
-                "created": false,
-                "applied": false,
-                "content": content,
-            });
+            let payload = InitDryRunDto {
+                applied: false,
+                content,
+                created: false,
+                dry_run: true,
+                path: path.display().to_string(),
+            };
             write_stdout(&to_canonical_json_string(&payload)?)?;
         } else if !ctx.quiet {
             let mut out = String::new();
@@ -2271,7 +2631,7 @@ fn run_init(
         return Ok(ExitCode::Ok);
     }
 
-    let backup = write_user_config_with_backup(&path, &content, args.force)?;
+    let backup = write_user_config_with_backup(&path, &content, req.force)?;
     if !ctx.json && !ctx.quiet {
         let mut out = String::new();
         let _ = writeln!(out, "Wrote user config {}", path.display());
@@ -2282,51 +2642,52 @@ fn run_init(
     }
 
     // 5. Optional convergence of the selected personal target.
-    let sync_report = if args.apply {
+    let sync_report = if req.apply {
         let mut with_modules = if custom_profile.is_some() {
             Vec::new()
         } else {
-            args.with.clone()
+            req.with.clone()
         };
-        if rtk_terminal == Some(true) && !with_modules.iter().any(|m| m == "rtk-terminal") {
+        if req.rtk_terminal == Some(true) && !with_modules.iter().any(|m| m == "rtk-terminal") {
             with_modules.push("rtk-terminal".to_string());
         }
         let sync_opts = SyncOptions {
-            profile: args.profile.clone(),
+            profile: req.profile_name().map(str::to_string),
             preset: if custom_profile.is_some() {
                 None
             } else {
-                args.preset.clone()
+                req.preset.clone()
             },
-            user: args.user,
+            user: matches!(req.target, InitTarget::User),
             with_modules,
             without_modules: if custom_profile.is_some() {
                 Vec::new()
             } else {
-                args.without.clone()
+                req.without.clone()
             },
-            ux: args.ux.map(Into::into),
+            ux: req.ux,
             ai,
             yes: ctx.yes,
-            no_rtk: args.no_rtk,
+            no_rtk: req.rtk_terminal == Some(false),
             vscode_data_dir,
             user_overlay: overlay,
             ..Default::default()
         };
-        Some(run_sync(&user_catalog, &sync_opts)?)
+        let sync_req = ValidatedSyncRequest::try_from(&sync_opts)?;
+        Some(run_validated_sync(&user_catalog, &sync_req)?)
     } else {
         None
     };
 
     if ctx.json {
-        let payload = serde_json::json!({
-            "dry_run": false,
-            "path": path.display().to_string(),
-            "created": true,
-            "backup": backup.as_ref().map(|p| p.display().to_string()),
-            "applied": sync_report.is_some(),
-            "sync": sync_report,
-        });
+        let payload = InitAppliedDto {
+            applied: sync_report.is_some(),
+            backup: backup.as_ref().map(|p| p.display().to_string()),
+            created: true,
+            dry_run: false,
+            path: path.display().to_string(),
+            sync: sync_report,
+        };
         write_stdout(&to_canonical_json_string(&payload)?)?;
     } else if let Some(report) = &sync_report {
         print_sync_report(report, RunContext { json: false, ..ctx })?;
@@ -2340,7 +2701,9 @@ fn run_self(command: SelfCommand, ctx: RunContext) -> VspResult<ExitCode> {
             verbose_log(ctx, "target: self path");
             let canon = self_ops::current_executable()?;
             if ctx.json {
-                let payload = serde_json::json!({ "path": canon.display().to_string() });
+                let payload = SelfPathDto {
+                    path: canon.display().to_string(),
+                };
                 write_stdout(&to_canonical_json_string(&payload)?)?;
             } else {
                 write_stdout(&format!("{}\n", canon.display()))?;
@@ -2427,11 +2790,11 @@ fn run_list_installed(
     let mut profiles = vec!["default".to_string()];
     profiles.extend(list_storage_profiles(&store.user_dir)?);
     if ctx.json {
-        let payload = serde_json::json!({
-            "kind": "installed",
-            "user_dir": store.user_dir.display().to_string(),
-            "profiles": profiles,
-        });
+        let payload = ListInstalledDto {
+            kind: "installed".to_string(),
+            profiles,
+            user_dir: store.user_dir.display().to_string(),
+        };
         write_stdout(&to_canonical_json_string(&payload)?)?;
     } else {
         let detailed = long || io::stdout().is_terminal();
@@ -2463,28 +2826,21 @@ fn run_list(
     long: bool,
     ctx: RunContext,
 ) -> VspResult<ExitCode> {
-    #[derive(Serialize)]
-    struct ListItem<'a> {
-        id: &'a str,
-        kind: &'a str,
-        description: &'a str,
-    }
-
     let detailed = long || io::stdout().is_terminal();
 
     match kind {
         ListKind::Presets => {
-            let items: Vec<ListItem<'_>> = catalog
+            let items: Vec<ListItemDto> = catalog
                 .profiles
                 .values()
-                .map(|p| ListItem {
-                    id: &p.name,
+                .map(|p| ListItemDto {
+                    id: p.name.clone(),
                     kind: if overlay.is_user_profile(&p.name) {
-                        "user-profile"
+                        "user-profile".to_string()
                     } else {
-                        "preset"
+                        "preset".to_string()
                     },
-                    description: &p.description,
+                    description: p.description.clone(),
                 })
                 .collect();
             if ctx.json {
@@ -2515,14 +2871,14 @@ fn run_list(
             }
         }
         ListKind::Packs => {
-            let items: Vec<ListItem<'_>> = catalog
+            let items: Vec<ListItemDto> = catalog
                 .modules
                 .values()
                 .filter(|m| m.manifest.kind != ModuleKind::Ux)
-                .map(|m| ListItem {
-                    id: &m.manifest.id,
-                    kind: m.manifest.kind.as_str(),
-                    description: &m.manifest.description,
+                .map(|m| ListItemDto {
+                    id: m.manifest.id.clone(),
+                    kind: m.manifest.kind.as_str().to_string(),
+                    description: m.manifest.description.clone(),
                 })
                 .collect();
             if ctx.json {
@@ -2553,14 +2909,14 @@ fn run_list(
             }
         }
         ListKind::Ux => {
-            let items: Vec<ListItem<'_>> = catalog
+            let items: Vec<ListItemDto> = catalog
                 .modules
                 .values()
                 .filter(|m| m.manifest.kind == ModuleKind::Ux)
-                .map(|m| ListItem {
-                    id: &m.manifest.id,
-                    kind: "ux",
-                    description: &m.manifest.description,
+                .map(|m| ListItemDto {
+                    id: m.manifest.id.clone(),
+                    kind: "ux".to_string(),
+                    description: m.manifest.description.clone(),
                 })
                 .collect();
             if ctx.json {
@@ -2592,11 +2948,11 @@ fn run_list(
 fn run_show(
     catalog: &WorkspaceCatalog,
     overlay: &UserOverlay,
-    name: &str,
-    target_kind: ShowTargetKind,
+    target: &ShowTarget,
     ctx: RunContext,
 ) -> VspResult<ExitCode> {
-    if target_kind != ShowTargetKind::Pack {
+    let name = target.name();
+    if !matches!(target, ShowTarget::Pack(_)) {
         // Check legacy alias first.
         let (lookup_name, legacy_note) = match catalog.resolve_alias(name) {
             Some((canon, ux)) => (
@@ -2617,38 +2973,37 @@ fn run_show(
             )?;
             let settings = compile_canonical_profile_settings(catalog, &lookup_name)?;
             let exts = compile_profile_extensions(catalog, &resolved)?;
-            let mut ext_ids: Vec<&str> = exts.iter().map(|e| e.identifier.id.as_str()).collect();
+            let mut ext_ids: Vec<String> = exts.iter().map(|e| e.identifier.id.clone()).collect();
 
             // A custom user profile also lists its exact-ID extra extensions and their tiers.
             let user_profile = overlay.profiles.get(&lookup_name);
             if let Some(up) = user_profile {
                 for extra in &up.extra_extensions {
                     if !ext_ids.iter().any(|id| id.eq_ignore_ascii_case(&extra.id)) {
-                        ext_ids.push(extra.id.as_str());
+                        ext_ids.push(extra.id.clone());
                     }
                 }
             }
 
             if ctx.json {
-                let mut payload = serde_json::json!({
-                    "kind": if user_profile.is_some() { "user-profile" } else { "preset" },
-                    "name": recipe.name,
-                    "description": recipe.description,
-                    "alias": legacy_note,
-                    "useDefaults": recipe.use_defaults,
-                    "modules": recipe.modules,
-                    "excludeModules": recipe.exclude_modules,
-                    "resolvedModules": resolved,
-                    "settingsCount": settings.len(),
-                    "extensions": ext_ids,
-                });
-                if let (Some(up), Some(obj)) = (user_profile, payload.as_object_mut()) {
-                    obj.insert("extends".to_string(), serde_json::json!(up.extends));
-                    obj.insert(
-                        "extraExtensions".to_string(),
-                        serde_json::json!(up.extra_extensions),
-                    );
-                }
+                let payload = ShowPresetDto {
+                    alias: legacy_note,
+                    description: recipe.description.clone(),
+                    exclude_modules: recipe.exclude_modules.clone(),
+                    extends: user_profile.and_then(|up| up.extends.clone()),
+                    extensions: ext_ids,
+                    extra_extensions: user_profile.map(|up| up.extra_extensions.clone()),
+                    kind: if user_profile.is_some() {
+                        "user-profile".to_string()
+                    } else {
+                        "preset".to_string()
+                    },
+                    modules: recipe.modules.clone(),
+                    name: recipe.name.clone(),
+                    resolved_modules: resolved,
+                    settings_count: settings.len(),
+                    use_defaults: recipe.use_defaults,
+                };
                 write_stdout(&to_canonical_json_string(&payload)?)?;
             } else {
                 let mut out = String::new();
@@ -2690,26 +3045,26 @@ fn run_show(
             return Ok(ExitCode::Ok);
         }
 
-        if target_kind == ShowTargetKind::Preset {
+        if matches!(target, ShowTarget::Preset(_)) {
             return Err(VspError::TargetMissing(format!("unknown preset '{name}'")));
         }
     }
 
     if let Some(module) = catalog.modules.get(name) {
         if ctx.json {
-            let payload = serde_json::json!({
-                "kind": module.manifest.kind.as_str(),
-                "id": module.manifest.id,
-                "description": module.manifest.description,
-                "requires": module.manifest.requires,
-                "defaultWith": module.manifest.default_with,
-                "conflicts": module.manifest.conflicts,
-                "extensions": module.manifest.extensions,
-                "workspaceSettingsCount": module.workspace_settings.as_ref().map_or(0, serde_json::Map::len),
-                "profileSettingsCount": module.profile_settings.as_ref().map_or(0, serde_json::Map::len),
-                "hasTasks": module.tasks_doc.is_some(),
-                "hasDetect": module.manifest.detect.is_some(),
-            });
+            let payload = ShowPackDto {
+                conflicts: module.manifest.conflicts.clone(),
+                default_with: module.manifest.default_with.clone(),
+                description: module.manifest.description.clone(),
+                extensions: module.manifest.extensions.clone(),
+                has_detect: module.manifest.detect.is_some(),
+                has_tasks: module.tasks_doc.is_some(),
+                id: module.manifest.id.clone(),
+                kind: module.manifest.kind.as_str().to_string(),
+                profile_settings_count: module.profile_settings.as_ref().map_or(0, Map::len),
+                requires: module.manifest.requires.clone(),
+                workspace_settings_count: module.workspace_settings.as_ref().map_or(0, Map::len),
+            };
             write_stdout(&to_canonical_json_string(&payload)?)?;
         } else {
             let mut out = String::new();
@@ -2774,7 +3129,7 @@ fn run_show(
         return Ok(ExitCode::Ok);
     }
 
-    if target_kind == ShowTargetKind::Pack {
+    if matches!(target, ShowTarget::Pack(_)) {
         Err(VspError::TargetMissing(format!("unknown pack '{name}'")))
     } else {
         Err(VspError::TargetMissing(format!(
@@ -2870,7 +3225,7 @@ const fn task_action_label(kind: TaskChangeKind) -> &'static str {
 }
 
 fn stdout_supports_color() -> bool {
-    io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    io::stdout().is_terminal() && !RuntimeSettings::from_env().no_color
 }
 
 fn print_plan(plan: &Plan, ctx: RunContext) -> VspResult<()> {
@@ -3004,15 +3359,15 @@ fn print_dist_report(report: &crate::resolver::DistReport, ctx: RunContext) -> V
         .map(|p| p.display().to_string())
         .collect();
     if ctx.json {
-        let payload = serde_json::json!({
-            "dry_run": ctx.dry_run,
-            "out_dir": report.out_dir.display().to_string(),
-            "canonical_bundles": report.canonical_bundles,
-            "alias_bundles": report.alias_bundles,
-            "sha256sums": report.sha256sums_path.display().to_string(),
-            "checksum_count": report.checksums.len(),
-            "planned_paths": planned_paths,
-        });
+        let payload = ExportDistReportDto {
+            alias_bundles: report.alias_bundles.clone(),
+            canonical_bundles: report.canonical_bundles.clone(),
+            checksum_count: report.checksums.len(),
+            dry_run: ctx.dry_run,
+            out_dir: report.out_dir.display().to_string(),
+            planned_paths,
+            sha256sums: report.sha256sums_path.display().to_string(),
+        };
         return write_stdout(&to_canonical_json_string(&payload)?);
     }
     if !ctx.quiet {
@@ -3102,25 +3457,17 @@ fn run_dev(
             refresh,
             strict,
         } => {
+            let action = PinsAction::try_from(DevPinsOptions {
+                check,
+                refresh,
+                strict_release_gate: strict,
+                dry_run: ctx.dry_run,
+                json: ctx.json,
+                quiet: ctx.quiet,
+            })?;
             let catalog = load_catalog(catalog_override, ctx)?;
-            verbose_log(
-                ctx,
-                format_args!(
-                    "target: dev pins check={check} refresh={refresh} strict={strict} dry_run={}",
-                    ctx.dry_run
-                ),
-            );
-            run_dev_pins_with_options(
-                &catalog,
-                DevPinsOptions {
-                    check,
-                    refresh,
-                    strict_release_gate: strict,
-                    dry_run: ctx.dry_run,
-                    json: ctx.json,
-                    quiet: ctx.quiet,
-                },
-            )
+            verbose_log(ctx, format_args!("target: dev pins action={action:?}"));
+            run_dev_pins_with_action(&catalog, action, ctx.json, ctx.quiet)
         }
         DevCommand::Compat {
             all,
@@ -3139,7 +3486,7 @@ fn run_dev(
                 &CompatOptions {
                     all,
                     extensions_file,
-                    vscode_version,
+                    vscode_version: vscode_version.map(|v| v.to_string()),
                     profiles,
                 },
                 ctx.json,
@@ -3147,24 +3494,16 @@ fn run_dev(
             )
         }
         DevCommand::Docs { check, write } => {
+            let action = DocsAction::try_from(DevDocsOptions {
+                check,
+                write,
+                dry_run: ctx.dry_run,
+                json: ctx.json,
+                quiet: ctx.quiet,
+            })?;
             let catalog = load_catalog(catalog_override, ctx)?;
-            verbose_log(
-                ctx,
-                format_args!(
-                    "target: dev docs check={check} write={write} dry_run={}",
-                    ctx.dry_run
-                ),
-            );
-            run_dev_docs_with_options(
-                &catalog,
-                DevDocsOptions {
-                    check,
-                    write,
-                    dry_run: ctx.dry_run,
-                    json: ctx.json,
-                    quiet: ctx.quiet,
-                },
-            )
+            verbose_log(ctx, format_args!("target: dev docs action={action:?}"));
+            run_dev_docs_with_action(&catalog, action, ctx.json, ctx.quiet)
         }
         DevCommand::Hooks => {
             let root = resolve_repo_dir(catalog_override)?;
@@ -3188,10 +3527,10 @@ fn run_dev(
         DevCommand::Test => {
             verbose_log(ctx, "target: dev test");
             if ctx.json {
-                let payload = serde_json::json!({
-                    "rust_suite": "cargo test --workspace",
-                    "bats_suite": "bash scripts/tests/run.sh",
-                });
+                let payload = DevTestReportDto {
+                    bats_suite: "bash scripts/tests/run.sh".to_string(),
+                    rust_suite: "cargo test --workspace".to_string(),
+                };
                 write_stdout(&to_canonical_json_string(&payload)?)?;
             } else if !ctx.quiet {
                 write_stdout(
