@@ -9,13 +9,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
-use serde::Serialize;
+use garde::Validate;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use serde_with::{serde_as, DefaultOnNull};
 
 use crate::cst_merge::{
     merge_jsonc_object_str, merge_workspace_extensions_jsonc, merge_workspace_tasks_jsonc,
@@ -27,7 +31,7 @@ use crate::jsonc::parse_jsonc_value;
 use crate::model::{AiMode, ExtensionStatus, UxPreset, WorkspaceCatalog};
 use crate::plan::{
     apply_ai_overrides, apply_ux_to_map, compute_formatter_delete_paths, resolve_preset_name,
-    retired_ai_off_keys, validate_selector_combination, SelectorKinds,
+    retired_ai_off_keys, validate_non_empty_path, validate_selector_combination, SelectorKinds,
 };
 use crate::policy::{check_autonomy_denylist, check_tasks_denylist};
 use crate::provenance::{
@@ -43,20 +47,22 @@ use crate::resolver::{
     resolve_modules, resolve_profile_recipe, sha256_hex, ResolveRequest, RtkTaskMode,
     SettingsScope,
 };
+use crate::settings::RuntimeSettings;
 use crate::storage::{
     acquire_advisory_lock, effective_lock_timeout, ensure_storage_profile, is_vscode_running,
 };
+use crate::types::{ExtensionId, ProfileName};
 use crate::user_config::{ExtensionTrustTier, UserOverlay};
+use crate::validation::{ErrorClass, FieldPath, ValidationAccumulator, ValidationCode};
 use crate::vscode::{
     code_command, find_binary, find_code_binary, find_storage_profile_location, home_dir,
     list_installed_extensions, list_storage_profiles, resolve_vscode_store,
-    resolve_xdg_config_home, run_code_command, validate_profile_name, CodeExecOutput,
-    InstalledExtension, VsCodeStore,
+    resolve_xdg_config_home, run_code_command, CodeExecOutput, InstalledExtension, VsCodeStore,
 };
 use crate::vsix::{
     compute_pin_repairs, confirm_pin_downgrades, format_vsix_refusal_summary,
-    is_valid_extension_id_syntax, managed_extensions_fully_pinned, pins_file_override_path,
-    resolve_and_verify_batch, resolve_vsix_cache_dir, stage_pin_repairs, VsixVerifyOptions,
+    managed_extensions_fully_pinned, resolve_and_verify_batch, resolve_vsix_cache_dir,
+    stage_pin_repairs, VsixVerifyOptions,
 };
 
 /// Pruning mode for `vsp sync -p <NAME> --prune[=MODE]`.
@@ -120,12 +126,296 @@ pub struct SyncOptions {
     pub extensions_only: bool,
 }
 
+/// Target scope kind serialized in [`SyncReport::kind`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncReportKind {
+    /// Team-shareable workspace directory (`.vscode/{settings,extensions,tasks}.json`).
+    Workspace,
+    /// Named VS Code profile (`User/profiles/<id>/settings.json` + profile extensions).
+    Profile,
+    /// VS Code Default user profile (`User/settings.json`).
+    User,
+    /// Offline `.code-profile` bundle import (`--from`).
+    Bundle,
+    /// Global multi-profile sweep (`--all`).
+    Sweep,
+}
+
+impl SyncReportKind {
+    /// Returns the canonical lowercase wire string for this sync report kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Profile => "profile",
+            Self::User => "user",
+            Self::Bundle => "bundle",
+            Self::Sweep => "sweep",
+        }
+    }
+
+    /// Parses a canonical lowercase sync report kind string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "workspace" => Some(Self::Workspace),
+            "profile" => Some(Self::Profile),
+            "user" => Some(Self::User),
+            "bundle" => Some(Self::Bundle),
+            "sweep" => Some(Self::Sweep),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SyncReportKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for SyncReportKind {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for SyncReportKind {
+    type Err = VspError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+            .ok_or_else(|| VspError::UsageOrConfig(format!("unknown sync report kind '{s}'")))
+    }
+}
+
+impl PartialEq<&str> for SyncReportKind {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for SyncReportKind {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+/// Validated discriminated target for [`ValidatedSyncRequest`].
+///
+/// Illegal selector combinations and `--extensions-only` misuse are rejected at construction
+/// (exit `4`), and unsafe profile names are rejected immediately via [`ProfileName`] (exit `5`).
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub enum SyncTarget {
+    /// Team-shareable workspace directory (`.vscode/{settings,extensions,tasks}.json`).
+    Workspace {
+        /// Workspace directory path (positional `PATH` or `--workspace`).
+        #[garde(custom(validate_non_empty_path))]
+        path: PathBuf,
+        /// Optional explicit profile preset/recipe name (`--preset`).
+        #[garde(skip)]
+        preset: Option<String>,
+    },
+    /// Named VS Code profile (`User/profiles/<id>/settings.json` + profile extensions).
+    Profile {
+        /// Validated VS Code profile display name safe for `code` and `storage.json`.
+        #[garde(skip)]
+        name: ProfileName,
+        /// Optional explicit profile preset/recipe name (`--preset`).
+        #[garde(skip)]
+        preset: Option<String>,
+        /// Extensions-only reconciliation mode (`--extensions-only`).
+        #[garde(skip)]
+        extensions_only: bool,
+        /// Execute only Step 0 compromised/removed extension remediation (`--compromised-only`).
+        #[garde(skip)]
+        compromised_only: bool,
+    },
+    /// VS Code Default user profile (`User/settings.json`).
+    User {
+        /// Optional explicit profile preset/recipe name (`--preset`).
+        #[garde(skip)]
+        preset: Option<String>,
+    },
+    /// Offline `.code-profile` bundle import (`--from`).
+    Bundle {
+        /// Path to the `.code-profile` bundle file.
+        #[garde(custom(validate_non_empty_path))]
+        bundle_path: PathBuf,
+        /// Optional explicit target profile name (`-p/--profile`), validated upfront when present.
+        #[garde(skip)]
+        profile: Option<ProfileName>,
+        /// Allow bundle settings matching autonomy deny-list (`--allow-unsafe-settings`).
+        #[garde(skip)]
+        allow_unsafe_settings: bool,
+    },
+    /// Sweep all registered VS Code profiles + Default (`--all`).
+    AllSweep {
+        /// Execute only Step 0 compromised/removed extension remediation (`--compromised-only`).
+        #[garde(skip)]
+        compromised_only: bool,
+        /// Extensions-only reconciliation mode (`--extensions-only`).
+        #[garde(skip)]
+        extensions_only: bool,
+    },
+}
+
+/// Validated, `garde`-backed request model for [`run_validated_sync`].
+#[derive(Debug, Clone, Validate)]
+pub struct ValidatedSyncRequest {
+    /// Discriminated sync target.
+    #[garde(dive)]
+    pub target: SyncTarget,
+    /// Additional pack/module IDs (`--with`).
+    #[garde(skip)]
+    pub with_modules: Vec<String>,
+    /// Excluded pack/module IDs (`--without`).
+    #[garde(skip)]
+    pub without_modules: Vec<String>,
+    /// Optional UX preset overlay (`--ux crisp|retina|default`).
+    #[garde(skip)]
+    pub ux: Option<UxPreset>,
+    /// Optional AI mode (`--ai full|copilot|off` or `--no-ai`).
+    #[garde(skip)]
+    pub ai: Option<AiMode>,
+    /// Optional extension pruning mode (`--prune`, `--prune=retired`, `--prune=unmanaged`).
+    #[garde(skip)]
+    pub prune: Option<PruneMode>,
+    /// Stage, verify, and repair drifted pinned extensions (`--repair-pins`).
+    #[garde(skip)]
+    pub repair_pins: bool,
+    /// Bypass fail-closed VSIX pin checks selectively for pending/missing entries (`--allow-unlocked`).
+    #[garde(skip)]
+    pub allow_unlocked: bool,
+    /// Allow settings matching autonomy deny-list (`--allow-unsafe-settings`).
+    #[garde(skip)]
+    pub allow_unsafe_settings: bool,
+    /// Allow creating new `storage.json` profiles while VS Code is running (`--force`).
+    #[garde(skip)]
+    pub force: bool,
+    /// Assume yes for interactive confirmations (`-y/--yes`).
+    #[garde(skip)]
+    pub yes: bool,
+    /// Install extensions serially instead of batched (`--no-batch`).
+    #[garde(skip)]
+    pub no_batch: bool,
+    /// Skip XDG RTK wrapper emission (`--no-rtk`).
+    #[garde(skip)]
+    pub no_rtk: bool,
+    /// Override VS Code user data directory (`--vscode-data-dir`).
+    #[garde(skip)]
+    pub vscode_data_dir: Option<PathBuf>,
+    /// Resolved user-profile data from the personal user configuration.
+    #[garde(skip)]
+    pub user_overlay: UserOverlay,
+}
+
+impl TryFrom<&SyncOptions> for ValidatedSyncRequest {
+    type Error = VspError;
+
+    fn try_from(opts: &SyncOptions) -> Result<Self, Self::Error> {
+        // One shared rule set for `diff`, `sync --dry-run`, and mutating `sync`.
+        validate_selector_combination(SelectorKinds {
+            workspace: opts.workspace_path.is_some(),
+            profile: opts.profile.is_some(),
+            user: opts.user,
+            from_bundle: opts.from_bundle.is_some(),
+            all: opts.all,
+        })?;
+
+        // Extensions-only mode is defined for VS Code profiles only. Refuse it for a target
+        // whose sync is a settings write, so the flag is never ignored without notice.
+        if opts.extensions_only
+            && (opts.workspace_path.is_some() || opts.user || opts.from_bundle.is_some())
+        {
+            return Err(VspError::UsageOrConfig(
+                "--extensions-only applies to a profile target (-p/--profile, --preset) or --all only"
+                    .to_string(),
+            ));
+        }
+
+        let target = if opts.all {
+            SyncTarget::AllSweep {
+                compromised_only: opts.compromised_only,
+                extensions_only: opts.extensions_only,
+            }
+        } else if let Some(bundle_path) = &opts.from_bundle {
+            let profile = opts
+                .profile
+                .as_deref()
+                .map(ProfileName::try_new)
+                .transpose()?;
+            SyncTarget::Bundle {
+                bundle_path: bundle_path.clone(),
+                profile,
+                allow_unsafe_settings: opts.allow_unsafe_settings,
+            }
+        } else if let Some(ws_path) = &opts.workspace_path {
+            SyncTarget::Workspace {
+                path: ws_path.clone(),
+                preset: opts.preset.clone(),
+            }
+        } else if opts.user {
+            SyncTarget::User {
+                preset: opts.preset.clone(),
+            }
+        } else if opts.profile.is_some() || opts.preset.is_some() {
+            let raw_profile = opts
+                .profile
+                .as_deref()
+                .or(opts.preset.as_deref())
+                .ok_or_else(|| {
+                    VspError::UsageOrConfig("profile or preset name required".to_string())
+                })?;
+            let name = ProfileName::try_new(raw_profile)?;
+            SyncTarget::Profile {
+                name,
+                preset: opts.preset.clone(),
+                extensions_only: opts.extensions_only,
+                compromised_only: opts.compromised_only,
+            }
+        } else {
+            return Err(VspError::UsageOrConfig(
+                "vsp sync requires an explicit selector (<PATH>, -p/--profile, --preset, --user, --from, or --all)"
+                    .to_string(),
+            ));
+        };
+
+        let req = Self {
+            target,
+            with_modules: opts.with_modules.clone(),
+            without_modules: opts.without_modules.clone(),
+            ux: opts.ux,
+            ai: opts.ai,
+            prune: opts.prune,
+            repair_pins: opts.repair_pins,
+            allow_unlocked: opts.allow_unlocked,
+            allow_unsafe_settings: opts.allow_unsafe_settings,
+            force: opts.force,
+            yes: opts.yes,
+            no_batch: opts.no_batch,
+            no_rtk: opts.no_rtk,
+            vscode_data_dir: opts.vscode_data_dir.clone(),
+            user_overlay: opts.user_overlay.clone(),
+        };
+        if let Err(report) = req.validate() {
+            let mut acc = ValidationAccumulator::new("sync");
+            acc.extend_garde(report, ValidationCode::ValueConstraint, ErrorClass::Config);
+            acc.finish_vsp()?;
+        }
+        Ok(req)
+    }
+}
+
 /// Structured execution summary returned by [`run_sync`].
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncReport {
     /// Target scope synced (`workspace`, `profile`, `user`, `bundle`, or `sweep`).
-    pub kind: String,
+    pub kind: SyncReportKind,
     /// Target path or profile name.
     pub target: String,
     /// Files written or updated during sync.
@@ -173,54 +463,60 @@ pub fn workspace_sync_lock_path(ws_canon: &Path) -> PathBuf {
 
 /// Executes a mutating `vsp sync` operation according to `opts`.
 ///
+/// Validates `opts` into a [`ValidatedSyncRequest`] before routing into [`run_validated_sync`].
+///
 /// # Errors
 ///
 /// Returns [`VspError`] carrying canonical exit codes `1..=7`.
 pub fn run_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspResult<SyncReport> {
-    // One shared rule set for `diff`, `sync --dry-run`, and mutating `sync`.
-    validate_selector_combination(SelectorKinds {
-        workspace: opts.workspace_path.is_some(),
-        profile: opts.profile.is_some(),
-        user: opts.user,
-        from_bundle: opts.from_bundle.is_some(),
-        all: opts.all,
-    })?;
+    let req = ValidatedSyncRequest::try_from(opts)?;
+    run_validated_sync(catalog, &req)
+}
 
-    // Extensions-only mode is defined for VS Code profiles only. Refuse it for a target
-    // whose sync is a settings write, so the flag is never ignored without notice.
-    if opts.extensions_only
-        && (opts.workspace_path.is_some() || opts.user || opts.from_bundle.is_some())
-    {
-        return Err(VspError::UsageOrConfig(
-            "--extensions-only applies to a profile target (-p/--profile, --preset) or --all only"
-                .to_string(),
-        ));
+/// Executes a mutating `vsp sync` operation directly from a pre-validated [`ValidatedSyncRequest`].
+///
+/// # Errors
+///
+/// Returns [`VspError`] carrying canonical exit codes `1..=7`.
+pub fn run_validated_sync(
+    catalog: &WorkspaceCatalog,
+    req: &ValidatedSyncRequest,
+) -> VspResult<SyncReport> {
+    match &req.target {
+        SyncTarget::AllSweep {
+            compromised_only,
+            extensions_only,
+        } => run_all_sweep(catalog, *compromised_only, *extensions_only, req),
+        SyncTarget::Bundle {
+            bundle_path,
+            profile,
+            allow_unsafe_settings,
+        } => run_bundle_import_sync(
+            catalog,
+            bundle_path,
+            profile.as_ref(),
+            *allow_unsafe_settings,
+            req,
+        ),
+        SyncTarget::Workspace { path, preset } => {
+            run_workspace_sync(catalog, path, preset.as_deref(), req)
+        }
+        SyncTarget::User { preset } => run_user_default_sync(catalog, preset.as_deref(), req),
+        SyncTarget::Profile {
+            name,
+            preset,
+            extensions_only,
+            compromised_only,
+        } => run_profile_sync_with_code(
+            catalog,
+            name,
+            preset.as_deref(),
+            *extensions_only,
+            *compromised_only,
+            req,
+            None,
+        ),
     }
-
-    if opts.all {
-        return run_all_sweep(catalog, opts);
-    }
-
-    if let Some(bundle_path) = &opts.from_bundle {
-        return run_bundle_import_sync(catalog, bundle_path, opts);
-    }
-
-    if let Some(ws_path) = &opts.workspace_path {
-        return run_workspace_sync(catalog, ws_path, opts);
-    }
-
-    if opts.user {
-        return run_user_default_sync(catalog, opts);
-    }
-
-    if opts.profile.is_some() || opts.preset.is_some() {
-        return run_profile_sync_with_code(catalog, opts, None);
-    }
-
-    Err(VspError::UsageOrConfig(
-        "vsp sync requires an explicit selector (<PATH>, -p/--profile, --preset, --user, --from, or --all)"
-            .to_string(),
-    ))
 }
 
 fn collect_retire_on_switch_settings(
@@ -240,6 +536,10 @@ fn collect_retire_on_switch_settings(
     }
 }
 
+fn normalize_ext_id_key(raw: &str) -> String {
+    ExtensionId::try_new(raw).map_or_else(|_| raw.to_ascii_lowercase(), ExtensionId::into_inner)
+}
+
 fn collect_retire_on_switch_extensions(
     catalog: &WorkspaceCatalog,
     resolved_modules: &[String],
@@ -248,7 +548,7 @@ fn collect_retire_on_switch_extensions(
     for mod_id in resolved_modules {
         if let Some(retire) = catalog.retire_on_switch.get(mod_id) {
             for ext in &retire.extensions {
-                out.insert(ext.to_ascii_lowercase());
+                out.insert(normalize_ext_id_key(ext));
             }
         }
     }
@@ -258,7 +558,8 @@ fn collect_retire_on_switch_extensions(
 fn run_workspace_sync(
     catalog: &WorkspaceCatalog,
     ws_path: &Path,
-    opts: &SyncOptions,
+    preset: Option<&str>,
+    req: &ValidatedSyncRequest,
 ) -> VspResult<SyncReport> {
     if !ws_path.is_dir() {
         return Err(VspError::TargetMissing(format!(
@@ -287,9 +588,9 @@ fn run_workspace_sync(
     let lock_path = workspace_sync_lock_path(&ws_canon);
     let _lock = acquire_advisory_lock(&lock_path, effective_lock_timeout())?;
 
-    let (resolved_modules, ws_overrides, effective_ux) = if let Some(raw_preset) = &opts.preset {
+    let (resolved_modules, ws_overrides, effective_ux) = if let Some(raw_preset) = preset {
         let (canonical_preset, legacy_ux) = resolve_preset_name(catalog, raw_preset)?;
-        let ux = opts.ux.or(legacy_ux);
+        let ux = req.ux.or(legacy_ux);
         let recipe = catalog
             .profiles
             .get(&canonical_preset)
@@ -298,15 +599,15 @@ fn run_workspace_sync(
         let mods = resolve_profile_recipe(
             catalog,
             &canonical_preset,
-            &opts.with_modules,
-            &opts.without_modules,
+            &req.with_modules,
+            &req.without_modules,
             Some(UxPreset::Default),
-            opts.ai,
+            req.ai,
         )?;
         (mods, ov_ws, ux)
     } else {
         let det = detect_workspace(catalog, &ws_canon)?;
-        if det.toolchains.is_empty() && opts.with_modules.is_empty() {
+        if det.toolchains.is_empty() && req.with_modules.is_empty() {
             return Err(VspError::NegativeCheck(format!(
                 "no toolchain detected in {} (pass --preset <NAME> or --with <MODULE>)",
                 ws_path.display()
@@ -314,9 +615,9 @@ fn run_workspace_sync(
         }
         let mut roots = catalog.defaults.capabilities.clone();
         roots.extend(det.toolchains);
-        let mut eff_with = opts.with_modules.clone();
-        let mut eff_without = opts.without_modules.clone();
-        apply_ai_mode_to_lists(opts.ai, &mut eff_with, &mut eff_without);
+        let mut eff_with = req.with_modules.clone();
+        let mut eff_without = req.without_modules.clone();
+        apply_ai_mode_to_lists(req.ai, &mut eff_with, &mut eff_without);
         let mods = resolve_modules(
             catalog,
             &ResolveRequest {
@@ -326,7 +627,7 @@ fn run_workspace_sync(
                 cli_without: eff_without,
             },
         )?;
-        (mods, Map::new(), opts.ux)
+        (mods, Map::new(), req.ux)
     };
 
     let mut desired_settings = compile_settings(
@@ -344,7 +645,7 @@ fn run_workspace_sync(
     enforce_autonomy_gate(
         &desired_settings,
         ".vscode/settings.json",
-        opts.allow_unsafe_settings,
+        req.allow_unsafe_settings,
     )?;
 
     let desired_exts = compile_workspace_extensions(catalog, &resolved_modules)?;
@@ -467,13 +768,13 @@ fn run_workspace_sync(
         managed_settings_keys,
         managed_recommendations: new_managed_recs,
         ux: effective_ux,
-        ai_mode: opts.ai,
+        ai_mode: req.ai,
         last_sync_at: now_rfc3339_utc(),
     };
     save_workspace_provenance(&new_prov)?;
 
     Ok(SyncReport {
-        kind: "workspace".to_string(),
+        kind: SyncReportKind::Workspace,
         target: ws_canon.display().to_string(),
         files_written,
         step0_uninstalled: Vec::new(),
@@ -487,8 +788,12 @@ fn run_workspace_sync(
     })
 }
 
-fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspResult<SyncReport> {
-    let store = resolve_vscode_store(opts.vscode_data_dir.as_deref(), false)?;
+fn run_user_default_sync(
+    catalog: &WorkspaceCatalog,
+    preset: Option<&str>,
+    req: &ValidatedSyncRequest,
+) -> VspResult<SyncReport> {
+    let store = resolve_vscode_store(req.vscode_data_dir.as_deref(), false)?;
     let settings_path = store.user_dir.join("settings.json");
     check_path_contained(&store.user_dir, &settings_path)?;
 
@@ -496,7 +801,7 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
     let _lock = acquire_advisory_lock(&lock_path, effective_lock_timeout())?;
 
     let (resolved_modules, combined_ov, preset_name, effective_ux) =
-        if let Some(raw_preset) = &opts.preset {
+        if let Some(raw_preset) = preset {
             let (canon, legacy_ux) = resolve_preset_name(catalog, raw_preset)?;
             let recipe = catalog
                 .profiles
@@ -506,21 +811,21 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
             let mods = resolve_profile_recipe(
                 catalog,
                 &canon,
-                &opts.with_modules,
-                &opts.without_modules,
+                &req.with_modules,
+                &req.without_modules,
                 Some(UxPreset::Default),
-                opts.ai,
+                req.ai,
             )?;
             (
                 mods,
                 recursive_object_multiply(&ov_ws, &ov_prof),
                 Some(canon),
-                opts.ux.or(legacy_ux),
+                req.ux.or(legacy_ux),
             )
         } else {
-            let mut eff_with = opts.with_modules.clone();
-            let mut eff_without = opts.without_modules.clone();
-            apply_ai_mode_to_lists(opts.ai, &mut eff_with, &mut eff_without);
+            let mut eff_with = req.with_modules.clone();
+            let mut eff_without = req.without_modules.clone();
+            apply_ai_mode_to_lists(req.ai, &mut eff_with, &mut eff_without);
             let mods = resolve_modules(
                 catalog,
                 &ResolveRequest {
@@ -530,7 +835,7 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
                     cli_without: eff_without,
                 },
             )?;
-            (mods, Map::new(), None, opts.ux)
+            (mods, Map::new(), None, req.ux)
         };
 
     let mut desired_settings = compile_settings(
@@ -566,7 +871,7 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
 
     let mut delete_keys = Vec::new();
     apply_ai_overrides(
-        opts.ai,
+        req.ai,
         &resolved_modules,
         &mut desired_settings,
         &mut delete_keys,
@@ -575,7 +880,7 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
         apply_ux_to_map(catalog, ux, &mut desired_settings, &mut delete_keys);
     }
     if let Some(p_name) = &preset_name {
-        opts.user_overlay
+        req.user_overlay
             .apply_final_overrides(p_name, &mut desired_settings, &mut delete_keys);
     }
     // A personal override cannot re-enable extension auto-update in the Default profile.
@@ -584,10 +889,10 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
     enforce_autonomy_gate(
         &desired_settings,
         &settings_path.display().to_string(),
-        opts.allow_unsafe_settings,
+        req.allow_unsafe_settings,
     )?;
 
-    if !opts.no_rtk && resolved_modules.iter().any(|m| m == "rtk-terminal") {
+    if !req.no_rtk && resolved_modules.iter().any(|m| m == "rtk-terminal") {
         let rtk_dir = install_rtk_xdg_wrappers(&catalog.root)?;
         let rtk_settings = build_rtk_terminal_settings(&rtk_dir);
         for (k, v) in rtk_settings {
@@ -597,7 +902,7 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
 
     let existing_text = read_optional_file_text(&settings_path)?;
     let existing_map = parse_optional_object(&existing_text);
-    if opts.ai == Some(AiMode::Off) {
+    if req.ai == Some(AiMode::Off) {
         delete_keys.extend(retired_ai_off_keys(catalog, &existing_map));
         restore_quick_suggestions_if_needed(&existing_map, &mut desired_settings);
     }
@@ -643,7 +948,7 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
             .as_ref()
             .map_or_else(Vec::new, |p| p.managed_extensions.clone()),
         ux: effective_ux,
-        ai_mode: opts.ai,
+        ai_mode: req.ai,
         unlocked_bypass: prev_prov.as_ref().is_some_and(|p| p.unlocked_bypass),
         publisher_trust_bypass: prev_prov.as_ref().is_some_and(|p| p.publisher_trust_bypass),
         pins_file_override: prev_prov.as_ref().is_some_and(|p| p.pins_file_override),
@@ -655,7 +960,7 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
     save_profile_provenance(&prov)?;
 
     Ok(SyncReport {
-        kind: "user".to_string(),
+        kind: SyncReportKind::User,
         target: settings_path.display().to_string(),
         files_written: vec![settings_path.display().to_string()],
         step0_uninstalled: Vec::new(),
@@ -671,32 +976,27 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
 
 fn run_profile_sync_with_code(
     catalog: &WorkspaceCatalog,
-    opts: &SyncOptions,
+    raw_profile: &ProfileName,
+    explicit_preset: Option<&str>,
+    extensions_only: bool,
+    compromised_only: bool,
+    req: &ValidatedSyncRequest,
     resolved_code_bin: Option<&Path>,
 ) -> VspResult<SyncReport> {
-    let raw_profile = opts
-        .profile
-        .as_deref()
-        .or(opts.preset.as_deref())
-        .ok_or_else(|| VspError::UsageOrConfig("profile or preset name required".to_string()))?;
-
-    // The name goes to the `code` command line and to storage.json: validate it first.
-    validate_profile_name(raw_profile)?;
-
     // If `--compromised-only` is set on a single profile, run Step 0 directly without
     // rewriting legacy profile display names or touching settings.json!
-    if opts.compromised_only {
-        let store = resolve_vscode_store(opts.vscode_data_dir.as_deref(), true)?;
+    if compromised_only {
+        let store = resolve_vscode_store(req.vscode_data_dir.as_deref(), true)?;
         let code_bin = match resolved_code_bin {
             Some(p) => p.to_path_buf(),
             None => require_code_binary()?,
         };
-        let lock_path = profile_sync_lock_path(&store.user_dir, raw_profile);
+        let lock_path = profile_sync_lock_path(&store.user_dir, raw_profile.as_str());
         let _lock = acquire_advisory_lock(&lock_path, effective_lock_timeout())?;
-        let registered = raw_profile == "default"
-            || find_storage_profile_location(&store.user_dir, raw_profile)?.is_some();
+        let registered = raw_profile.is_default()
+            || find_storage_profile_location(&store.user_dir, raw_profile.as_str())?.is_some();
         let installed = if registered {
-            list_installed_extensions(&code_bin, &store, raw_profile)?
+            list_installed_extensions(&code_bin, &store, raw_profile.as_str())?
         } else {
             Vec::new()
         };
@@ -704,16 +1004,16 @@ fn run_profile_sync_with_code(
             catalog,
             &code_bin,
             &store,
-            raw_profile,
+            raw_profile.as_str(),
             &installed,
-            !opts.no_batch,
+            !req.no_batch,
         )?;
         if !failures.is_empty() {
-            return Err(step0_failure(raw_profile, &failures));
+            return Err(step0_failure(raw_profile.as_str(), &failures));
         }
         return Ok(SyncReport {
-            kind: "profile".to_string(),
-            target: raw_profile.to_string(),
+            kind: SyncReportKind::Profile,
+            target: raw_profile.as_str().to_string(),
             files_written: Vec::new(),
             step0_uninstalled: uninstalled,
             installed: Vec::new(),
@@ -726,20 +1026,22 @@ fn run_profile_sync_with_code(
         });
     }
 
-    let (profile_name, legacy_ux) = match catalog.resolve_alias(raw_profile) {
-        Some((canon, ux)) => (canon, Some(ux)),
-        None => (raw_profile.to_string(), None),
+    let (profile_name, legacy_ux) = match catalog.resolve_alias(raw_profile.as_str()) {
+        Some((canon, ux)) => (ProfileName::try_new(canon)?, Some(ux)),
+        None => (raw_profile.clone(), None),
     };
 
-    let (preset_name, preset_legacy_ux) = match &opts.preset {
+    let (preset_name, preset_legacy_ux) = match explicit_preset {
         Some(p) => {
             let (c, u) = resolve_preset_name(catalog, p)?;
             (Some(c), u)
         }
-        None if catalog.profiles.contains_key(&profile_name) => (Some(profile_name.clone()), None),
+        None if catalog.profiles.contains_key(profile_name.as_str()) => {
+            (Some(profile_name.as_str().to_string()), None)
+        }
         None => (None, None),
     };
-    let effective_ux = opts.ux.or(preset_legacy_ux).or(legacy_ux);
+    let effective_ux = req.ux.or(preset_legacy_ux).or(legacy_ux);
 
     let (resolved_modules, combined_ov) = if let Some(ref p_name) = preset_name {
         let recipe = catalog
@@ -750,16 +1052,16 @@ fn run_profile_sync_with_code(
         let mods = resolve_profile_recipe(
             catalog,
             p_name,
-            &opts.with_modules,
-            &opts.without_modules,
+            &req.with_modules,
+            &req.without_modules,
             Some(UxPreset::Default),
-            opts.ai,
+            req.ai,
         )?;
         (mods, recursive_object_multiply(&ov_ws, &ov_prof))
-    } else if !opts.with_modules.is_empty() {
-        let mut eff_with = opts.with_modules.clone();
-        let mut eff_without = opts.without_modules.clone();
-        apply_ai_mode_to_lists(opts.ai, &mut eff_with, &mut eff_without);
+    } else if !req.with_modules.is_empty() {
+        let mut eff_with = req.with_modules.clone();
+        let mut eff_without = req.without_modules.clone();
+        apply_ai_mode_to_lists(req.ai, &mut eff_with, &mut eff_without);
         let mods = resolve_modules(
             catalog,
             &ResolveRequest {
@@ -788,7 +1090,7 @@ fn run_profile_sync_with_code(
 
     let mut delete_keys = Vec::new();
     apply_ai_overrides(
-        opts.ai,
+        req.ai,
         &resolved_modules,
         &mut desired_settings,
         &mut delete_keys,
@@ -797,7 +1099,7 @@ fn run_profile_sync_with_code(
         apply_ux_to_map(catalog, ux, &mut desired_settings, &mut delete_keys);
     }
     if let Some(p_name) = &preset_name {
-        opts.user_overlay
+        req.user_overlay
             .apply_final_overrides(p_name, &mut desired_settings, &mut delete_keys);
     }
 
@@ -809,28 +1111,25 @@ fn run_profile_sync_with_code(
             .map(|e| e.identifier.id)
             .collect::<Vec<_>>(),
     );
+    let mut desired_lc_set: BTreeSet<String> = desired_ext_ids
+        .iter()
+        .map(|id| normalize_ext_id_key(id))
+        .collect();
 
     let mut user_unlocked_ids: Vec<String> = Vec::new();
+    let mut user_unlocked_lc: BTreeSet<String> = BTreeSet::new();
     let mut warnings: Vec<String> = Vec::new();
     if let Some(p_name) = &preset_name {
-        for extra in opts
-            .user_overlay
-            .effective_extras(catalog, p_name, opts.ai)?
-        {
+        for extra in req.user_overlay.effective_extras(catalog, p_name, req.ai)? {
+            let extra_lc = normalize_ext_id_key(&extra.id);
             match extra.tier {
                 ExtensionTrustTier::Catalog => {
-                    if !desired_ext_ids
-                        .iter()
-                        .any(|d| d.eq_ignore_ascii_case(&extra.id))
-                    {
+                    if desired_lc_set.insert(extra_lc) {
                         desired_ext_ids.push(extra.id.clone());
                     }
                 }
                 ExtensionTrustTier::UserUnlocked => {
-                    if !user_unlocked_ids
-                        .iter()
-                        .any(|u| u.eq_ignore_ascii_case(&extra.id))
-                    {
+                    if user_unlocked_lc.insert(extra_lc) {
                         user_unlocked_ids.push(extra.id.clone());
                         warnings.push(format!(
                             "user-unlocked (Tier 3): extension '{}' is catalog-external and installs by exact ID without VSIX pin verification",
@@ -843,30 +1142,34 @@ fn run_profile_sync_with_code(
     }
 
     // Pre-flight gates (ZERO mutation before all pass!).
-    validate_profile_name(&profile_name)?;
-    enforce_autonomy_gate(&desired_settings, &profile_name, opts.allow_unsafe_settings)?;
+    // `profile_name` is already validated via `ProfileName`.
+    enforce_autonomy_gate(
+        &desired_settings,
+        profile_name.as_str(),
+        req.allow_unsafe_settings,
+    )?;
     let publisher_trust_bypass = enforce_publisher_allowlist(catalog, &desired_ext_ids)?;
-    if opts.prune == Some(PruneMode::Unmanaged) && !opts.yes && !io::stdin().is_terminal() {
+    if req.prune == Some(PruneMode::Unmanaged) && !req.yes && !io::stdin().is_terminal() {
         return Err(VspError::SafetyRefusal(
             "--prune=unmanaged requires --yes (-y) in non-interactive mode".to_string(),
         ));
     }
 
-    let store = resolve_vscode_store(opts.vscode_data_dir.as_deref(), true)?;
+    let store = resolve_vscode_store(req.vscode_data_dir.as_deref(), true)?;
     check_path_contained(
         &store.user_dir,
         &store.user_dir.join("globalStorage/storage.json"),
     )?;
     check_path_contained(&store.user_dir, &store.user_dir.join("profiles"))?;
 
-    let pre_existing_loc = find_storage_profile_location(&store.user_dir, &profile_name)?;
-    if opts.extensions_only {
-        if pre_existing_loc.is_none() && profile_name != "default" {
+    let pre_existing_loc = find_storage_profile_location(&store.user_dir, profile_name.as_str())?;
+    if extensions_only {
+        if pre_existing_loc.is_none() && !profile_name.is_default() {
             return Err(VspError::TargetMissing(format!(
                 "VS Code profile '{profile_name}' is not registered; extensions-only sync does not create profiles (run 'vsp sync -p {profile_name}' first)"
             )));
         }
-    } else if pre_existing_loc.is_none() && !opts.force && is_vscode_running() {
+    } else if pre_existing_loc.is_none() && !req.force && is_vscode_running() {
         return Err(VspError::SafetyRefusal(
             "VS Code appears to be running; creating a new profile in storage.json while VS Code is open risks lost updates (close VS Code or pass --force)".to_string(),
         ));
@@ -878,16 +1181,16 @@ fn run_profile_sync_with_code(
     };
 
     // Acquire OS advisory target lock and re-observe live state under lock!
-    let lock_path = profile_sync_lock_path(&store.user_dir, &profile_name);
+    let lock_path = profile_sync_lock_path(&store.user_dir, profile_name.as_str());
     let _target_lock = acquire_advisory_lock(&lock_path, effective_lock_timeout())?;
 
     // FABLE-01: When the profile is not yet registered in `storage.json`, treat the installed
     // extension set as empty instead of calling `code --list-extensions --profile=<name>`
     // (real VS Code exits 1 "Profile '<name>' not found." before registration).
-    let profile_registered = profile_name == "default"
-        || find_storage_profile_location(&store.user_dir, &profile_name)?.is_some();
+    let profile_registered = profile_name.is_default()
+        || find_storage_profile_location(&store.user_dir, profile_name.as_str())?.is_some();
     let observed_installed = if profile_registered {
-        list_installed_extensions(&code_bin, &store, &profile_name)?
+        list_installed_extensions(&code_bin, &store, profile_name.as_str())?
     } else {
         Vec::new()
     };
@@ -898,31 +1201,31 @@ fn run_profile_sync_with_code(
         catalog,
         &code_bin,
         &store,
-        &profile_name,
+        profile_name.as_str(),
         &observed_installed,
-        !opts.no_batch,
+        !req.no_batch,
     )?;
     if !step0_failures.is_empty() {
-        return Err(step0_failure(&profile_name, &step0_failures));
+        return Err(step0_failure(profile_name.as_str(), &step0_failures));
     }
 
     let mut installed_lc: BTreeSet<String> = observed_installed
         .iter()
-        .map(|e| e.id.to_ascii_lowercase())
+        .map(|e| normalize_ext_id_key(&e.id))
         .collect();
     for removed in &step0_uninstalled {
-        installed_lc.remove(&removed.to_ascii_lowercase());
+        installed_lc.remove(&normalize_ext_id_key(removed));
     }
 
     let missing_ids: Vec<String> = desired_ext_ids
         .iter()
-        .filter(|id| !installed_lc.contains(&id.to_ascii_lowercase()))
+        .filter(|id| !installed_lc.contains(&normalize_ext_id_key(id)))
         .cloned()
         .collect();
 
     let missing_unlocked_ids: Vec<String> = user_unlocked_ids
         .iter()
-        .filter(|id| !installed_lc.contains(&id.to_ascii_lowercase()))
+        .filter(|id| !installed_lc.contains(&normalize_ext_id_key(id)))
         .cloned()
         .collect();
 
@@ -940,7 +1243,7 @@ fn run_profile_sync_with_code(
             catalog,
             &missing_ids,
             &VsixVerifyOptions {
-                allow_unlocked: opts.allow_unlocked,
+                allow_unlocked: req.allow_unlocked,
                 cache_dir: None,
             },
         )?;
@@ -949,8 +1252,11 @@ fn run_profile_sync_with_code(
                 .failures
                 .iter()
                 .any(|f| f.is_safety_refusal);
-            let summary =
-                format_vsix_refusal_summary(catalog, &profile_name, &resolved_targets.failures);
+            let summary = format_vsix_refusal_summary(
+                catalog,
+                profile_name.as_str(),
+                &resolved_targets.failures,
+            );
             return Err(if has_safety {
                 VspError::SafetyRefusal(summary)
             } else {
@@ -976,13 +1282,13 @@ fn run_profile_sync_with_code(
     let mut ext_errors: Vec<String> = Vec::new();
 
     // STEP 1: Ensure storage.json entry (ONLY if new profile!) + write XDG RTK wrappers if enabled.
-    let ensure_outcome = if opts.extensions_only {
+    let ensure_outcome = if extensions_only {
         None
     } else {
         Some(ensure_storage_profile(
             &store.user_dir,
-            &profile_name,
-            opts.force,
+            profile_name.as_str(),
+            req.force,
             effective_lock_timeout(),
         )?)
     };
@@ -998,8 +1304,7 @@ fn run_profile_sync_with_code(
         );
     }
 
-    if !opts.extensions_only && !opts.no_rtk && resolved_modules.iter().any(|m| m == "rtk-terminal")
-    {
+    if !extensions_only && !req.no_rtk && resolved_modules.iter().any(|m| m == "rtk-terminal") {
         let rtk_dir = install_rtk_xdg_wrappers(&catalog.root)?;
         let rtk_settings = build_rtk_terminal_settings(&rtk_dir);
         for (k, v) in rtk_settings {
@@ -1015,13 +1320,13 @@ fn run_profile_sync_with_code(
         let (ok_ids, fail_details, fallback_warnings) = install_extensions_batched_with_fallback(
             &code_bin,
             &store,
-            &profile_name,
+            profile_name.as_str(),
             &install_targets,
-            !opts.no_batch,
+            !req.no_batch,
         )?;
         warnings.extend(fallback_warnings);
         for ok in ok_ids {
-            installed_lc.insert(ok.to_ascii_lowercase());
+            installed_lc.insert(normalize_ext_id_key(&ok));
             installed_now.push(ok);
         }
         for (fail_id, detail) in fail_details {
@@ -1033,19 +1338,20 @@ fn run_profile_sync_with_code(
     // From here on, user-unlocked extensions are managed like the other desired extensions.
     let catalog_managed_ids = desired_ext_ids.clone();
     desired_ext_ids.extend(user_unlocked_ids);
+    desired_lc_set.extend(user_unlocked_lc);
 
     // STEP 3: `--ai off`, declarative `retireOnSwitch`, Step 3 prune, and `--repair-pins`.
     let mut pruned = Vec::new();
 
-    if opts.ai == Some(AiMode::Off) {
+    if req.ai == Some(AiMode::Off) {
         let (ai_uninstalled, ai_errs) = uninstall_ai_extensions(
             catalog,
             &code_bin,
             &store,
-            &profile_name,
+            profile_name.as_str(),
             &observed_installed,
             &mut installed_lc,
-            !opts.no_batch,
+            !req.no_batch,
         )?;
         pruned.extend(ai_uninstalled);
         ext_errors.extend(ai_errs);
@@ -1054,24 +1360,20 @@ fn run_profile_sync_with_code(
     // Declarative `retireOnSwitch.extensions` from `WorkspaceCatalog` (CARBON-05).
     let retire_exts = collect_retire_on_switch_extensions(catalog, &resolved_modules);
     if !retire_exts.is_empty() {
-        let desired_lc: BTreeSet<String> = desired_ext_ids
-            .iter()
-            .map(|id| id.to_ascii_lowercase())
-            .collect();
         let to_retire: Vec<String> = retire_exts
             .into_iter()
-            .filter(|id| installed_lc.contains(id) && !desired_lc.contains(id))
+            .filter(|id| installed_lc.contains(id) && !desired_lc_set.contains(id))
             .collect();
         if !to_retire.is_empty() {
             let (ok_ret, fail_ret) = uninstall_extensions_batched_with_fallback(
                 &code_bin,
                 &store,
-                &profile_name,
+                profile_name.as_str(),
                 &to_retire,
-                !opts.no_batch,
+                !req.no_batch,
             )?;
             for id in ok_ret {
-                installed_lc.remove(&id.to_ascii_lowercase());
+                installed_lc.remove(&normalize_ext_id_key(&id));
                 pruned.push(id);
             }
             for (id, detail) in fail_ret {
@@ -1084,12 +1386,12 @@ fn run_profile_sync_with_code(
         catalog,
         &code_bin,
         &store,
-        &profile_name,
+        profile_name.as_str(),
         &observed_installed,
-        &desired_ext_ids,
+        &desired_lc_set,
         &installed_lc,
-        opts.prune,
-        !opts.no_batch,
+        req.prune,
+        !req.no_batch,
     )?;
     pruned.extend(pruned_ids);
     ext_errors.extend(prune_errs);
@@ -1098,20 +1400,20 @@ fn run_profile_sync_with_code(
     // `true` only when `--repair-pins` ran without error and every catalog-managed
     // extension is then installed at its hash-locked version.
     let mut repair_reverified_all = false;
-    let env_pins_override = pins_file_override_path().is_some();
-    if opts.repair_pins {
-        let post_installed = list_installed_extensions(&code_bin, &store, &profile_name)?;
-        let repairs = compute_pin_repairs(catalog, &post_installed, opts.allow_unlocked)?;
+    let env_pins_override = RuntimeSettings::from_env().pins_file_override.is_some();
+    if req.repair_pins {
+        let post_installed = list_installed_extensions(&code_bin, &store, profile_name.as_str())?;
+        let repairs = compute_pin_repairs(catalog, &post_installed, req.allow_unlocked)?;
         let mut repair_failed = false;
         if !repairs.is_empty() {
-            confirm_pin_downgrades(&repairs, opts.yes)?;
+            confirm_pin_downgrades(&repairs, req.yes)?;
             let cache_dir = resolve_vsix_cache_dir(None);
             let staged = stage_pin_repairs(&repairs, &cache_dir)?;
             for (item, vsix_path) in staged {
                 let exec = run_code_install_single(
                     &code_bin,
                     &store,
-                    &profile_name,
+                    profile_name.as_str(),
                     &vsix_path.display().to_string(),
                     true,
                 )?;
@@ -1128,14 +1430,15 @@ fn run_profile_sync_with_code(
             }
         }
         if !repair_failed && ext_errors.is_empty() {
-            let verified_view = list_installed_extensions(&code_bin, &store, &profile_name)?;
+            let verified_view =
+                list_installed_extensions(&code_bin, &store, profile_name.as_str())?;
             repair_reverified_all =
                 managed_extensions_fully_pinned(catalog, &verified_view, &catalog_managed_ids)
                     .unwrap_or(false);
         }
     }
 
-    let prev_prov = load_profile_provenance(&store.user_dir, &profile_name);
+    let prev_prov = load_profile_provenance(&store.user_dir, profile_name.as_str());
 
     // Sticky bypass records: only `--repair-pins` re-verifying all managed extensions clears
     // `unlocked_bypass` and (when run without `ARTAGON_VSCODE_PINS_FILE`) `pins_file_override`.
@@ -1148,15 +1451,11 @@ fn run_profile_sync_with_code(
     let recorded_pins_file_override =
         pins_file_override || (prev_pins_override && !clear_pins_override);
 
-    let desired_lc_set: BTreeSet<String> = desired_ext_ids
-        .iter()
-        .map(|id| id.to_ascii_lowercase())
-        .collect();
     let mut recorded_tier2_unpinned: BTreeSet<String> = run_tier2_unpinned.into_iter().collect();
     if !repair_reverified_all {
         if let Some(prev) = &prev_prov {
             for id in &prev.tier2_unpinned {
-                let lc = id.to_ascii_lowercase();
+                let lc = normalize_ext_id_key(id);
                 if desired_lc_set.contains(&lc) {
                     recorded_tier2_unpinned.insert(lc);
                 }
@@ -1180,7 +1479,7 @@ fn run_profile_sync_with_code(
         let existing_text = read_optional_file_text(&settings_path)?;
         let existing_map = parse_optional_object(&existing_text);
 
-        if opts.ai == Some(AiMode::Off) {
+        if req.ai == Some(AiMode::Off) {
             delete_keys.extend(retired_ai_off_keys(catalog, &existing_map));
             restore_quick_suggestions_if_needed(&existing_map, &mut desired_settings);
         }
@@ -1218,14 +1517,14 @@ fn run_profile_sync_with_code(
 
         let prov = ProfileProvenance {
             version: 1,
-            profile: profile_name.clone(),
+            profile: profile_name.as_str().to_string(),
             user_dir: store.user_dir.display().to_string(),
             preset: preset_name,
             resolved_modules,
             managed_settings_keys: desired_settings.keys().cloned().collect(),
             managed_extensions: desired_ext_ids,
             ux: effective_ux,
-            ai_mode: opts.ai,
+            ai_mode: req.ai,
             unlocked_bypass: recorded_unlocked_bypass,
             publisher_trust_bypass: recorded_publisher_trust_bypass,
             pins_file_override: recorded_pins_file_override,
@@ -1244,7 +1543,7 @@ fn run_profile_sync_with_code(
         if prev_prov.is_some() || audit_state_now {
             let mut prov = prev_prov.unwrap_or_else(|| ProfileProvenance {
                 version: 1,
-                profile: profile_name.clone(),
+                profile: profile_name.as_str().to_string(),
                 user_dir: store.user_dir.display().to_string(),
                 preset: None,
                 resolved_modules: Vec::new(),
@@ -1272,7 +1571,7 @@ fn run_profile_sync_with_code(
     // / PartialApply) with an explicit applied-vs-failed summary!
     if !ext_errors.is_empty() {
         let msg = format_partial_apply_summary(
-            &profile_name,
+            profile_name.as_str(),
             storage_mutated,
             &files_written,
             &step0_uninstalled,
@@ -1285,8 +1584,8 @@ fn run_profile_sync_with_code(
     }
 
     Ok(SyncReport {
-        kind: "profile".to_string(),
-        target: profile_name,
+        kind: SyncReportKind::Profile,
+        target: profile_name.into_inner(),
         files_written,
         step0_uninstalled,
         installed: installed_now,
@@ -1320,13 +1619,10 @@ pub fn install_single_extension(
     vscode_data_dir: Option<&Path>,
     allow_unlocked: bool,
 ) -> VspResult<()> {
-    validate_profile_name(profile_name)?;
-    if !is_valid_extension_id_syntax(ext_id) {
-        return Err(VspError::SafetyRefusal(format!(
-            "invalid extension id syntax: '{ext_id}'"
-        )));
-    }
-    if let Some(rec) = catalog.extension_record(ext_id) {
+    let profile_name = ProfileName::try_new(profile_name)?;
+    let validated_ext = ExtensionId::try_new(ext_id)
+        .map_err(|_| VspError::SafetyRefusal(format!("invalid extension id syntax: '{ext_id}'")))?;
+    if let Some(rec) = catalog.extension_record(validated_ext.as_str()) {
         if matches!(
             rec.status,
             ExtensionStatus::Compromised | ExtensionStatus::Removed
@@ -1342,8 +1638,8 @@ pub fn install_single_extension(
 
     let store = resolve_vscode_store(vscode_data_dir, true)?;
 
-    if profile_name != "default"
-        && find_storage_profile_location(&store.user_dir, profile_name)?.is_none()
+    if !profile_name.is_default()
+        && find_storage_profile_location(&store.user_dir, profile_name.as_str())?.is_none()
     {
         if is_vscode_running() {
             return Err(VspError::SafetyRefusal(format!(
@@ -1356,20 +1652,20 @@ pub fn install_single_extension(
     }
 
     let code_bin = require_code_binary()?;
-    let lock_path = profile_sync_lock_path(&store.user_dir, profile_name);
+    let lock_path = profile_sync_lock_path(&store.user_dir, profile_name.as_str());
     let _lock = acquire_advisory_lock(&lock_path, effective_lock_timeout())?;
 
-    let observed_installed = list_installed_extensions(&code_bin, &store, profile_name)?;
+    let observed_installed = list_installed_extensions(&code_bin, &store, profile_name.as_str())?;
     let (_step0_uninstalled, step0_failures) = execute_step0_remediation(
         catalog,
         &code_bin,
         &store,
-        profile_name,
+        profile_name.as_str(),
         &observed_installed,
         true,
     )?;
     if !step0_failures.is_empty() {
-        return Err(step0_failure(profile_name, &step0_failures));
+        return Err(step0_failure(profile_name.as_str(), &step0_failures));
     }
 
     let resolved = resolve_and_verify_batch(
@@ -1382,7 +1678,7 @@ pub fn install_single_extension(
     )?;
     if !resolved.failures.is_empty() {
         let has_safety = resolved.failures.iter().any(|f| f.is_safety_refusal);
-        let msg = format_vsix_refusal_summary(catalog, profile_name, &resolved.failures);
+        let msg = format_vsix_refusal_summary(catalog, profile_name.as_str(), &resolved.failures);
         return Err(if has_safety {
             VspError::SafetyRefusal(msg)
         } else {
@@ -1394,7 +1690,8 @@ pub fn install_single_extension(
             "no install target resolved for '{ext_id}'"
         )));
     };
-    let exec = run_code_install_single(&code_bin, &store, profile_name, install_arg, false)?;
+    let exec =
+        run_code_install_single(&code_bin, &store, profile_name.as_str(), install_arg, false)?;
     if !exec.success {
         return Err(VspError::Operational(format!(
             "failed to install {ext_id} into profile '{profile_name}' ({})",
@@ -1402,6 +1699,161 @@ pub fn install_single_extension(
         )));
     }
     Ok(())
+}
+
+fn validate_non_empty_bundle_ext_id(raw: &str, _ctx: &()) -> garde::Result {
+    if raw.is_empty() {
+        return Err(garde::Error::new(
+            ".extensions.enabled must contain non-empty strings",
+        ));
+    }
+    Ok(())
+}
+
+/// Typed Phase 1 wire DTO for the `extensions` block inside an imported `.code-profile` bundle.
+///
+/// Tolerates extra VS Code extension metadata fields while enforcing that `enabled` (when present
+/// and non-`null`) is an array of non-empty strings.
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+pub struct RawBundleExtensionsDto {
+    /// Enabled extension IDs (`null` or omitted defaults to empty).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(inner(custom(validate_non_empty_bundle_ext_id)))]
+    pub enabled: Vec<String>,
+}
+
+/// Typed Phase 1 wire DTO for importing a `.code-profile` bundle via `vsp sync --from`.
+///
+/// Intentionally omits `#[serde(deny_unknown_fields)]` so VS Code-native bundle keys such as
+/// `keybindings`, `snippets`, or `globalState` are tolerated, while strictly typing `name`,
+/// `settings`, and `extensions.enabled` and converting omitted or explicit JSON `null` sections
+/// via `serde_with::DefaultOnNull`.
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Validate, JsonSchema)]
+pub struct RawBundleImportDto {
+    /// Optional profile display name recorded inside the bundle.
+    #[serde(default)]
+    #[garde(skip)]
+    pub name: Option<String>,
+    /// Optional settings object (`null` or omitted defaults to an empty object).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub settings: Map<String, Value>,
+    /// Optional extensions section (`null` or omitted defaults to empty `enabled` list).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub extensions: RawBundleExtensionsDto,
+}
+
+impl RawBundleImportDto {
+    /// Parses strict JSON bytes of a `.code-profile` bundle using `serde_path_to_error`.
+    ///
+    /// Preserves `"invalid JSON in bundle ..."` diagnostics for syntax/EOF errors and
+    /// `"invalid .code-profile schema in ..."` diagnostics with exact field paths for type
+    /// mismatches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::Operational`] (exit `1`) on malformed JSON or schema violations.
+    pub fn from_json_bytes(raw_bytes: &[u8], label: &str) -> VspResult<Self> {
+        let val: Value = serde_json::from_slice(raw_bytes).map_err(|err| {
+            VspError::Operational(format!("invalid JSON in bundle {label}: {err}"))
+        })?;
+        let Some(obj) = val.as_object() else {
+            return Err(VspError::Operational(format!(
+                "invalid .code-profile schema in {label} (expected JSON object)"
+            )));
+        };
+        if matches!(obj.get("extensions"), Some(Value::Array(_))) {
+            return Err(VspError::Operational(format!(
+                "invalid .code-profile schema in {label}: .extensions must be an object (at `extensions`: expected map, found sequence)"
+            )));
+        }
+        serde_path_to_error::deserialize(val).map_err(|err| {
+            let field_path = FieldPath::from_serde_path(err.path());
+            let inner = err.into_inner();
+            if field_path.is_empty() {
+                return VspError::Operational(format!(
+                    "invalid .code-profile schema in {label} (expected JSON object): {inner}"
+                ));
+            }
+            let detail = match field_path.to_string().as_str() {
+                "settings" => ".settings must be an object",
+                "extensions" => ".extensions must be an object",
+                "extensions.enabled" => ".extensions.enabled must be an array",
+                p if p.starts_with("extensions.enabled[") => {
+                    ".extensions.enabled must contain non-empty strings"
+                }
+                _ => "unexpected field type",
+            };
+            VspError::Operational(format!(
+                "invalid .code-profile schema in {label}: {detail} (at `{field_path}`: {inner})"
+            ))
+        })
+    }
+
+    /// Validates this raw bundle DTO via `garde` and converts it into a [`ParsedBundleImport`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::Operational`] (exit `1`) if `.extensions.enabled` contains an empty
+    /// string.
+    pub fn into_parsed(self, label: Option<&str>) -> VspResult<ParsedBundleImport> {
+        if let Err(report) = self.validate() {
+            let source = match label {
+                Some(src) => format!("invalid .code-profile schema in {src}"),
+                None => "invalid .code-profile schema".to_string(),
+            };
+            let mut acc = ValidationAccumulator::new(source);
+            acc.extend_garde(
+                report,
+                ValidationCode::ValueConstraint,
+                ErrorClass::Operational,
+            );
+            acc.finish_vsp()?;
+        }
+        Ok(ParsedBundleImport {
+            name: self.name,
+            settings: self.settings,
+            enabled_extensions: self.extensions.enabled,
+        })
+    }
+
+    /// Parses and structurally validates `.code-profile` JSON bytes in two phases
+    /// (`serde_path_to_error` -> `RawBundleImportDto` -> `garde::Validate` -> [`ParsedBundleImport`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::Operational`] (exit `1`) on syntax, type, or structural schema errors.
+    pub fn parse_bytes(raw_bytes: &[u8], label: &str) -> VspResult<ParsedBundleImport> {
+        Self::from_json_bytes(raw_bytes, label)?.into_parsed(Some(label))
+    }
+}
+
+/// Structurally validated `.code-profile` bundle payload produced from [`RawBundleImportDto`].
+///
+/// Security-boundary fields (`name`, `settings`, `enabled_extensions`) are subsequently validated
+/// in [`prepare_bundle_import`] so safety refusals keep exit `5`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedBundleImport {
+    /// Optional profile name declared inside the bundle.
+    pub name: Option<String>,
+    /// Parsed settings object.
+    pub settings: Map<String, Value>,
+    /// Non-empty raw extension ID strings from `.extensions.enabled`.
+    pub enabled_extensions: Vec<String>,
+}
+
+impl TryFrom<RawBundleImportDto> for ParsedBundleImport {
+    type Error = VspError;
+
+    fn try_from(raw: RawBundleImportDto) -> Result<Self, Self::Error> {
+        raw.into_parsed(None)
+    }
 }
 
 /// Result of validating a `.code-profile` bundle before any mutation.
@@ -1434,17 +1886,26 @@ pub struct BundleImportPlan {
 fn run_bundle_import_sync(
     catalog: &WorkspaceCatalog,
     bundle_path: &Path,
-    opts: &SyncOptions,
+    cli_profile: Option<&ProfileName>,
+    allow_unsafe_settings: bool,
+    req: &ValidatedSyncRequest,
 ) -> VspResult<SyncReport> {
-    let plan = prepare_bundle_import(catalog, bundle_path, opts)?;
-    run_bundle_import_apply(catalog, opts, plan)
+    let (plan, profile_name) = prepare_bundle_import_validated(
+        catalog,
+        bundle_path,
+        cli_profile,
+        allow_unsafe_settings,
+        req.ux,
+        req.ai,
+    )?;
+    run_bundle_import_apply(catalog, req, plan, profile_name)
 }
 
 /// Reads and validates a `.code-profile` bundle without changing any state.
 ///
 /// Checks, in order: the bundle file, the adjacent `SHA256SUMS`, the `.code-profile`
-/// schema, the autonomy deny-list, the target profile name (with
-/// [`validate_profile_name`], because the bundle `.name` is untrusted), each extension ID
+/// schema via [`RawBundleImportDto`], the autonomy deny-list, the target profile name (with
+/// [`ProfileName`], because the bundle `.name` is untrusted), each extension ID
 /// and its catalog status, and the publisher allowlist.
 ///
 /// # Errors
@@ -1459,6 +1920,30 @@ pub fn prepare_bundle_import(
     bundle_path: &Path,
     opts: &SyncOptions,
 ) -> VspResult<BundleImportPlan> {
+    let cli_profile = opts
+        .profile
+        .as_deref()
+        .map(ProfileName::try_new)
+        .transpose()?;
+    let (plan, _) = prepare_bundle_import_validated(
+        catalog,
+        bundle_path,
+        cli_profile.as_ref(),
+        opts.allow_unsafe_settings,
+        opts.ux,
+        opts.ai,
+    )?;
+    Ok(plan)
+}
+
+fn prepare_bundle_import_validated(
+    catalog: &WorkspaceCatalog,
+    bundle_path: &Path,
+    cli_profile: Option<&ProfileName>,
+    allow_unsafe_settings: bool,
+    ux_override: Option<UxPreset>,
+    ai_override: Option<AiMode>,
+) -> VspResult<(BundleImportPlan, ProfileName)> {
     if !bundle_path.is_file() {
         return Err(VspError::TargetMissing(format!(
             "bundle file not found: {}",
@@ -1477,76 +1962,19 @@ pub fn prepare_bundle_import(
     let mut warnings = Vec::new();
     verify_bundle_sha256sums(catalog, &canon_bundle, &raw_bytes, &mut warnings)?;
 
-    let bundle_val: Value = serde_json::from_slice(&raw_bytes).map_err(|err| {
-        VspError::Operational(format!(
-            "invalid JSON in bundle {}: {err}",
-            bundle_path.display()
-        ))
-    })?;
-    let bundle_obj = bundle_val.as_object().ok_or_else(|| {
-        VspError::Operational(format!(
-            "invalid .code-profile schema in {} (expected JSON object)",
-            bundle_path.display()
-        ))
-    })?;
+    let label = bundle_path.display().to_string();
+    let parsed = RawBundleImportDto::parse_bytes(&raw_bytes, &label)?;
+    let mut desired_settings = parsed.settings;
 
-    let mut desired_settings = match bundle_obj.get("settings") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(m)) => m.clone(),
-        Some(_) => {
-            return Err(VspError::Operational(format!(
-                "invalid .code-profile schema in {}: .settings must be an object",
-                bundle_path.display()
-            )));
-        }
-    };
-
-    let raw_ext_ids: Vec<String> = match bundle_obj.get("extensions") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Object(ext_obj)) => match ext_obj.get("enabled") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(arr)) => {
-                let mut ids = Vec::with_capacity(arr.len());
-                for elem in arr {
-                    let s = elem.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
-                        VspError::Operational(format!(
-                            "invalid .code-profile schema in {}: .extensions.enabled must contain non-empty strings",
-                            bundle_path.display()
-                        ))
-                    })?;
-                    ids.push(s.to_string());
-                }
-                ids
-            }
-            Some(_) => {
-                return Err(VspError::Operational(format!(
-                    "invalid .code-profile schema in {}: .extensions.enabled must be an array",
-                    bundle_path.display()
-                )));
-            }
-        },
-        Some(_) => {
-            return Err(VspError::Operational(format!(
-                "invalid .code-profile schema in {}: .extensions must be an object",
-                bundle_path.display()
-            )));
-        }
-    };
-
-    enforce_autonomy_gate(
-        &desired_settings,
-        &bundle_path.display().to_string(),
-        opts.allow_unsafe_settings,
-    )?;
+    enforce_autonomy_gate(&desired_settings, &label, allow_unsafe_settings)?;
 
     let bundle_stem = bundle_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let raw_target_name = opts
-        .profile
-        .as_deref()
-        .or_else(|| bundle_obj.get("name").and_then(Value::as_str))
+    let raw_target_name = cli_profile
+        .map(ProfileName::as_str)
+        .or(parsed.name.as_deref())
         .unwrap_or(bundle_stem);
     if raw_target_name.is_empty() {
         return Err(VspError::UsageOrConfig(
@@ -1555,29 +1983,32 @@ pub fn prepare_bundle_import(
         ));
     }
 
-    validate_profile_name(raw_target_name)?;
+    let validated_target = match cli_profile {
+        Some(p) => p.clone(),
+        None => ProfileName::try_new(raw_target_name)?,
+    };
 
-    let (profile_name, legacy_ux) = match catalog.resolve_alias(raw_target_name) {
-        Some((canon, ux)) => (canon, Some(ux)),
-        None => (raw_target_name.to_string(), None),
+    let (profile_name, legacy_ux) = match catalog.resolve_alias(validated_target.as_str()) {
+        Some((canon, ux)) => (ProfileName::try_new(canon)?, Some(ux)),
+        None => (validated_target, None),
     };
     let stem_legacy = catalog.resolve_alias(bundle_stem);
-    let effective_ux = opts
-        .ux
+    let effective_ux = ux_override
         .or(legacy_ux)
         .or_else(|| stem_legacy.map(|(_, u)| u));
-    let enforce_copilot_only = profile_name == "ai-copilot"
+    let enforce_copilot_only = profile_name.as_str() == "ai-copilot"
         || bundle_stem.starts_with("ai-profile-")
         || raw_target_name.starts_with("ai-profile-");
 
     let mut install_ids = Vec::new();
-    for eid in raw_ext_ids {
-        if !is_valid_extension_id_syntax(&eid) {
-            return Err(VspError::SafetyRefusal(format!(
+    for eid in parsed.enabled_extensions {
+        let validated_id = ExtensionId::try_new(&eid).map_err(|_| {
+            VspError::SafetyRefusal(format!(
                 "bundle contains invalid extension id syntax: '{eid}'"
-            )));
-        }
-        if let Some(rec) = catalog.extension_record(&eid) {
+            ))
+        })?;
+        let id_lc = validated_id.as_str();
+        if let Some(rec) = catalog.extension_record(id_lc) {
             match rec.status {
                 ExtensionStatus::Compromised => {
                     eprintln!(
@@ -1597,13 +2028,13 @@ pub fn prepare_bundle_import(
                 ExtensionStatus::Active => {}
             }
         }
-        let is_ai_group = catalog.extension_group(&eid).eq_ignore_ascii_case("AI");
-        if opts.ai == Some(AiMode::Off) && is_ai_group {
+        let is_ai_group = catalog.extension_group(id_lc).eq_ignore_ascii_case("AI");
+        if ai_override == Some(AiMode::Off) && is_ai_group {
             continue;
         }
-        if (opts.ai == Some(AiMode::Copilot) || enforce_copilot_only)
+        if (ai_override == Some(AiMode::Copilot) || enforce_copilot_only)
             && is_ai_group
-            && !eid.eq_ignore_ascii_case("github.copilot-chat")
+            && id_lc != "github.copilot-chat"
         {
             continue;
         }
@@ -1613,7 +2044,7 @@ pub fn prepare_bundle_import(
     let publisher_trust_bypass = enforce_publisher_allowlist(catalog, &install_ids)?;
 
     let mut delete_keys = Vec::new();
-    if opts.ai == Some(AiMode::Off) {
+    if ai_override == Some(AiMode::Off) {
         let strip_keys = retired_ai_off_keys(catalog, &desired_settings);
         for k in &strip_keys {
             desired_settings.remove(k);
@@ -1626,8 +2057,8 @@ pub fn prepare_bundle_import(
         apply_ux_to_map(catalog, ux, &mut desired_settings, &mut delete_keys);
     }
 
-    Ok(BundleImportPlan {
-        profile_name,
+    let plan = BundleImportPlan {
+        profile_name: profile_name.as_str().to_string(),
         ux: effective_ux,
         settings_count: desired_settings.len(),
         desired_settings,
@@ -1635,16 +2066,17 @@ pub fn prepare_bundle_import(
         install_ids,
         publisher_trust_bypass,
         warnings,
-    })
+    };
+    Ok((plan, profile_name))
 }
 
 fn run_bundle_import_apply(
     catalog: &WorkspaceCatalog,
-    opts: &SyncOptions,
+    req: &ValidatedSyncRequest,
     plan: BundleImportPlan,
+    profile_name: ProfileName,
 ) -> VspResult<SyncReport> {
     let BundleImportPlan {
-        profile_name,
         ux: effective_ux,
         mut desired_settings,
         mut delete_keys,
@@ -1653,28 +2085,28 @@ fn run_bundle_import_apply(
         mut warnings,
         ..
     } = plan;
-    let store = resolve_vscode_store(opts.vscode_data_dir.as_deref(), true)?;
+    let store = resolve_vscode_store(req.vscode_data_dir.as_deref(), true)?;
     check_path_contained(
         &store.user_dir,
         &store.user_dir.join("globalStorage/storage.json"),
     )?;
     check_path_contained(&store.user_dir, &store.user_dir.join("profiles"))?;
 
-    let pre_existing_loc = find_storage_profile_location(&store.user_dir, &profile_name)?;
-    if pre_existing_loc.is_none() && !opts.force && is_vscode_running() {
+    let pre_existing_loc = find_storage_profile_location(&store.user_dir, profile_name.as_str())?;
+    if pre_existing_loc.is_none() && !req.force && is_vscode_running() {
         return Err(VspError::SafetyRefusal(
             "VS Code appears to be running; importing a new profile into storage.json risks lost updates (close VS Code or pass --force)".to_string(),
         ));
     }
 
     let code_bin = require_code_binary()?;
-    let lock_path = profile_sync_lock_path(&store.user_dir, &profile_name);
+    let lock_path = profile_sync_lock_path(&store.user_dir, profile_name.as_str());
     let _target_lock = acquire_advisory_lock(&lock_path, effective_lock_timeout())?;
 
-    let profile_registered = profile_name == "default"
-        || find_storage_profile_location(&store.user_dir, &profile_name)?.is_some();
+    let profile_registered = profile_name.is_default()
+        || find_storage_profile_location(&store.user_dir, profile_name.as_str())?.is_some();
     let observed_installed = if profile_registered {
-        list_installed_extensions(&code_bin, &store, &profile_name)?
+        list_installed_extensions(&code_bin, &store, profile_name.as_str())?
     } else {
         Vec::new()
     };
@@ -1684,26 +2116,26 @@ fn run_bundle_import_apply(
         catalog,
         &code_bin,
         &store,
-        &profile_name,
+        profile_name.as_str(),
         &observed_installed,
-        !opts.no_batch,
+        !req.no_batch,
     )?;
     if !step0_failures.is_empty() {
-        return Err(step0_failure(&profile_name, &step0_failures));
+        return Err(step0_failure(profile_name.as_str(), &step0_failures));
     }
 
     let mut installed_lc: BTreeSet<String> = observed_installed
         .iter()
-        .map(|e| e.id.to_ascii_lowercase())
+        .map(|e| normalize_ext_id_key(&e.id))
         .collect();
     for rem in &step0_uninstalled {
-        installed_lc.remove(&rem.to_ascii_lowercase());
+        installed_lc.remove(&normalize_ext_id_key(rem));
     }
 
     let ordered_ids = order_extensions_by_group(catalog, &install_ids);
     let missing_ids: Vec<String> = ordered_ids
         .iter()
-        .filter(|id| !installed_lc.contains(&id.to_ascii_lowercase()))
+        .filter(|id| !installed_lc.contains(&normalize_ext_id_key(id)))
         .cloned()
         .collect();
 
@@ -1718,7 +2150,7 @@ fn run_bundle_import_apply(
             catalog,
             &missing_ids,
             &VsixVerifyOptions {
-                allow_unlocked: opts.allow_unlocked,
+                allow_unlocked: req.allow_unlocked,
                 cache_dir: None,
             },
         )?;
@@ -1727,8 +2159,11 @@ fn run_bundle_import_apply(
                 .failures
                 .iter()
                 .any(|f| f.is_safety_refusal);
-            let summary =
-                format_vsix_refusal_summary(catalog, &profile_name, &resolved_targets.failures);
+            let summary = format_vsix_refusal_summary(
+                catalog,
+                profile_name.as_str(),
+                &resolved_targets.failures,
+            );
             return Err(if has_safety {
                 VspError::SafetyRefusal(summary)
             } else {
@@ -1752,8 +2187,8 @@ fn run_bundle_import_apply(
     // Step 1: ensure storage.json entry (skips write if profile already exists!).
     let ensure_outcome = ensure_storage_profile(
         &store.user_dir,
-        &profile_name,
-        opts.force,
+        profile_name.as_str(),
+        req.force,
         effective_lock_timeout(),
     )?;
     let mut files_written = Vec::new();
@@ -1775,13 +2210,13 @@ fn run_bundle_import_apply(
         let (ok_ids, fail_details, fallback_warnings) = install_extensions_batched_with_fallback(
             &code_bin,
             &store,
-            &profile_name,
+            profile_name.as_str(),
             &install_targets,
-            !opts.no_batch,
+            !req.no_batch,
         )?;
         warnings.extend(fallback_warnings);
         for ok in ok_ids {
-            installed_lc.insert(ok.to_ascii_lowercase());
+            installed_lc.insert(normalize_ext_id_key(&ok));
             installed_now.push(ok);
         }
         for (fail_id, detail) in fail_details {
@@ -1792,15 +2227,15 @@ fn run_bundle_import_apply(
 
     // Step 3: `--ai off` also removes catalog AI-group extensions that are already installed.
     let mut pruned = Vec::new();
-    if opts.ai == Some(AiMode::Off) {
+    if req.ai == Some(AiMode::Off) {
         let (ai_uninstalled, ai_errs) = uninstall_ai_extensions(
             catalog,
             &code_bin,
             &store,
-            &profile_name,
+            profile_name.as_str(),
             &observed_installed,
             &mut installed_lc,
-            !opts.no_batch,
+            !req.no_batch,
         )?;
         pruned.extend(ai_uninstalled);
         ext_errors.extend(ai_errs);
@@ -1818,7 +2253,7 @@ fn run_bundle_import_apply(
     check_path_contained(&store.user_dir, &settings_path)?;
     let existing_text = read_optional_file_text(&settings_path)?;
     let existing_map = parse_optional_object(&existing_text);
-    if opts.ai == Some(AiMode::Off) {
+    if req.ai == Some(AiMode::Off) {
         delete_keys.extend(retired_ai_off_keys(catalog, &existing_map));
     }
     if settings_path.is_file() {
@@ -1838,18 +2273,18 @@ fn run_bundle_import_apply(
     files_written.push(settings_path.display().to_string());
 
     // Sticky: an import cannot clear earlier bypass audit records.
-    let prev_prov = load_profile_provenance(&store.user_dir, &profile_name);
+    let prev_prov = load_profile_provenance(&store.user_dir, profile_name.as_str());
     let prev_unlocked = prev_prov.as_ref().is_some_and(|p| p.unlocked_bypass);
     let prev_publisher_trust_bypass = prev_prov.as_ref().is_some_and(|p| p.publisher_trust_bypass);
     let prev_pins_override = prev_prov.as_ref().is_some_and(|p| p.pins_file_override);
     let desired_lc_set: BTreeSet<String> = ordered_ids
         .iter()
-        .map(|id| id.to_ascii_lowercase())
+        .map(|id| normalize_ext_id_key(id))
         .collect();
     let mut recorded_tier2_unpinned: BTreeSet<String> = run_tier2_unpinned.into_iter().collect();
     if let Some(prev) = &prev_prov {
         for id in &prev.tier2_unpinned {
-            let lc = id.to_ascii_lowercase();
+            let lc = normalize_ext_id_key(id);
             if desired_lc_set.contains(&lc) {
                 recorded_tier2_unpinned.insert(lc);
             }
@@ -1857,14 +2292,14 @@ fn run_bundle_import_apply(
     }
     let prov = ProfileProvenance {
         version: 1,
-        profile: profile_name.clone(),
+        profile: profile_name.as_str().to_string(),
         user_dir: store.user_dir.display().to_string(),
-        preset: Some(profile_name.clone()),
+        preset: Some(profile_name.as_str().to_string()),
         resolved_modules: Vec::new(),
         managed_settings_keys: desired_settings.keys().cloned().collect(),
         managed_extensions: ordered_ids,
         ux: effective_ux,
-        ai_mode: opts.ai,
+        ai_mode: req.ai,
         unlocked_bypass: unlocked_bypass || prev_unlocked,
         publisher_trust_bypass: publisher_trust_bypass || prev_publisher_trust_bypass,
         pins_file_override: pins_file_override || prev_pins_override,
@@ -1875,7 +2310,7 @@ fn run_bundle_import_apply(
 
     if !ext_errors.is_empty() {
         let msg = format_partial_apply_summary(
-            &profile_name,
+            profile_name.as_str(),
             ensure_outcome.created,
             &files_written,
             &step0_uninstalled,
@@ -1888,8 +2323,8 @@ fn run_bundle_import_apply(
     }
 
     Ok(SyncReport {
-        kind: "bundle".to_string(),
-        target: profile_name,
+        kind: SyncReportKind::Bundle,
+        target: profile_name.into_inner(),
         files_written,
         step0_uninstalled,
         installed: installed_now,
@@ -1902,8 +2337,13 @@ fn run_bundle_import_apply(
     })
 }
 
-fn run_all_sweep(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspResult<SyncReport> {
-    let store = resolve_vscode_store(opts.vscode_data_dir.as_deref(), true)?;
+fn run_all_sweep(
+    catalog: &WorkspaceCatalog,
+    compromised_only: bool,
+    extensions_only: bool,
+    req: &ValidatedSyncRequest,
+) -> VspResult<SyncReport> {
+    let store = resolve_vscode_store(req.vscode_data_dir.as_deref(), true)?;
     // Resolve `code` binary ONCE for the entire sweep (OPUS-09).
     let code_bin = require_code_binary()?;
 
@@ -1924,51 +2364,64 @@ fn run_all_sweep(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspResult<Sy
 
     for prof in &targets {
         // A profile name from storage.json is untrusted input for the `code` command line.
-        if let Err(err) = validate_profile_name(prof) {
-            safety_errors.push(err.to_string());
-            continue;
-        }
-        if opts.compromised_only || prof == "default" || !catalog.profiles.contains_key(prof) {
-            let lock_path = profile_sync_lock_path(&store.user_dir, prof);
+        let validated_prof = match ProfileName::try_new(prof) {
+            Ok(p) => p,
+            Err(err) => {
+                safety_errors.push(VspError::from(err).to_string());
+                continue;
+            }
+        };
+        if compromised_only
+            || validated_prof.is_default()
+            || !catalog.profiles.contains_key(validated_prof.as_str())
+        {
+            let lock_path = profile_sync_lock_path(&store.user_dir, validated_prof.as_str());
             let _lock = acquire_advisory_lock(&lock_path, effective_lock_timeout())?;
-            match list_installed_extensions(&code_bin, &store, prof) {
+            match list_installed_extensions(&code_bin, &store, validated_prof.as_str()) {
                 Err(err @ VspError::SafetyRefusal(_)) => safety_errors.push(err.to_string()),
                 Err(err) => {
-                    incomplete_errors.push(format!("{prof}: {err}"));
+                    incomplete_errors.push(format!("{validated_prof}: {err}"));
                 }
                 Ok(installed) => match execute_step0_remediation(
                     catalog,
                     &code_bin,
                     &store,
-                    prof,
+                    validated_prof.as_str(),
                     &installed,
-                    !opts.no_batch,
+                    !req.no_batch,
                 ) {
                     Ok((uninstalled, failures)) => {
                         for u in uninstalled {
-                            all_step0.push(format!("{prof}:{u}"));
+                            all_step0.push(format!("{validated_prof}:{u}"));
                         }
                         if !failures.is_empty() {
-                            safety_errors.push(step0_failure(prof, &failures).to_string());
+                            safety_errors.push(
+                                step0_failure(validated_prof.as_str(), &failures).to_string(),
+                            );
                         }
                     }
                     Err(VspError::IncompleteObservation(msg)) => {
-                        incomplete_errors.push(format!("{prof}: {msg}"));
+                        incomplete_errors.push(format!("{validated_prof}: {msg}"));
                     }
                     Err(VspError::SafetyRefusal(msg)) => {
-                        safety_errors.push(format!("{prof}: {msg}"));
+                        safety_errors.push(format!("{validated_prof}: {msg}"));
                     }
-                    Err(err) => op_errors.push(format!("{prof}: {err}")),
+                    Err(err) => op_errors.push(format!("{validated_prof}: {err}")),
                 },
             }
         } else {
-            let mut single_opts = opts.clone();
-            single_opts.all = false;
-            single_opts.profile = Some(prof.clone());
-            match run_profile_sync_with_code(catalog, &single_opts, Some(&code_bin)) {
+            match run_profile_sync_with_code(
+                catalog,
+                &validated_prof,
+                None,
+                extensions_only,
+                false,
+                req,
+                Some(&code_bin),
+            ) {
                 Ok(rep) => {
                     for u in rep.step0_uninstalled {
-                        all_step0.push(format!("{prof}:{u}"));
+                        all_step0.push(format!("{validated_prof}:{u}"));
                     }
                     all_installed.extend(rep.installed);
                     all_pruned.extend(rep.pruned);
@@ -1976,9 +2429,13 @@ fn run_all_sweep(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspResult<Sy
                     all_warnings.extend(rep.warnings);
                 }
                 Err(VspError::IncompleteObservation(msg)) => incomplete_errors.push(msg),
-                Err(VspError::SafetyRefusal(msg)) => safety_errors.push(format!("{prof}: {msg}")),
-                Err(VspError::RetryableLock(msg)) => partial_errors.push(format!("{prof}: {msg}")),
-                Err(err) => op_errors.push(format!("{prof}: {err}")),
+                Err(VspError::SafetyRefusal(msg)) => {
+                    safety_errors.push(format!("{validated_prof}: {msg}"));
+                }
+                Err(VspError::RetryableLock(msg)) => {
+                    partial_errors.push(format!("{validated_prof}: {msg}"));
+                }
+                Err(err) => op_errors.push(format!("{validated_prof}: {err}")),
             }
         }
     }
@@ -2013,7 +2470,7 @@ fn run_all_sweep(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspResult<Sy
     }
 
     Ok(SyncReport {
-        kind: "sweep".to_string(),
+        kind: SyncReportKind::Sweep,
         target: targets.join(","),
         files_written: all_written,
         step0_uninstalled: all_step0,
@@ -2106,20 +2563,19 @@ fn execute_step3_prune(
     store: &VsCodeStore,
     profile_name: &str,
     observed_installed: &[InstalledExtension],
-    desired_ids: &[String],
+    desired_lc: &BTreeSet<String>,
     installed_now_lc: &BTreeSet<String>,
     prune_mode: Option<PruneMode>,
     batch: bool,
 ) -> VspResult<(Vec<String>, Vec<String>)> {
-    let desired_lc: BTreeSet<String> = desired_ids.iter().map(|s| s.to_ascii_lowercase()).collect();
     let prune_retired = prune_mode.is_some();
     let prune_unmanaged = prune_mode == Some(PruneMode::Unmanaged);
 
     let mut retained_pack_members = BTreeSet::new();
-    for id in &desired_lc {
+    for id in desired_lc {
         if let Some(rec) = catalog.extension_record(id) {
             for pm in &rec.pack_members {
-                retained_pack_members.insert(pm.to_ascii_lowercase());
+                retained_pack_members.insert(normalize_ext_id_key(pm));
             }
         }
     }
@@ -2128,7 +2584,7 @@ fn execute_step3_prune(
             if let Some(rec) = catalog.extension_record(&ext.id) {
                 if rec.status == ExtensionStatus::Retired {
                     for pm in &rec.pack_members {
-                        retained_pack_members.insert(pm.to_ascii_lowercase());
+                        retained_pack_members.insert(normalize_ext_id_key(pm));
                     }
                 }
             }
@@ -2138,13 +2594,13 @@ fn execute_step3_prune(
     let mut known_pack_members = BTreeSet::new();
     for rec in catalog.extensions.extensions.values() {
         for pm in &rec.pack_members {
-            known_pack_members.insert(pm.to_ascii_lowercase());
+            known_pack_members.insert(normalize_ext_id_key(pm));
         }
     }
 
     let mut candidates: Vec<(String, &'static str)> = Vec::new();
     for ext in observed_installed {
-        let lc = ext.id.to_ascii_lowercase();
+        let lc = normalize_ext_id_key(&ext.id);
         if !installed_now_lc.contains(&lc) {
             continue;
         }
@@ -2155,7 +2611,7 @@ fn execute_step3_prune(
                     let rep_installed = rec
                         .replaced_by
                         .as_deref()
-                        .map(str::to_ascii_lowercase)
+                        .map(normalize_ext_id_key)
                         .is_some_and(|rep| installed_now_lc.contains(&rep));
                     if rep_installed {
                         candidates.push((lc, "superseded"));
@@ -2339,7 +2795,7 @@ fn installed_ai_extensions(
                 .extension_record(&ext.id)
                 .is_some_and(|rec| rec.group.eq_ignore_ascii_case("AI"))
         })
-        .map(|ext| ext.id.to_ascii_lowercase())
+        .map(|ext| normalize_ext_id_key(&ext.id))
         .collect()
 }
 
@@ -2367,7 +2823,7 @@ fn uninstall_ai_extensions(
         batch,
     )?;
     for id in &uninstalled {
-        installed_lc.remove(&id.to_ascii_lowercase());
+        installed_lc.remove(&normalize_ext_id_key(id));
     }
     let errors = failed
         .into_iter()
@@ -2380,24 +2836,23 @@ fn enforce_publisher_allowlist(catalog: &WorkspaceCatalog, ext_ids: &[String]) -
     if ext_ids.is_empty() {
         return Ok(false);
     }
-    for id in ext_ids {
-        if !is_valid_extension_id_syntax(id) {
-            return Err(VspError::SafetyRefusal(format!(
-                "invalid extension id syntax: '{id}'"
-            )));
-        }
+    let mut validated: Vec<(&str, ExtensionId)> = Vec::with_capacity(ext_ids.len());
+    for raw in ext_ids {
+        let parsed = ExtensionId::try_new(raw).map_err(|_| {
+            VspError::SafetyRefusal(format!("invalid extension id syntax: '{raw}'"))
+        })?;
+        validated.push((raw.as_str(), parsed));
     }
-    if let Some(id) = ext_ids.iter().find(|id| catalog.is_blocked_publisher(id)) {
+    if let Some((raw, parsed)) = validated
+        .iter()
+        .find(|(_, parsed)| catalog.is_blocked_publisher(parsed.as_str()))
+    {
         return Err(VspError::SafetyRefusal(format!(
-            "extension '{id}' is refused: publisher '{}' is blocked by the catalog",
-            crate::model::extension_publisher(id)
+            "extension '{raw}' is refused: publisher '{}' is blocked by the catalog",
+            parsed.publisher()
         )));
     }
-    if env::var("ARTAGON_VSCODE_TRUST_UNKNOWN_PUBLISHER")
-        .ok()
-        .as_deref()
-        == Some("1")
-    {
+    if RuntimeSettings::from_env().trust_unknown_publisher {
         eprintln!(
             "vsp: WARNING: ARTAGON_VSCODE_TRUST_UNKNOWN_PUBLISHER=1 bypasses the publisher allowlist for {} extension(s); the bypass is recorded in provenance and reported by 'vsp doctor'",
             ext_ids.len()
@@ -2416,11 +2871,11 @@ fn enforce_publisher_allowlist(catalog: &WorkspaceCatalog, ext_ids: &[String]) -
                 .to_string(),
         ));
     }
-    for id in ext_ids {
-        let pub_lc = id.split('.').next().unwrap_or("").to_ascii_lowercase();
-        if !allowed.contains(&pub_lc) {
+    for (raw, parsed) in &validated {
+        let pub_lc = parsed.publisher();
+        if !allowed.contains(pub_lc) {
             return Err(VspError::SafetyRefusal(format!(
-                "extension '{id}' publisher '{pub_lc}' is not in catalog/publishers.json allowlist"
+                "extension '{raw}' publisher '{pub_lc}' is not in catalog/publishers.json allowlist"
             )));
         }
     }
