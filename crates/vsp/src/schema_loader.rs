@@ -1,36 +1,45 @@
 //! Consolidated v2.2 schema loader supporting both build-time embedded snapshots
 //! and explicit external catalog directories.
 //!
-//! Loads the consolidated layout:
-//! - `catalog/extensions.jsonc` (extensions registry, defaults, group order, blocked publishers)
-//! - `catalog/policy.jsonc` (VS Code setting scopes, forbidden keys, nested-safe autonomy rules,
-//!   Default-profile expectations, UX managed keys, and Tier 1 privileged extension IDs)
-//! - `vsp.lock.json` (4-tier per-platform VSIX supply-chain lockfile)
-//! - `presets.jsonc` (canonical presets with inheritance, 22 legacy aliases, and implicit
-//!   toolchain preset support)
-//! - `packs/*.jsonc` and `packs/rtk-terminal/{rtk-terminal.jsonc,scripts/...}`
+//! Loads the consolidated layout through two-phase strict wire DTO parsing
+//! (`serde_path_to_error` -> `Raw*Dto` with `#[serde(deny_unknown_fields)]` -> `garde::Validate`
+//! + `TryFrom` via [`ValidationAccumulator`]):
+//! - `catalog/extensions.jsonc` ([`RawExtensionsFile`])
+//! - `catalog/policy.jsonc` ([`RawPolicyFile`])
+//! - `vsp.lock.json` ([`RawLockfileDto`] -> discriminated [`LockEntry`])
+//! - `presets.jsonc` ([`RawPresetsFile`])
+//! - `packs/*.jsonc` and `packs/rtk-terminal/{rtk-terminal.jsonc,scripts/...}` ([`RawPackFile`])
 //!
 //! Both [`load_embedded`] and [`load_from_dir`] execute the exact same strict
-//! parser and validator ([`load_from_snapshot`]) and map into the existing
-//! [`crate::model`] domain structs without loss of metadata or fidelity.
+//! parser and validator ([`load_from_snapshot`]) and map into the [`crate::model`] domain
+//! structs while preserving exit-code precedence (`Safety(5) > Config(4) > Operational(1)`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use garde::Validate;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use serde_with::{serde_as, DefaultOnNull};
 
 use crate::exit_codes::{VspError, VspResult};
-use crate::jsonc::parse_jsonc_bytes;
+use crate::jsonc::{parse_jsonc_bytes, parse_strict_json_bytes_typed};
 use crate::model::{
-    is_valid_module_id, DefaultsManifest, DetectSpec, ExtensionCatalog, ExtensionPin,
-    ExtensionPinsManifest, ExtensionRecord, ExtensionStatus, ModuleDefinition, ModuleExtensions,
-    ModuleKind, ModuleManifest, ModuleSettingsRefs, PinsLoadState, ProfileRecipe,
-    PublishersManifest, SettingScopeSpec, SettingScopesManifest, UxPreset, WorkspaceCatalog,
+    DefaultsManifest, DetectSpec, ExtensionCatalog, ExtensionPin, ExtensionPinsManifest,
+    ExtensionRecord, ExtensionStatus, JsonValueType, ModuleDefinition, ModuleExtensions,
+    ModuleKind, ModuleManifest, ModuleSettingsRefs, PinVsixUrl, PinsLoadState, ProfileRecipe,
+    PublishersManifest, RawDetectSpecDto, ScopedOverrides, SettingScopeSpec, SettingScopesManifest,
+    TypedJsonValue, UxPreset, WorkspaceCatalog,
 };
-use crate::policy::{is_valid_marketplace_vsix_url, is_valid_sha256_hex};
 use crate::resolver::recursive_object_multiply;
+use crate::settings::RuntimeSettings;
+use crate::types::{
+    ExtensionId, HostPlatform, MarketplaceVsixUrl, PackId, PublisherId, Rfc3339Timestamp,
+    SafeRelPath, SemverVersion, Sha256Hex, TargetPlatform,
+};
+use crate::validation::{ErrorClass, FieldPath, ValidationAccumulator, ValidationCode};
 
 mod embedded_snapshot {
     include!(concat!(env!("OUT_DIR"), "/embedded_snapshot.rs"));
@@ -52,14 +61,19 @@ const REQUIRED_SNAPSHOT_FILES: &[&str] = &[
 ];
 
 /// Declarative settings and extension keys retired when switching to a mutually exclusive pack.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PackRetireOnSwitch {
     /// Setting keys owned by rival pack(s) to retire when this pack is activated.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub settings: Vec<String>,
     /// Extension IDs owned by rival pack(s) to retire when this pack is activated.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub extensions: Vec<String>,
 }
 
@@ -72,82 +86,162 @@ impl PackRetireOnSwitch {
 }
 
 /// Nested-safe autonomy and execution-override deny-list configuration from `catalog/policy.jsonc`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AutonomyDenyListPolicy {
     /// Regex patterns matched against flat keys and joined nested dot-paths.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub patterns: Vec<String>,
     /// Execution-override keys denied anywhere regardless of value or nesting.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub presence_keys: Vec<String>,
     /// Execution-override key prefixes denied anywhere regardless of value or nesting.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub presence_key_prefixes: Vec<String>,
     /// Boolean keys denied when evaluated to `true` (typed or string `"true"`).
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub deny_true_keys: Vec<String>,
     /// Key-to-forbidden-string-values mappings checked case-insensitively.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub deny_values: BTreeMap<String, Vec<String>>,
     /// Substrings forbidden anywhere inside string setting values (case-insensitive).
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub deny_value_substrings: Vec<String>,
 }
 
-/// Expected APPLICATION-scoped security setting audited in VS Code's Default profile.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DefaultProfileExpectation {
-    /// Exact expected JSON value (type and value are both enforced).
+/// Strict Phase 1 wire DTO for an entry inside `catalog/policy.jsonc`'s
+/// `defaultProfileExpectations`.
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawDefaultProfileExpectationDto {
+    /// Raw expected JSON value validated against `value_type` into [`TypedJsonValue`].
+    #[garde(skip)]
     pub expected: Value,
-    /// Expected JSON type name (`string`, `boolean`, etc.).
+    /// Declared JSON value type (`string`, `boolean`, `integer`, `number`, `object`, `array`).
     #[serde(rename = "type")]
-    pub value_type: String,
-    /// Security rationale shown in audit diagnostics.
+    #[garde(skip)]
+    pub value_type: JsonValueType,
+    /// Optional security rationale shown in audit diagnostics.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub reason: String,
 }
 
-/// UX symmetry policy block inside `catalog/policy.jsonc`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Expected APPLICATION-scoped security setting audited in VS Code's Default profile.
+///
+/// Pairs the expected value directly with its [`JsonValueType`] via [`TypedJsonValue`] so
+/// type/value mismatches are unrepresentable by construction.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DefaultProfileExpectation {
+    /// Strictly typed expected JSON value (type and value match by construction).
+    pub expected: TypedJsonValue,
+    /// Security rationale shown in audit diagnostics.
+    pub reason: String,
+}
+
+impl DefaultProfileExpectation {
+    /// Returns the [`JsonValueType`] implied by [`Self::expected`].
+    #[must_use]
+    pub const fn value_type(&self) -> JsonValueType {
+        self.expected.value_type()
+    }
+}
+
+/// UX symmetry policy block inside `catalog/policy.jsonc`.
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct UxPolicy {
     /// Exact symmetric managed UX setting keys shared by `crisp` and `retina`.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(length(min = 1))]
     pub managed_keys: Vec<String>,
 }
 
-/// Parsed `catalog/policy.jsonc` manifest.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PolicyManifest {
-    /// Schema format version (must be [`SCHEMA_VERSION`]).
+/// Strict Phase 1 wire DTO for `catalog/policy.jsonc` (Draft 2020-12 JSON Schema enabled).
+#[serde_as]
+#[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawPolicyFile {
+    /// Schema format version (must be `2`).
+    #[garde(custom(validate_schema_version))]
     pub version: u32,
-    /// Target VS Code baseline version string (semver).
+    /// Target VS Code baseline version string (validated into [`SemverVersion`] in Phase 2).
+    #[garde(length(min = 1))]
     pub vscode_version: String,
     /// Deprecated or removed VS Code setting keys forbidden across all packs and profiles.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub forbidden_keys: Vec<String>,
     /// Nested-safe autonomy and execution-override deny-list rules.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
     pub autonomy_deny_list: AutonomyDenyListPolicy,
-    /// Expected Default-profile security settings (`telemetry.telemetryLevel`, etc.).
+    /// Raw Default-profile expectations validated into [`DefaultProfileExpectation`].
     #[serde(default)]
-    pub default_profile_expectations: BTreeMap<String, DefaultProfileExpectation>,
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub default_profile_expectations: BTreeMap<String, RawDefaultProfileExpectationDto>,
     /// UX managed key policy.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
     pub ux: UxPolicy,
     /// Privileged extension IDs guaranteed Tier 1 hash-locking.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub tier1_privileged: Vec<String>,
     /// Authoritative VS Code setting scope and schema rules.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub scopes: BTreeMap<String, SettingScopeSpec>,
+}
+
+/// Validated `catalog/policy.jsonc` manifest.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyManifest {
+    /// Schema format version (always [`SCHEMA_VERSION`]).
+    pub version: u32,
+    /// Validated non-empty target VS Code baseline semantic version.
+    pub vscode_version: SemverVersion,
+    /// Deprecated or removed VS Code setting keys forbidden across all packs and profiles.
+    pub forbidden_keys: Vec<String>,
+    /// Nested-safe autonomy and execution-override deny-list rules.
+    pub autonomy_deny_list: AutonomyDenyListPolicy,
+    /// Expected Default-profile security settings (`telemetry.telemetryLevel`, etc.).
+    pub default_profile_expectations: BTreeMap<String, DefaultProfileExpectation>,
+    /// UX managed key policy.
+    pub ux: UxPolicy,
+    /// Privileged extension IDs guaranteed Tier 1 hash-locking.
+    pub tier1_privileged: Vec<String>,
+    /// Authoritative VS Code setting scope and schema rules.
     pub scopes: BTreeMap<String, SettingScopeSpec>,
 }
 
 /// Verification state of an individual [`LockEntry`] inside `vsp.lock.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LockEntryStatus {
     /// SHA-256 VSIX digest and Marketplace URL have been verified and recorded.
@@ -156,75 +250,455 @@ pub enum LockEntryStatus {
     PendingRefresh,
 }
 
-/// Per-platform target VSIX digest entry inside a Tier 1 [`LockEntry`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LockTargetDigest {
+/// Strict Phase 1 wire DTO for a per-platform VSIX digest object inside `vsp.lock.json`.
+///
+/// Field declaration order (`sha256`, `vsixUrl`) matches canonical `vsp.lock.json` output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawLockTargetDigestDto {
     /// Expected lowercase 64-hex SHA-256 digest of the VSIX package.
+    #[garde(skip)]
     pub sha256: String,
-    /// Official Visual Studio Marketplace HTTPS VSIX download URL.
+    /// Official Visual Studio Marketplace HTTPS VSIX download URL (validated in Phase 2 as exit `5`).
+    #[garde(skip)]
     pub vsix_url: String,
 }
 
-/// Individual extension lock record in `vsp.lock.json` (Tiers 1, 2, or 3).
-///
-/// Tier 0 (`compromised` and `removed`) extensions remain exclusively in
-/// `catalog/extensions.jsonc` for unconditional Step 0 uninstall.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Validated per-platform or universal VSIX digest entry inside a verified Tier 1 [`LockEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LockEntry {
-    /// Security lock tier (`1` = hash-locked, `2` = version-locked, `3` = unlocked declarative).
-    pub tier: u8,
-    /// Whether the extension distributes a platform-independent universal VSIX.
-    #[serde(default)]
-    pub universal: Option<bool>,
-    /// Verification state (`verified` vs `pending_refresh`) for Tiers 1 and 2.
-    #[serde(default)]
-    pub status: Option<LockEntryStatus>,
-    /// Locked extension version string (semver when verified).
-    #[serde(default)]
-    pub version: Option<String>,
-    /// Universal VSIX lowercase 64-hex SHA-256 digest (Tier 1 verified universal entries).
-    #[serde(default)]
-    pub sha256: Option<String>,
-    /// Official Marketplace HTTPS VSIX download URL (Tier 1 verified universal entries).
-    #[serde(default)]
-    pub vsix_url: Option<String>,
-    /// RFC 3339 verification timestamp (Tier 1 verified entries).
-    #[serde(default)]
-    pub verified_at: Option<String>,
-    /// Per-platform VSIX digests keyed by platform target (`universal`, `darwin-arm64`, etc.).
-    #[serde(default)]
-    pub targets: BTreeMap<String, LockTargetDigest>,
+pub struct LockTargetDigest {
+    /// Validated lowercase 64-hex SHA-256 digest of the VSIX package.
+    pub sha256: Sha256Hex,
+    /// Validated official Visual Studio Marketplace HTTPS VSIX download URL.
+    pub vsix_url: MarketplaceVsixUrl,
 }
 
-/// Parsed 4-tier per-platform VSIX lockfile (`vsp.lock.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LockfileManifest {
-    /// Schema format version (must be [`SCHEMA_VERSION`]).
-    pub version: u32,
-    /// Optional human-readable documentation note.
+impl From<&LockTargetDigest> for RawLockTargetDigestDto {
+    fn from(digest: &LockTargetDigest) -> Self {
+        Self {
+            sha256: digest.sha256.as_str().to_string(),
+            vsix_url: digest.vsix_url.as_str().to_string(),
+        }
+    }
+}
+
+/// Strict Phase 1 wire DTO for a single extension lock record in `vsp.lock.json`.
+///
+/// Field declaration order (`sha256`, `status`, `targets`, `tier`, `universal`, `verifiedAt`,
+/// `version`, `vsixUrl`) is strictly alphabetical to guarantee byte-for-byte canonical
+/// `vsp.lock.json` round-trips via [`From<&LockEntry>`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawLockEntryDto {
+    /// Universal VSIX lowercase 64-hex SHA-256 digest (Tier 1 verified universal entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub sha256: Option<String>,
+    /// Verification state (`verified` vs `pending_refresh`) for Tiers 1 and 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub status: Option<LockEntryStatus>,
+    /// Per-platform VSIX digests keyed by platform target (`universal`, `darwin-arm64`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub targets: Option<BTreeMap<String, RawLockTargetDigestDto>>,
+    /// Security lock tier (`1` = hash-locked, `2` = version-locked, `3` = unlocked declarative).
+    #[garde(range(min = 1, max = 3))]
+    pub tier: u8,
+    /// Whether the extension distributes a platform-independent universal VSIX.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub universal: Option<bool>,
+    /// RFC 3339 verification timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub verified_at: Option<String>,
+    /// Locked extension version string (strict semver when verified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub version: Option<String>,
+    /// Official Marketplace HTTPS VSIX download URL (Tier 1 verified universal entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub vsix_url: Option<String>,
+}
+
+/// Strict Phase 1 wire DTO for `vsp.lock.json` (Draft 2020-12 JSON Schema enabled).
+///
+/// Field declaration order (`extensions`, `note`, `pinRequired`, `platforms`, `version`) matches
+/// the canonical sorted-key layout of `vsp.lock.json` byte-for-byte.
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawLockfileDto {
+    /// Explicit tier entries covering all active extensions in `catalog/extensions.jsonc`.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub extensions: BTreeMap<String, RawLockEntryDto>,
+    /// Optional human-readable documentation note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
     pub note: Option<String>,
     /// Whether unpinned installs must fail closed.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub pin_required: bool,
     /// Supported target platform labels.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub platforms: Vec<String>,
-    /// Explicit tier entries covering all active extensions in `catalog/extensions.jsonc`.
-    #[serde(default)]
+    /// Schema format version (must be [`SCHEMA_VERSION`]).
+    #[garde(custom(validate_schema_version))]
+    pub version: u32,
+}
+
+/// Validated Tier 1 hash-locked extension state inside [`LockEntry::Tier1`].
+///
+/// Enforces Astra A16 by construction:
+/// - [`Self::VerifiedUniversal`] carries a single universal [`LockTargetDigest`] and never
+///   per-host targets.
+/// - [`Self::VerifiedPlatform`] carries a non-empty map keyed by [`HostPlatform`] (which
+///   excludes `"universal"` by construction) and never a flat top-level digest.
+/// - [`Self::PendingRefresh`] carries no digests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tier1Lock {
+    /// Verified universal VSIX hash lock (`universal: true` or omitted).
+    VerifiedUniversal {
+        /// Validated strict semver version.
+        version: SemverVersion,
+        /// Verified SHA-256 digest and official Marketplace HTTPS VSIX URL.
+        digest: LockTargetDigest,
+        /// Optional validated RFC 3339 verification timestamp.
+        verified_at: Option<Rfc3339Timestamp>,
+        /// Preserves `"targets": { "universal": ... }` on wire for lossless byte-identical round-trip.
+        include_universal_target: bool,
+        /// Preserves explicit `"universal": true` vs omitted on wire.
+        explicit_universal: bool,
+    },
+    /// Verified platform-specific native VSIX hash locks (`universal: false`).
+    VerifiedPlatform {
+        /// Validated strict semver version.
+        version: SemverVersion,
+        /// Optional validated RFC 3339 verification timestamp.
+        verified_at: Option<Rfc3339Timestamp>,
+        /// Non-empty per-host digests (keyed by [`HostPlatform`], excluding `"universal"`).
+        targets: BTreeMap<HostPlatform, LockTargetDigest>,
+    },
+    /// Tier 1 entry structurally locked and awaiting online `vsp dev pins --refresh`.
+    PendingRefresh {
+        /// Declared universality flag (`Some(true)`, `Some(false)`, or `None`).
+        universal: Option<bool>,
+        /// Preserves an explicit empty `"targets": {}` block on wire if present.
+        include_empty_targets: bool,
+    },
+}
+
+/// Validated Tier 2 version-locked extension state inside [`LockEntry::Tier2`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tier2Lock {
+    /// Verified strict semver version lock.
+    Verified {
+        /// Declared universality flag (`Some(true)`, `Some(false)`, or `None`).
+        universal: Option<bool>,
+        /// Validated strict semver version.
+        version: SemverVersion,
+        /// Optional validated RFC 3339 verification timestamp.
+        verified_at: Option<Rfc3339Timestamp>,
+    },
+    /// Tier 2 entry awaiting online `vsp dev pins --refresh`.
+    PendingRefresh {
+        /// Declared universality flag (`Some(true)`, `Some(false)`, or `None`).
+        universal: Option<bool>,
+    },
+}
+
+/// Discriminated extension lock record in `vsp.lock.json` (Tiers 1, 2, or 3).
+///
+/// Illegal tier/field combinations (including Astra A16 platform-only flat-digest mixing and
+/// `"universal"` targets under `universal: false`) are unrepresentable by construction.
+/// Tier 0 (`compromised` and `removed`) extensions remain exclusively in
+/// `catalog/extensions.jsonc` for unconditional Step 0 uninstall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockEntry {
+    /// Tier 1: SHA-256 hash-locked extension.
+    Tier1(Tier1Lock),
+    /// Tier 2: semver version-locked executable extension.
+    Tier2(Tier2Lock),
+    /// Tier 3: unlocked declarative theme, grammar, or keymap extension.
+    Tier3,
+}
+
+impl LockEntry {
+    /// Returns the numeric security lock tier (`1`, `2`, or `3`).
+    #[must_use]
+    pub const fn tier(&self) -> u8 {
+        match self {
+            Self::Tier1(_) => 1,
+            Self::Tier2(_) => 2,
+            Self::Tier3 => 3,
+        }
+    }
+
+    /// Returns the verification status (`Some(Verified)` or `Some(PendingRefresh)`) for
+    /// Tiers 1 and 2, or `None` for Tier 3.
+    #[must_use]
+    pub const fn status(&self) -> Option<LockEntryStatus> {
+        match self {
+            Self::Tier1(
+                Tier1Lock::VerifiedUniversal { .. } | Tier1Lock::VerifiedPlatform { .. },
+            )
+            | Self::Tier2(Tier2Lock::Verified { .. }) => Some(LockEntryStatus::Verified),
+            Self::Tier1(Tier1Lock::PendingRefresh { .. })
+            | Self::Tier2(Tier2Lock::PendingRefresh { .. }) => {
+                Some(LockEntryStatus::PendingRefresh)
+            }
+            Self::Tier3 => None,
+        }
+    }
+
+    /// Returns the locked [`SemverVersion`] when this entry is a verified Tier 1 or Tier 2 lock.
+    #[must_use]
+    pub const fn version(&self) -> Option<&SemverVersion> {
+        match self {
+            Self::Tier1(
+                Tier1Lock::VerifiedUniversal { version, .. }
+                | Tier1Lock::VerifiedPlatform { version, .. },
+            )
+            | Self::Tier2(Tier2Lock::Verified { version, .. }) => Some(version),
+            Self::Tier1(Tier1Lock::PendingRefresh { .. })
+            | Self::Tier2(Tier2Lock::PendingRefresh { .. })
+            | Self::Tier3 => None,
+        }
+    }
+
+    /// Returns the verification [`Rfc3339Timestamp`] when present on a verified Tier 1 or Tier 2 entry.
+    #[must_use]
+    pub const fn verified_at(&self) -> Option<Rfc3339Timestamp> {
+        match self {
+            Self::Tier1(
+                Tier1Lock::VerifiedUniversal { verified_at, .. }
+                | Tier1Lock::VerifiedPlatform { verified_at, .. },
+            )
+            | Self::Tier2(Tier2Lock::Verified { verified_at, .. }) => *verified_at,
+            Self::Tier1(Tier1Lock::PendingRefresh { .. })
+            | Self::Tier2(Tier2Lock::PendingRefresh { .. })
+            | Self::Tier3 => None,
+        }
+    }
+
+    /// Returns the declared `universal` flag when applicable.
+    #[must_use]
+    pub const fn universal(&self) -> Option<bool> {
+        match self {
+            Self::Tier1(Tier1Lock::VerifiedUniversal { .. }) => Some(true),
+            Self::Tier1(Tier1Lock::VerifiedPlatform { .. }) => Some(false),
+            Self::Tier1(Tier1Lock::PendingRefresh { universal, .. })
+            | Self::Tier2(
+                Tier2Lock::Verified { universal, .. } | Tier2Lock::PendingRefresh { universal, .. },
+            ) => *universal,
+            Self::Tier3 => None,
+        }
+    }
+
+    /// Resolves the verified Tier 1 [`LockTargetDigest`] for `host_platform`.
+    ///
+    /// Enforces Astra A16: [`Tier1Lock::VerifiedPlatform`] resolves strictly by concrete
+    /// [`HostPlatform`] and returns `None` when `host_platform` is [`TargetPlatform::Universal`]
+    /// or not listed in `targets`.
+    #[must_use]
+    pub fn host_digest(&self, host_platform: TargetPlatform) -> Option<&LockTargetDigest> {
+        match self {
+            Self::Tier1(Tier1Lock::VerifiedUniversal { digest, .. }) => Some(digest),
+            Self::Tier1(Tier1Lock::VerifiedPlatform { targets, .. }) => {
+                HostPlatform::try_from(host_platform)
+                    .ok()
+                    .and_then(|hp| targets.get(&hp))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl From<&LockEntry> for RawLockEntryDto {
+    fn from(entry: &LockEntry) -> Self {
+        match entry {
+            LockEntry::Tier1(Tier1Lock::VerifiedUniversal {
+                version,
+                digest,
+                verified_at,
+                include_universal_target,
+                explicit_universal,
+            }) => {
+                let targets = include_universal_target.then(|| {
+                    BTreeMap::from([(
+                        "universal".to_string(),
+                        RawLockTargetDigestDto::from(digest),
+                    )])
+                });
+                Self {
+                    sha256: Some(digest.sha256.as_str().to_string()),
+                    status: Some(LockEntryStatus::Verified),
+                    targets,
+                    tier: 1,
+                    universal: explicit_universal.then_some(true),
+                    verified_at: verified_at.map(|ts| ts.to_rfc3339_utc_secs()),
+                    version: Some(version.as_str().to_string()),
+                    vsix_url: Some(digest.vsix_url.as_str().to_string()),
+                }
+            }
+            LockEntry::Tier1(Tier1Lock::VerifiedPlatform {
+                version,
+                verified_at,
+                targets,
+            }) => {
+                let raw_targets = targets
+                    .iter()
+                    .map(|(plat, digest)| {
+                        (
+                            plat.as_str().to_string(),
+                            RawLockTargetDigestDto::from(digest),
+                        )
+                    })
+                    .collect();
+                Self {
+                    sha256: None,
+                    status: Some(LockEntryStatus::Verified),
+                    targets: Some(raw_targets),
+                    tier: 1,
+                    universal: Some(false),
+                    verified_at: verified_at.map(|ts| ts.to_rfc3339_utc_secs()),
+                    version: Some(version.as_str().to_string()),
+                    vsix_url: None,
+                }
+            }
+            LockEntry::Tier1(Tier1Lock::PendingRefresh {
+                universal,
+                include_empty_targets,
+            }) => Self {
+                sha256: None,
+                status: Some(LockEntryStatus::PendingRefresh),
+                targets: include_empty_targets.then(BTreeMap::new),
+                tier: 1,
+                universal: *universal,
+                verified_at: None,
+                version: None,
+                vsix_url: None,
+            },
+            LockEntry::Tier2(Tier2Lock::Verified {
+                universal,
+                version,
+                verified_at,
+            }) => Self {
+                sha256: None,
+                status: Some(LockEntryStatus::Verified),
+                targets: None,
+                tier: 2,
+                universal: *universal,
+                verified_at: verified_at.map(|ts| ts.to_rfc3339_utc_secs()),
+                version: Some(version.as_str().to_string()),
+                vsix_url: None,
+            },
+            LockEntry::Tier2(Tier2Lock::PendingRefresh { universal }) => Self {
+                sha256: None,
+                status: Some(LockEntryStatus::PendingRefresh),
+                targets: None,
+                tier: 2,
+                universal: *universal,
+                verified_at: None,
+                version: None,
+                vsix_url: None,
+            },
+            LockEntry::Tier3 => Self {
+                sha256: None,
+                status: None,
+                targets: None,
+                tier: 3,
+                universal: None,
+                verified_at: None,
+                version: None,
+                vsix_url: None,
+            },
+        }
+    }
+}
+
+impl Serialize for LockEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RawLockEntryDto::from(self).serialize(serializer)
+    }
+}
+
+/// Validated 4-tier per-platform VSIX lockfile (`vsp.lock.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockfileManifest {
+    /// Schema format version (always [`SCHEMA_VERSION`]).
+    pub version: u32,
+    /// Optional human-readable documentation note.
+    pub note: Option<String>,
+    /// Whether unpinned installs must fail closed.
+    pub pin_required: bool,
+    /// Supported target platform labels in exact declared order.
+    pub platforms: Vec<TargetPlatform>,
+    /// Explicit discriminated tier entries covering all active extensions.
     pub extensions: BTreeMap<String, LockEntry>,
 }
 
+impl From<&LockfileManifest> for RawLockfileDto {
+    fn from(manifest: &LockfileManifest) -> Self {
+        Self {
+            extensions: manifest
+                .extensions
+                .iter()
+                .map(|(k, v)| (k.clone(), RawLockEntryDto::from(v)))
+                .collect(),
+            note: manifest.note.clone(),
+            pin_required: manifest.pin_required,
+            platforms: manifest
+                .platforms
+                .iter()
+                .map(|p| p.as_str().to_string())
+                .collect(),
+            version: manifest.version,
+        }
+    }
+}
+
+impl Serialize for LockfileManifest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RawLockfileDto::from(self).serialize(serializer)
+    }
+}
+
 /// Legacy `<flavor>-{crisp,retina}` alias target declared in `presets.jsonc`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LegacyAliasEntry {
     /// Target canonical preset name.
+    #[garde(length(min = 1))]
     pub preset: String,
     /// Associated legacy UX preset hint.
+    #[garde(skip)]
     pub ux: UxPreset,
+}
+
+/// Discriminated origin of a [`ResolvedPreset`] returned by [`resolve_preset_or_toolchain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresetResolutionSource {
+    /// Resolved directly from a canonical entry in `presets.jsonc`.
+    Canonical,
+    /// Resolved via a legacy `<flavor>-{crisp,retina}` alias in `presets.jsonc`.
+    LegacyAlias {
+        /// Original legacy alias name (for example `"ai-profile-crisp"`).
+        alias: String,
+        /// Associated legacy UX preset hint.
+        ux_hint: UxPreset,
+    },
+    /// Synthesized implicitly as `general + <toolchain>` from a toolchain pack ID.
+    ImplicitToolchain,
 }
 
 /// Result of resolving a preset name, legacy alias, or implicit toolchain preset.
@@ -232,12 +706,34 @@ pub struct LegacyAliasEntry {
 pub struct ResolvedPreset {
     /// Resolved canonical or synthesized [`ProfileRecipe`].
     pub recipe: ProfileRecipe,
-    /// Optional UX preset implied by a legacy alias.
-    pub ux_hint: Option<UxPreset>,
-    /// `true` when synthesized implicitly as `general + <toolchain>` from a toolchain pack ID.
-    pub is_implicit_toolchain: bool,
-    /// Original legacy alias name if resolved via `legacyAliases`.
-    pub alias_source: Option<String>,
+    /// Discriminated resolution origin (canonical, legacy alias, or implicit toolchain).
+    pub source: PresetResolutionSource,
+}
+
+impl ResolvedPreset {
+    /// Returns `true` when synthesized implicitly as `general + <toolchain>` from a toolchain pack.
+    #[must_use]
+    pub const fn is_implicit_toolchain(&self) -> bool {
+        matches!(self.source, PresetResolutionSource::ImplicitToolchain)
+    }
+
+    /// Returns the UX preset implied by a legacy alias, or `None` otherwise.
+    #[must_use]
+    pub const fn ux_hint(&self) -> Option<UxPreset> {
+        match self.source {
+            PresetResolutionSource::LegacyAlias { ux_hint, .. } => Some(ux_hint),
+            PresetResolutionSource::Canonical | PresetResolutionSource::ImplicitToolchain => None,
+        }
+    }
+
+    /// Returns the original legacy alias name when resolved via `legacyAliases`.
+    #[must_use]
+    pub fn alias_source(&self) -> Option<&str> {
+        match &self.source {
+            PresetResolutionSource::LegacyAlias { alias, .. } => Some(alias.as_str()),
+            PresetResolutionSource::Canonical | PresetResolutionSource::ImplicitToolchain => None,
+        }
+    }
 }
 
 /// Complete validated v2.2 schema bundle together with its mapped [`WorkspaceCatalog`].
@@ -261,92 +757,179 @@ pub struct LoadedSchema {
     pub pack_scripts: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawExtensionsFile {
-    version: u32,
-    defaults: DefaultsManifest,
+/// Strict Phase 1 wire DTO for `catalog/extensions.jsonc` (Draft 2020-12 JSON Schema enabled).
+#[serde_as]
+#[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawExtensionsFile {
+    /// Schema format version (must be `2`).
+    #[garde(custom(validate_schema_version))]
+    pub version: u32,
+    /// Default capabilities and UX preset.
+    #[garde(dive)]
+    pub defaults: DefaultsManifest,
+    /// Authoritative extension group ordering (must be non-empty).
     #[serde(default)]
-    group_order: Vec<String>,
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(length(min = 1))]
+    pub group_order: Vec<String>,
+    /// Lowercase publisher IDs permanently excluded from the allowlist.
     #[serde(default)]
-    blocked_publishers: Vec<String>,
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub blocked_publishers: Vec<String>,
+    /// Extension lifecycle registry keyed by lowercase extension ID.
     #[serde(default)]
-    extensions: BTreeMap<String, ExtensionRecord>,
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub extensions: BTreeMap<String, ExtensionRecord>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawPackSettings {
+/// Strict Phase 1 wire DTO for the `settings` block inside a `packs/*.jsonc` manifest.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawPackSettings {
+    /// Optional workspace settings fragment (`null` or omitted when absent).
     #[serde(default)]
-    workspace: Value,
+    #[garde(skip)]
+    pub workspace: Option<Map<String, Value>>,
+    /// Optional profile settings fragment (`null` or omitted when absent).
     #[serde(default)]
-    profile: Value,
+    #[garde(skip)]
+    pub profile: Option<Map<String, Value>>,
 }
 
-impl Default for RawPackSettings {
-    fn default() -> Self {
-        Self {
-            workspace: Value::Null,
-            profile: Value::Null,
-        }
+/// Strict Phase 1 wire DTO for `packs/<id>.jsonc` or `packs/<id>/<id>.jsonc`
+/// (Draft 2020-12 JSON Schema enabled).
+#[serde_as]
+#[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawPackFile {
+    /// Schema format version (must be `2`).
+    #[garde(custom(validate_schema_version))]
+    pub version: u32,
+    /// Pack identifier matching the filename stem (validated into [`PackId`] in Phase 2).
+    #[garde(length(min = 1))]
+    pub id: String,
+    /// Pack category (`capability`, `toolchain`, or `ux`).
+    #[garde(skip)]
+    pub kind: ModuleKind,
+    /// Human-readable pack summary.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub description: String,
+    /// Hard transitive dependency pack IDs.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub requires: Vec<String>,
+    /// Conditional companion pack IDs.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub default_with: Vec<String>,
+    /// Symmetric mutually exclusive pack IDs.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub conflicts: Vec<String>,
+    /// Workspace, profile, and unwanted extensions contributed by this pack.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub extensions: ModuleExtensions,
+    /// Inline workspace and profile settings objects (`null` accepted via `DefaultOnNull`).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub settings: RawPackSettings,
+    /// Optional inline VS Code `tasks.json` object (`null` or omitted when absent).
+    #[serde(default)]
+    #[garde(skip)]
+    pub tasks: Option<Map<String, Value>>,
+    /// Optional data-driven workspace detection specification (`null` or omitted when absent).
+    #[serde(default)]
+    #[garde(skip)]
+    pub detect: Option<RawDetectSpecDto>,
+    /// Settings and extensions retired when switching to this mutually exclusive pack.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub retire_on_switch: PackRetireOnSwitch,
+    /// Relative paths to bundled script assets (validated into [`SafeRelPath`] as exit `5` in Phase 2).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub scripts: Vec<String>,
+}
+
+/// Strict Phase 1 wire DTO for a single preset entry inside `presets.jsonc`.
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawPresetEntry {
+    /// Human-readable preset summary.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub description: String,
+    /// Optional parent preset name inherited via `extends`.
+    #[serde(default)]
+    #[garde(skip)]
+    pub extends: Option<String>,
+    /// Whether default capabilities are prepended.
+    #[serde(default)]
+    #[garde(skip)]
+    pub use_defaults: Option<bool>,
+    /// Packs added by this preset.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub packs: Vec<String>,
+    /// Packs excluded by this preset.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub exclude_packs: Vec<String>,
+    /// Optional UX preset (`crisp`, `retina`, or `default`).
+    #[serde(default)]
+    #[garde(skip)]
+    pub ux: Option<UxPreset>,
+    /// Scoped (`{workspace, profile}`) or flat setting overrides.
+    #[serde(default)]
+    #[garde(skip)]
+    pub overrides: Value,
+}
+
+/// Strict Phase 1 wire DTO for `presets.jsonc` (Draft 2020-12 JSON Schema enabled).
+#[serde_as]
+#[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawPresetsFile {
+    /// Schema format version (must be `2`).
+    #[garde(custom(validate_schema_version))]
+    pub version: u32,
+    /// Canonical presets keyed by preset ID.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub presets: BTreeMap<String, RawPresetEntry>,
+    /// Legacy `<flavor>-{crisp,retina}` aliases mapping to canonical presets.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub legacy_aliases: BTreeMap<String, LegacyAliasEntry>,
+}
+
+fn validate_schema_version(actual: &u32, _ctx: &()) -> garde::Result {
+    if *actual == SCHEMA_VERSION {
+        Ok(())
+    } else {
+        Err(garde::Error::new(format!(
+            "unsupported schema version {actual} (expected {SCHEMA_VERSION})"
+        )))
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawPackFile {
-    version: u32,
-    id: String,
-    kind: ModuleKind,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    requires: Vec<String>,
-    #[serde(default)]
-    default_with: Vec<String>,
-    #[serde(default)]
-    conflicts: Vec<String>,
-    #[serde(default)]
-    extensions: ModuleExtensions,
-    #[serde(default)]
-    settings: RawPackSettings,
-    #[serde(default)]
-    tasks: Value,
-    #[serde(default)]
-    detect: Option<DetectSpec>,
-    #[serde(default)]
-    retire_on_switch: PackRetireOnSwitch,
-    #[serde(default)]
-    scripts: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawPresetEntry {
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    extends: Option<String>,
-    #[serde(default)]
-    use_defaults: Option<bool>,
-    #[serde(default)]
-    packs: Vec<String>,
-    #[serde(default)]
-    exclude_packs: Vec<String>,
-    #[serde(default)]
-    ux: Option<String>,
-    #[serde(default)]
-    overrides: Value,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawPresetsFile {
-    version: u32,
-    #[serde(default)]
-    presets: BTreeMap<String, RawPresetEntry>,
-    #[serde(default)]
-    legacy_aliases: BTreeMap<String, LegacyAliasEntry>,
 }
 
 /// Returns the compile-time embedded v2.2 snapshot entries in deterministic `LC_ALL=C` order.
@@ -410,6 +993,419 @@ pub fn derive_allowed_publishers(
         version: 1,
         publishers: allowed.into_iter().collect(),
     })
+}
+
+/// Parses strict JSON bytes into a Phase 1 [`RawLockfileDto`] with exact
+/// `serde_path_to_error` paths.
+///
+/// # Errors
+///
+/// - [`VspError::Operational`] (exit `1`): invalid UTF-8 or strict JSON syntax error.
+/// - [`VspError::UsageOrConfig`] (exit `4`): unknown field, missing required field, or wrong type.
+pub fn parse_raw_lockfile_bytes(bytes: &[u8], label: &str) -> VspResult<RawLockfileDto> {
+    parse_strict_json_bytes_typed(bytes, label, ErrorClass::Config)
+}
+
+/// Converts a single [`RawLockEntryDto`] into a validated discriminated [`LockEntry`],
+/// appending any structural (`exit 4`) or URL-security (`exit 5`) issues into `acc`.
+pub fn convert_raw_lock_entry(
+    ext_id: &str,
+    raw: RawLockEntryDto,
+    entry_path: &FieldPath,
+    acc: &mut ValidationAccumulator,
+) -> Option<LockEntry> {
+    let before = acc.len();
+    match raw.tier {
+        1 => convert_raw_tier1_entry(ext_id, raw, entry_path, acc, before),
+        2 => convert_raw_tier2_entry(ext_id, raw, entry_path, acc, before),
+        3 => convert_raw_tier3_entry(ext_id, raw, entry_path, acc, before),
+        other => {
+            acc.push(
+                entry_path.with_key("tier"),
+                ValidationCode::ValueConstraint,
+                ErrorClass::Config,
+                format!(
+                    "invalid tier {other} for '{ext_id}' (must be 1, 2, or 3; Tier 0 lives in catalog/extensions.jsonc)"
+                ),
+            );
+            None
+        }
+    }
+}
+
+fn convert_raw_tier1_entry(
+    ext_id: &str,
+    raw: RawLockEntryDto,
+    entry_path: &FieldPath,
+    acc: &mut ValidationAccumulator,
+    before: usize,
+) -> Option<LockEntry> {
+    let has_universal_digest = raw.sha256.is_some() || raw.vsix_url.is_some();
+    let targets_present = raw.targets.is_some();
+    let targets_map = raw.targets.unwrap_or_default();
+    let has_targets = !targets_map.is_empty();
+    let has_digest = has_universal_digest || has_targets;
+
+    if raw.universal == Some(false) && has_universal_digest {
+        acc.push(
+            entry_path.clone(),
+            ValidationCode::CrossFieldConflict,
+            ErrorClass::Config,
+            format!(
+                "platform-only Tier 1 pin '{ext_id}' (universal: false) must not declare top-level sha256 or vsixUrl; use per-platform targets"
+            ),
+        );
+    }
+
+    if raw.status == Some(LockEntryStatus::PendingRefresh) && !has_digest {
+        if raw.version.is_some() {
+            acc.push(
+                entry_path.with_key("version"),
+                ValidationCode::CrossFieldConflict,
+                ErrorClass::Config,
+                format!("pending_refresh Tier 1 pin '{ext_id}' must not declare a locked version"),
+            );
+        }
+        return (acc.len() == before).then_some(LockEntry::Tier1(Tier1Lock::PendingRefresh {
+            universal: raw.universal,
+            include_empty_targets: targets_present,
+        }));
+    }
+
+    if raw.status != Some(LockEntryStatus::Verified) && !has_digest {
+        acc.push(
+            entry_path.with_key("status"),
+            ValidationCode::MissingRequired,
+            ErrorClass::Config,
+            format!("Tier 1 pin '{ext_id}' must specify status 'verified' or 'pending_refresh'"),
+        );
+        return None;
+    }
+
+    if raw.status == Some(LockEntryStatus::PendingRefresh) && has_digest {
+        acc.push(
+            entry_path.with_key("status"),
+            ValidationCode::CrossFieldConflict,
+            ErrorClass::Config,
+            format!("pending_refresh Tier 1 pin '{ext_id}' must not carry digest fields"),
+        );
+    }
+
+    let ver_raw = raw.version.as_deref().unwrap_or("");
+    let version = match SemverVersion::parse(ver_raw) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            acc.push(
+                entry_path.with_key("version"),
+                ValidationCode::InvalidFormat,
+                ErrorClass::Config,
+                format!("verified Tier 1 pin '{ext_id}' has invalid semver version '{ver_raw}'"),
+            );
+            None
+        }
+    };
+
+    let verified_at = match raw.verified_at.as_deref() {
+        None => None,
+        Some(ts) => match Rfc3339Timestamp::parse(ts) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                acc.push_type_error(entry_path.with_key("verifiedAt"), err);
+                None
+            }
+        },
+    };
+
+    let targets_path = entry_path.with_key("targets");
+    let mut validated_targets: BTreeMap<String, LockTargetDigest> = BTreeMap::new();
+    for (platform, target) in &targets_map {
+        let plat_path = targets_path.with_key(platform);
+        let sha_res = Sha256Hex::try_new(&target.sha256);
+        if sha_res.is_err() {
+            acc.push(
+                plat_path.with_key("sha256"),
+                ValidationCode::InvalidFormat,
+                ErrorClass::Config,
+                format!("target '{platform}' for '{ext_id}' has invalid sha256"),
+            );
+        }
+        let url_res = MarketplaceVsixUrl::parse(&target.vsix_url);
+        if let Err(err) = &url_res {
+            acc.push(
+                plat_path.with_key("vsixUrl"),
+                ValidationCode::UnsafeUrl,
+                ErrorClass::Safety,
+                format!(
+                    "target '{platform}' for '{ext_id}' has invalid Marketplace vsixUrl: {err}"
+                ),
+            );
+        }
+        if let (Ok(sha256), Ok(vsix_url)) = (sha_res, url_res) {
+            validated_targets.insert(platform.clone(), LockTargetDigest { sha256, vsix_url });
+        }
+    }
+
+    if raw.universal == Some(false) {
+        if targets_map.is_empty() {
+            acc.push(
+                targets_path.clone(),
+                ValidationCode::MissingRequired,
+                ErrorClass::Config,
+                format!("verified platform-only Tier 1 pin '{ext_id}' has no per-platform targets"),
+            );
+        }
+        if targets_map.contains_key("universal") {
+            acc.push(
+                targets_path.with_key("universal"),
+                ValidationCode::CrossFieldConflict,
+                ErrorClass::Config,
+                format!(
+                    "platform-only Tier 1 pin '{ext_id}' (universal: false) must not declare a 'universal' target"
+                ),
+            );
+        }
+        let mut host_targets: BTreeMap<HostPlatform, LockTargetDigest> = BTreeMap::new();
+        for (platform, digest) in validated_targets {
+            if platform == "universal" {
+                continue;
+            }
+            match HostPlatform::parse(&platform) {
+                Ok(hp) => {
+                    host_targets.insert(hp, digest);
+                }
+                Err(err) => {
+                    acc.push_type_error(targets_path.with_key(&platform), err);
+                }
+            }
+        }
+        return if acc.len() == before {
+            Some(LockEntry::Tier1(Tier1Lock::VerifiedPlatform {
+                version: version?,
+                verified_at,
+                targets: host_targets,
+            }))
+        } else {
+            None
+        };
+    }
+
+    // Universal Tier 1 record (`universal: true` or omitted).
+    let sha_raw = raw.sha256.as_deref().unwrap_or("");
+    let url_raw = raw.vsix_url.as_deref().unwrap_or("");
+    let sha_res = Sha256Hex::try_new(sha_raw);
+    if sha_res.is_err() {
+        acc.push(
+            entry_path.with_key("sha256"),
+            ValidationCode::InvalidFormat,
+            ErrorClass::Config,
+            format!("verified Tier 1 pin '{ext_id}' has invalid sha256 '{sha_raw}'"),
+        );
+    }
+    let url_res = MarketplaceVsixUrl::parse(url_raw);
+    if let Err(err) = &url_res {
+        acc.push(
+            entry_path.with_key("vsixUrl"),
+            ValidationCode::UnsafeUrl,
+            ErrorClass::Safety,
+            format!("verified Tier 1 pin '{ext_id}' has invalid Marketplace vsixUrl: {err}"),
+        );
+    }
+    for platform in targets_map.keys() {
+        if platform != "universal" {
+            acc.push(
+                targets_path.with_key(platform),
+                ValidationCode::CrossFieldConflict,
+                ErrorClass::Config,
+                format!(
+                    "universal Tier 1 pin '{ext_id}' must not declare non-universal target '{platform}'"
+                ),
+            );
+        }
+    }
+    let include_universal_target = targets_map.contains_key("universal");
+
+    if acc.len() == before {
+        let digest = LockTargetDigest {
+            sha256: sha_res.ok()?,
+            vsix_url: url_res.ok()?,
+        };
+        Some(LockEntry::Tier1(Tier1Lock::VerifiedUniversal {
+            version: version?,
+            digest,
+            verified_at,
+            include_universal_target,
+            explicit_universal: raw.universal == Some(true),
+        }))
+    } else {
+        None
+    }
+}
+
+fn convert_raw_tier2_entry(
+    ext_id: &str,
+    raw: RawLockEntryDto,
+    entry_path: &FieldPath,
+    acc: &mut ValidationAccumulator,
+    before: usize,
+) -> Option<LockEntry> {
+    if raw.sha256.is_some() || raw.vsix_url.is_some() {
+        acc.push(
+            entry_path.clone(),
+            ValidationCode::CrossFieldConflict,
+            ErrorClass::Config,
+            format!("Tier 2 pin '{ext_id}' must not declare top-level sha256 or vsixUrl"),
+        );
+    }
+    if raw.targets.as_ref().is_some_and(|t| !t.is_empty()) {
+        acc.push(
+            entry_path.with_key("targets"),
+            ValidationCode::CrossFieldConflict,
+            ErrorClass::Config,
+            format!("Tier 2 pin '{ext_id}' must not declare per-platform targets"),
+        );
+    }
+    if raw.status == Some(LockEntryStatus::PendingRefresh)
+        || (raw.status.is_none() && raw.version.is_none())
+    {
+        if raw.version.is_some() {
+            acc.push(
+                entry_path.with_key("version"),
+                ValidationCode::CrossFieldConflict,
+                ErrorClass::Config,
+                format!("pending_refresh Tier 2 pin '{ext_id}' must not declare a locked version"),
+            );
+        }
+        return (acc.len() == before).then_some(LockEntry::Tier2(Tier2Lock::PendingRefresh {
+            universal: raw.universal,
+        }));
+    }
+
+    let ver_raw = raw.version.as_deref().unwrap_or("");
+    let version = match SemverVersion::parse(ver_raw) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            acc.push(
+                entry_path.with_key("version"),
+                ValidationCode::InvalidFormat,
+                ErrorClass::Config,
+                format!("verified Tier 2 pin '{ext_id}' has invalid semver version '{ver_raw}'"),
+            );
+            None
+        }
+    };
+    let verified_at = match raw.verified_at.as_deref() {
+        None => None,
+        Some(ts) => match Rfc3339Timestamp::parse(ts) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                acc.push_type_error(entry_path.with_key("verifiedAt"), err);
+                None
+            }
+        },
+    };
+
+    if acc.len() == before {
+        Some(LockEntry::Tier2(Tier2Lock::Verified {
+            universal: raw.universal,
+            version: version?,
+            verified_at,
+        }))
+    } else {
+        None
+    }
+}
+
+fn convert_raw_tier3_entry(
+    ext_id: &str,
+    raw: RawLockEntryDto,
+    entry_path: &FieldPath,
+    acc: &mut ValidationAccumulator,
+    before: usize,
+) -> Option<LockEntry> {
+    if raw.sha256.is_some()
+        || raw.vsix_url.is_some()
+        || raw.version.is_some()
+        || raw.status.is_some()
+        || raw.verified_at.is_some()
+        || raw.universal.is_some()
+        || raw.targets.as_ref().is_some_and(|t| !t.is_empty())
+    {
+        acc.push(
+            entry_path.clone(),
+            ValidationCode::CrossFieldConflict,
+            ErrorClass::Config,
+            format!("Tier 3 entry '{ext_id}' must only declare 'tier: 3'"),
+        );
+    }
+    (acc.len() == before).then_some(LockEntry::Tier3)
+}
+
+/// Validates and converts a [`RawLockfileDto`] into a domain [`LockfileManifest`] with
+/// discriminated [`LockEntry`] variants.
+///
+/// # Errors
+///
+/// Returns [`VspError::SafetyRefusal`] (exit `5`) on spoofed/unsafe Marketplace VSIX URLs or
+/// [`VspError::UsageOrConfig`] (exit `4`) on structural/tier/semver/Astra A16 errors.
+pub fn convert_raw_lockfile(raw: RawLockfileDto, label: &str) -> VspResult<LockfileManifest> {
+    let mut acc = ValidationAccumulator::new(label);
+    if let Err(report) = raw.validate() {
+        let code = if raw.version != SCHEMA_VERSION {
+            ValidationCode::UnsupportedVersion
+        } else {
+            ValidationCode::ValueConstraint
+        };
+        acc.extend_garde(report, code, ErrorClass::Config);
+    }
+
+    let mut platforms = Vec::with_capacity(raw.platforms.len());
+    let plat_path = FieldPath::from_key("platforms");
+    for (idx, p) in raw.platforms.iter().enumerate() {
+        match TargetPlatform::parse(p) {
+            Ok(tp) => platforms.push(tp),
+            Err(err) => acc.push_type_error(plat_path.with_index(idx), err),
+        }
+    }
+
+    let ext_root = FieldPath::from_key("extensions");
+    let mut extensions = BTreeMap::new();
+    for (k, raw_entry) in raw.extensions {
+        let entry_path = ext_root.with_key(&k);
+        if k != k.to_ascii_lowercase() {
+            acc.push(
+                entry_path.clone(),
+                ValidationCode::InvalidIdentifier,
+                ErrorClass::Config,
+                format!("non-lowercase extension key '{k}'"),
+            );
+        }
+        if let Some(entry) = convert_raw_lock_entry(&k, raw_entry, &entry_path, &mut acc) {
+            extensions.insert(k, entry);
+        }
+    }
+
+    acc.finish_vsp()?;
+
+    Ok(LockfileManifest {
+        version: raw.version,
+        note: raw.note,
+        pin_required: raw.pin_required,
+        platforms,
+        extensions,
+    })
+}
+
+/// Parses and validates strict `vsp.lock.json` bytes into a discriminated [`LockfileManifest`].
+///
+/// # Errors
+///
+/// - [`VspError::Operational`] (exit `1`): invalid UTF-8 or strict JSON syntax error.
+/// - [`VspError::UsageOrConfig`] (exit `4`): unknown field, bad version, Astra A16 violation, or
+///   invalid semver/sha256/platform.
+/// - [`VspError::SafetyRefusal`] (exit `5`): spoofed, non-HTTPS, or userinfo-bearing VSIX URL.
+pub fn parse_lockfile_manifest_bytes(bytes: &[u8], label: &str) -> VspResult<LockfileManifest> {
+    let raw = parse_raw_lockfile_bytes(bytes, label)?;
+    convert_raw_lockfile(raw, label)
 }
 
 /// Builds a zero-copy borrowed index over the compile-time embedded v2.2 snapshot entries.
@@ -548,7 +1544,7 @@ pub fn load_from_dir(root: &Path) -> VspResult<WorkspaceCatalog> {
 
 /// Loads a [`WorkspaceCatalog`] using the authoritative v2.2 CLI resolution policy:
 ///
-/// 1. When `--catalog <DIR>` or non-empty `VSPCLI_ROOT` is explicitly provided:
+/// 1. When `--catalog <DIR>` or non-empty `VSPCLI_ROOT` (via [`RuntimeSettings`]) is provided:
 ///    - Rejects missing paths with [`VspError::TargetMissing`] (exit `2`) and non-directories
 ///      with [`VspError::UsageOrConfig`] (exit `4`).
 ///    - Detects v2.2 layout (`presets.jsonc` / `packs/`) vs legacy layout
@@ -557,23 +1553,18 @@ pub fn load_from_dir(root: &Path) -> VspResult<WorkspaceCatalog> {
 /// 2. When neither `--catalog` nor `VSPCLI_ROOT` is provided:
 ///    - Loads directly from [`load_embedded`] (**NEVER** auto-loads an untrusted catalog from
 ///      the current working directory).
-/// 3. Honors an explicit non-empty `ARTAGON_VSCODE_PINS_FILE` environment override for
-///    pin manifest resolution (preserving offline test fixtures and fail-closed pin checks).
+/// 3. Honors an explicit non-empty `ARTAGON_VSCODE_PINS_FILE` environment override (via
+///    [`RuntimeSettings`]) for pin manifest resolution.
 ///
 /// # Errors
 ///
 /// Returns [`VspError::TargetMissing`] (exit `2`), [`VspError::UsageOrConfig`] (exit `4`),
 /// [`VspError::SafetyRefusal`] (exit `5`), or [`VspError::Operational`] (exit `1`).
 pub fn load_catalog_auto(cli_catalog: Option<&Path>) -> VspResult<WorkspaceCatalog> {
-    let explicit_dir: Option<PathBuf> = if let Some(p) = cli_catalog {
-        Some(p.to_path_buf())
-    } else {
-        std::env::var("VSPCLI_ROOT")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    };
+    let settings = RuntimeSettings::from_env();
+    let explicit_dir: Option<PathBuf> = cli_catalog
+        .map(Path::to_path_buf)
+        .or(settings.catalog_root_override);
 
     let mut catalog = if let Some(dir) = explicit_dir {
         load_explicit_catalog_dir(&dir)?
@@ -581,11 +1572,8 @@ pub fn load_catalog_auto(cli_catalog: Option<&Path>) -> VspResult<WorkspaceCatal
         load_embedded()?
     };
 
-    if let Ok(override_pins) = std::env::var("ARTAGON_VSCODE_PINS_FILE") {
-        let trimmed = override_pins.trim();
-        if !trimmed.is_empty() {
-            catalog.pins = crate::legacy_loader::load_pins_state(Path::new(trimmed));
-        }
+    if let Some(override_pins) = settings.pins_file_override {
+        catalog.pins = crate::legacy_loader::load_pins_state(&override_pins);
     }
 
     Ok(catalog)
@@ -647,15 +1635,10 @@ pub fn load_explicit_catalog_dir(dir: &Path) -> VspResult<WorkspaceCatalog> {
 /// Returns [`VspError::TargetMissing`] (exit `2`) if an explicit directory does not exist,
 /// or [`VspError::UsageOrConfig`] (exit `4`) if no repository root can be located.
 pub fn resolve_repo_dir(cli_catalog: Option<&Path>) -> VspResult<PathBuf> {
-    let explicit: Option<PathBuf> = if let Some(p) = cli_catalog {
-        Some(p.to_path_buf())
-    } else {
-        std::env::var("VSPCLI_ROOT")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    };
+    let settings = RuntimeSettings::from_env();
+    let explicit: Option<PathBuf> = cli_catalog
+        .map(Path::to_path_buf)
+        .or(settings.catalog_root_override);
 
     if let Some(dir) = explicit {
         if !dir.exists() {
@@ -713,13 +1696,13 @@ struct LoadedCatalogParts {
 /// [`load_schema_from_dir`].
 ///
 /// Validates:
-/// - Safe relative snapshot paths (rejects leading `/`, `..`, `\`, or NUL bytes)
+/// - Safe relative snapshot paths (rejects leading `/`, `..`, `\`, or NUL bytes as exit `5`)
 /// - Presence of all 4 required manifests and at least one pack under `packs/`
-/// - Exact schema version (`2`) on every manifest and pack
+/// - Exact schema version (`2`) and strict `#[serde(deny_unknown_fields)]` on every manifest/pack
 /// - Unique, valid pack IDs (`id == filename`) and absence of a dummy `packs/default.jsonc`
 /// - Dynamic publisher derivation (`active \ blockedPublishers`) with blocked-active refusal
 /// - Strict JSON parsing and 100% active extension coverage of 4-tier `vsp.lock.json`
-/// - Verified Tier 1 SHA-256 hex, Marketplace HTTPS URL, and semver validation
+/// - Discriminated [`LockEntry`] invariants (Astra A16, SHA-256 hex, Marketplace URL exit `5`, semver)
 /// - Acyclic preset `extends` inheritance and `ai-profile-{crisp,retina} -> ai-copilot` invariant
 /// - Clean virtual `default` UX synthesis (`{}` profile settings) with symmetric UX conflicts.
 ///
@@ -769,7 +1752,7 @@ fn load_catalog_from_slices(
     files: &BTreeMap<&str, &[u8]>,
     collect_scripts: bool,
 ) -> VspResult<LoadedCatalogParts> {
-    // 1. Validate every relative path key is strictly inside the snapshot root.
+    // 1. Validate every relative path key is strictly inside the snapshot root (exit 5).
     for &rel in files.keys() {
         validate_relative_snapshot_path(rel)?;
     }
@@ -783,7 +1766,7 @@ fn load_catalog_from_slices(
         }
     }
 
-    // 3. Parse catalog/extensions.jsonc.
+    // 3. Parse and validate catalog/extensions.jsonc.
     let ext_bytes = files
         .get("catalog/extensions.jsonc")
         .copied()
@@ -794,50 +1777,7 @@ fn load_catalog_from_slices(
             )
         })?;
     let raw_exts: RawExtensionsFile = parse_jsonc_bytes(ext_bytes, "catalog/extensions.jsonc")?;
-    require_schema_version(raw_exts.version, "catalog/extensions.jsonc")?;
-    if raw_exts.group_order.is_empty() {
-        return Err(VspError::UsageOrConfig(
-            "catalog/extensions.jsonc: groupOrder must not be empty".to_string(),
-        ));
-    }
-    for bp in &raw_exts.blocked_publishers {
-        if bp.is_empty() || bp != &bp.to_ascii_lowercase() {
-            return Err(VspError::UsageOrConfig(format!(
-                "catalog/extensions.jsonc: blockedPublishers entry '{bp}' must be non-empty lowercase"
-            )));
-        }
-    }
-    for (ext_id, rec) in &raw_exts.extensions {
-        if ext_id != &ext_id.to_ascii_lowercase() {
-            return Err(VspError::UsageOrConfig(format!(
-                "catalog/extensions.jsonc: extension key '{ext_id}' must be lowercase"
-            )));
-        }
-        let prefix = ext_id.split('.').next().unwrap_or("");
-        if rec.publisher != prefix {
-            return Err(VspError::UsageOrConfig(format!(
-                "catalog/extensions.jsonc: publisher '{}' does not match prefix '{prefix}' for '{ext_id}'",
-                rec.publisher
-            )));
-        }
-        if !rec.status.is_valid() {
-            return Err(VspError::UsageOrConfig(format!(
-                "catalog/extensions.jsonc: unrecognized status '{}' for '{ext_id}'",
-                rec.status.as_str()
-            )));
-        }
-        if rec.status == ExtensionStatus::Active
-            && !raw_exts
-                .group_order
-                .iter()
-                .any(|g| g.eq_ignore_ascii_case(&rec.group))
-        {
-            return Err(VspError::UsageOrConfig(format!(
-                "catalog/extensions.jsonc: active extension '{ext_id}' group '{}' missing from groupOrder",
-                rec.group
-            )));
-        }
-    }
+    validate_raw_extensions_file(&raw_exts)?;
 
     let extensions_catalog = ExtensionCatalog {
         version: 1,
@@ -845,26 +1785,14 @@ fn load_catalog_from_slices(
     };
     let publishers = derive_allowed_publishers(&extensions_catalog, &raw_exts.blocked_publishers)?;
 
-    // 4. Parse catalog/policy.jsonc.
+    // 4. Parse and validate catalog/policy.jsonc.
     let policy_bytes = files.get("catalog/policy.jsonc").copied().ok_or_else(|| {
         VspError::UsageOrConfig(
             "incomplete v2.2 snapshot: missing required file 'catalog/policy.jsonc'".to_string(),
         )
     })?;
-    let policy: PolicyManifest = parse_jsonc_bytes(policy_bytes, "catalog/policy.jsonc")?;
-    require_schema_version(policy.version, "catalog/policy.jsonc")?;
-    if policy.vscode_version.is_empty() || semver::Version::parse(&policy.vscode_version).is_err() {
-        return Err(VspError::UsageOrConfig(format!(
-            "catalog/policy.jsonc: invalid semver vscodeVersion '{}'",
-            policy.vscode_version
-        )));
-    }
-    if policy.ux.managed_keys.is_empty() {
-        return Err(VspError::UsageOrConfig(
-            "catalog/policy.jsonc: ux.managedKeys must not be empty".to_string(),
-        ));
-    }
-    validate_default_profile_expectations(&policy)?;
+    let raw_policy: RawPolicyFile = parse_jsonc_bytes(policy_bytes, "catalog/policy.jsonc")?;
+    let policy = convert_raw_policy_file(raw_policy)?;
 
     let setting_scopes = SettingScopesManifest {
         version: 1,
@@ -924,10 +1852,7 @@ fn load_catalog_from_slices(
             "incomplete v2.2 snapshot: missing required file 'vsp.lock.json'".to_string(),
         )
     })?;
-    let lockfile: LockfileManifest = serde_json::from_slice(lock_bytes).map_err(|err| {
-        VspError::Operational(format!("failed to parse strict JSON vsp.lock.json: {err}"))
-    })?;
-    require_schema_version(lockfile.version, "vsp.lock.json")?;
+    let lockfile = parse_lockfile_manifest_bytes(lock_bytes, "vsp.lock.json")?;
     let pins_manifest = validate_and_map_lockfile(
         &lockfile,
         &extensions_catalog,
@@ -943,7 +1868,7 @@ fn load_catalog_from_slices(
         )
     })?;
     let raw_presets: RawPresetsFile = parse_jsonc_bytes(presets_bytes, "presets.jsonc")?;
-    require_schema_version(raw_presets.version, "presets.jsonc")?;
+    validate_raw_presets_header(&raw_presets)?;
     let profiles = resolve_presets_map(&raw_presets, &modules)?;
     validate_legacy_aliases(&raw_presets.legacy_aliases, &profiles)?;
 
@@ -983,6 +1908,181 @@ fn load_catalog_from_slices(
     })
 }
 
+fn validate_raw_extensions_file(raw: &RawExtensionsFile) -> VspResult<()> {
+    let mut acc = ValidationAccumulator::new("catalog/extensions.jsonc");
+    if let Err(report) = raw.validate() {
+        let code = if raw.version != SCHEMA_VERSION {
+            ValidationCode::UnsupportedVersion
+        } else {
+            ValidationCode::ValueConstraint
+        };
+        acc.extend_garde(report, code, ErrorClass::Config);
+    }
+
+    let bp_path = FieldPath::from_key("blockedPublishers");
+    for (idx, bp) in raw.blocked_publishers.iter().enumerate() {
+        if PublisherId::try_new(bp).is_err() {
+            acc.push(
+                bp_path.with_index(idx),
+                ValidationCode::InvalidIdentifier,
+                ErrorClass::Config,
+                format!("blockedPublishers entry '{bp}' must be non-empty lowercase"),
+            );
+        }
+    }
+
+    let ext_root = FieldPath::from_key("extensions");
+    for (ext_id, rec) in &raw.extensions {
+        let entry_path = ext_root.with_key(ext_id);
+        match ExtensionId::parse_strict_lowercase(ext_id) {
+            Ok(parsed_id) => {
+                if rec.publisher != parsed_id.publisher() {
+                    acc.push(
+                        entry_path.with_key("publisher"),
+                        ValidationCode::CrossFieldConflict,
+                        ErrorClass::Config,
+                        format!(
+                            "publisher '{}' does not match prefix '{}' for '{ext_id}'",
+                            rec.publisher,
+                            parsed_id.publisher()
+                        ),
+                    );
+                }
+            }
+            Err(_) => {
+                acc.push(
+                    entry_path.clone(),
+                    ValidationCode::InvalidIdentifier,
+                    ErrorClass::Config,
+                    format!("extension key '{ext_id}' must be valid lowercase publisher.name"),
+                );
+            }
+        }
+        if rec.status == ExtensionStatus::Active
+            && !raw
+                .group_order
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(&rec.group))
+        {
+            acc.push(
+                entry_path.with_key("group"),
+                ValidationCode::ValueConstraint,
+                ErrorClass::Config,
+                format!(
+                    "active extension '{ext_id}' group '{}' missing from groupOrder",
+                    rec.group
+                ),
+            );
+        }
+    }
+
+    acc.finish_vsp()
+}
+
+fn convert_raw_policy_file(raw: RawPolicyFile) -> VspResult<PolicyManifest> {
+    let mut acc = ValidationAccumulator::new("catalog/policy.jsonc");
+    if let Err(report) = raw.validate() {
+        let code = if raw.version != SCHEMA_VERSION {
+            ValidationCode::UnsupportedVersion
+        } else {
+            ValidationCode::ValueConstraint
+        };
+        acc.extend_garde(report, code, ErrorClass::Config);
+    }
+
+    let vscode_version = match SemverVersion::parse(&raw.vscode_version) {
+        Ok(ver) => Some(ver),
+        Err(_) => {
+            acc.push(
+                FieldPath::from_key("vscodeVersion"),
+                ValidationCode::InvalidFormat,
+                ErrorClass::Config,
+                format!("invalid semver vscodeVersion '{}'", raw.vscode_version),
+            );
+            None
+        }
+    };
+
+    let exp_root = FieldPath::from_key("defaultProfileExpectations");
+    let mut typed_expectations = BTreeMap::new();
+    for (key, raw_exp) in raw.default_profile_expectations {
+        match TypedJsonValue::from_type_and_value(raw_exp.value_type, raw_exp.expected) {
+            Ok(expected) => {
+                typed_expectations.insert(
+                    key,
+                    DefaultProfileExpectation {
+                        expected,
+                        reason: raw_exp.reason,
+                    },
+                );
+            }
+            Err(msg) => {
+                acc.push(
+                    exp_root.with_key(&key),
+                    ValidationCode::SchemaType,
+                    ErrorClass::Config,
+                    format!("defaultProfileExpectations['{key}']: {msg}"),
+                );
+            }
+        }
+    }
+
+    for (key, expected_type) in [
+        ("telemetry.telemetryLevel", JsonValueType::String),
+        (
+            "security.workspace.trust.untrustedFiles",
+            JsonValueType::String,
+        ),
+        ("extensions.autoUpdate", JsonValueType::Boolean),
+    ] {
+        match typed_expectations.get(key) {
+            None => acc.push(
+                exp_root.with_key(key),
+                ValidationCode::MissingRequired,
+                ErrorClass::Config,
+                format!("defaultProfileExpectations missing required key '{key}'"),
+            ),
+            Some(exp) if exp.value_type() != expected_type => acc.push(
+                exp_root.with_key(key).with_key("type"),
+                ValidationCode::SchemaType,
+                ErrorClass::Config,
+                format!("defaultProfileExpectations['{key}'].type must be '{expected_type}'"),
+            ),
+            Some(_) => {}
+        }
+    }
+
+    acc.finish_vsp()?;
+
+    let vscode_version = vscode_version.ok_or_else(|| {
+        VspError::UsageOrConfig("catalog/policy.jsonc: invalid vscodeVersion".to_string())
+    })?;
+
+    Ok(PolicyManifest {
+        version: raw.version,
+        vscode_version,
+        forbidden_keys: raw.forbidden_keys,
+        autonomy_deny_list: raw.autonomy_deny_list,
+        default_profile_expectations: typed_expectations,
+        ux: raw.ux,
+        tier1_privileged: raw.tier1_privileged,
+        scopes: raw.scopes,
+    })
+}
+
+fn validate_raw_presets_header(raw: &RawPresetsFile) -> VspResult<()> {
+    let mut acc = ValidationAccumulator::new("presets.jsonc");
+    if let Err(report) = raw.validate() {
+        let code = if raw.version != SCHEMA_VERSION {
+            ValidationCode::UnsupportedVersion
+        } else {
+            ValidationCode::ValueConstraint
+        };
+        acc.extend_garde(report, code, ErrorClass::Config);
+    }
+    acc.finish_vsp()
+}
+
 /// Resolves a preset name via:
 /// 1. `legacyAliases` in `presets.jsonc` (e.g. `ai-profile-crisp` -> `ai-copilot` + `Crisp`),
 /// 2. Explicit canonical presets in `presets.jsonc`, or
@@ -994,18 +2094,17 @@ pub fn resolve_preset_or_toolchain(schema: &LoadedSchema, name: &str) -> Option<
         let recipe = schema.catalog.profiles.get(&alias.preset)?.clone();
         return Some(ResolvedPreset {
             recipe,
-            ux_hint: Some(alias.ux),
-            is_implicit_toolchain: false,
-            alias_source: Some(name.to_string()),
+            source: PresetResolutionSource::LegacyAlias {
+                alias: name.to_string(),
+                ux_hint: alias.ux,
+            },
         });
     }
 
     if let Some(recipe) = schema.catalog.profiles.get(name) {
         return Some(ResolvedPreset {
             recipe: recipe.clone(),
-            ux_hint: None,
-            is_implicit_toolchain: false,
-            alias_source: None,
+            source: PresetResolutionSource::Canonical,
         });
     }
 
@@ -1014,9 +2113,7 @@ pub fn resolve_preset_or_toolchain(schema: &LoadedSchema, name: &str) -> Option<
 
     Some(ResolvedPreset {
         recipe,
-        ux_hint: None,
-        is_implicit_toolchain: true,
-        alias_source: None,
+        source: PresetResolutionSource::ImplicitToolchain,
     })
 }
 
@@ -1039,34 +2136,8 @@ pub fn tier0_blocked_ids(schema: &LoadedSchema) -> Vec<String> {
         .collect()
 }
 
-fn require_schema_version(actual: u32, label: &str) -> VspResult<()> {
-    if actual != SCHEMA_VERSION {
-        return Err(VspError::UsageOrConfig(format!(
-            "{label}: unsupported schema version {actual} (expected {SCHEMA_VERSION})"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_relative_snapshot_path(rel: &str) -> VspResult<()> {
-    if rel.is_empty()
-        || rel.starts_with('/')
-        || rel.contains('\\')
-        || rel.contains('\0')
-        || rel.ends_with('/')
-    {
-        return Err(VspError::SafetyRefusal(format!(
-            "rejected unsafe snapshot path: '{rel}'"
-        )));
-    }
-    for seg in rel.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(VspError::SafetyRefusal(format!(
-                "rejected out-of-root or malformed snapshot path: '{rel}'"
-            )));
-        }
-    }
-    Ok(())
+fn validate_relative_snapshot_path(rel: &str) -> VspResult<SafeRelPath> {
+    SafeRelPath::try_new(rel).map_err(VspError::from)
 }
 
 fn verify_inside_root(canon_root: &Path, candidate: &Path) -> VspResult<PathBuf> {
@@ -1143,32 +2214,10 @@ fn read_dir_tree_into_snapshot(
     Ok(())
 }
 
-fn parse_optional_settings_object(
-    value: Value,
-    label: &str,
-    scope: &str,
-) -> VspResult<Option<Map<String, Value>>> {
-    match value {
-        Value::Null => Ok(None),
-        Value::Object(mut map) => {
-            map.remove("$schema");
-            map.remove("@extends");
-            Ok(Some(map))
-        }
-        _ => Err(VspError::UsageOrConfig(format!(
-            "{label}: settings.{scope} must be a JSON object or null"
-        ))),
-    }
-}
-
-fn parse_optional_tasks_object(value: Value, label: &str) -> VspResult<Option<Value>> {
-    match value {
-        Value::Null => Ok(None),
-        obj @ Value::Object(_) => Ok(Some(obj)),
-        _ => Err(VspError::UsageOrConfig(format!(
-            "{label}: tasks must be a JSON object or null"
-        ))),
-    }
+fn strip_settings_metadata(mut map: Map<String, Value>) -> Map<String, Value> {
+    map.remove("$schema");
+    map.remove("@extends");
+    map
 }
 
 type ParsedPacksResult = (
@@ -1241,40 +2290,60 @@ fn parse_packs_from_snapshot(
     let mut pack_scripts = BTreeMap::new();
 
     for (expected_id, rel_path, manifest_file, pack_dir, bytes) in pack_manifests {
-        if expected_id == "default" {
-            return Err(VspError::UsageOrConfig(
-                "packs/default.jsonc is forbidden: 'default' UX is virtual (no UX pack file)"
-                    .to_string(),
-            ));
-        }
-        if !is_valid_module_id(expected_id) {
-            return Err(VspError::UsageOrConfig(format!(
-                "invalid pack identifier '{expected_id}' in '{rel_path}' (must match ^[a-z0-9][a-z0-9-]*$)"
-            )));
-        }
+        PackId::parse_on_disk(expected_id)
+            .map_err(|err| VspError::UsageOrConfig(format!("{rel_path}: {err}")))?;
 
         let raw: RawPackFile = parse_jsonc_bytes(bytes, rel_path)?;
-        require_schema_version(raw.version, rel_path)?;
+        let mut acc = ValidationAccumulator::new(rel_path);
+        if let Err(report) = raw.validate() {
+            let code = if raw.version != SCHEMA_VERSION {
+                ValidationCode::UnsupportedVersion
+            } else {
+                ValidationCode::ValueConstraint
+            };
+            acc.extend_garde(report, code, ErrorClass::Config);
+        }
         if raw.id != expected_id {
-            return Err(VspError::UsageOrConfig(format!(
-                "{rel_path}: pack id '{}' does not match filename '{expected_id}'",
-                raw.id
-            )));
+            acc.push(
+                FieldPath::from_key("id"),
+                ValidationCode::CrossFieldConflict,
+                ErrorClass::Config,
+                format!(
+                    "pack id '{}' does not match filename '{expected_id}'",
+                    raw.id
+                ),
+            );
         }
         if modules.contains_key(&raw.id) {
-            return Err(VspError::UsageOrConfig(format!(
-                "duplicate pack id '{}' detected at '{rel_path}'",
-                raw.id
-            )));
+            acc.push(
+                FieldPath::from_key("id"),
+                ValidationCode::CrossFieldConflict,
+                ErrorClass::Config,
+                format!("duplicate pack id '{}' detected at '{rel_path}'", raw.id),
+            );
         }
 
-        let workspace_settings =
-            parse_optional_settings_object(raw.settings.workspace, rel_path, "workspace")?;
-        let profile_settings =
-            parse_optional_settings_object(raw.settings.profile, rel_path, "profile")?;
-        let tasks_doc = parse_optional_tasks_object(raw.tasks, rel_path)?;
+        let detect: Option<DetectSpec> = match raw.detect {
+            Some(raw_detect) => raw_detect.into_domain(&FieldPath::from_key("detect"), &mut acc),
+            None => None,
+        };
 
-        if !raw.scripts.is_empty() {
+        let mut validated_scripts = Vec::with_capacity(raw.scripts.len());
+        let scripts_path = FieldPath::from_key("scripts");
+        for (idx, script_rel) in raw.scripts.iter().enumerate() {
+            match SafeRelPath::try_new(script_rel) {
+                Ok(safe) => validated_scripts.push(safe),
+                Err(err) => acc.push_type_error(scripts_path.with_index(idx), err),
+            }
+        }
+
+        acc.finish_vsp()?;
+
+        let workspace_settings = raw.settings.workspace.map(strip_settings_metadata);
+        let profile_settings = raw.settings.profile.map(strip_settings_metadata);
+        let tasks_doc = raw.tasks.map(Value::Object);
+
+        if !validated_scripts.is_empty() {
             let assets = dir_pack_assets.get(raw.id.as_str()).ok_or_else(|| {
                 VspError::UsageOrConfig(format!(
                     "{rel_path}: declares scripts {:?} but no directory assets exist under packs/{}/",
@@ -1282,16 +2351,15 @@ fn parse_packs_from_snapshot(
                 ))
             })?;
             let mut scripts_map = BTreeMap::new();
-            for script_rel in &raw.scripts {
-                validate_relative_snapshot_path(script_rel)?;
-                let &data = assets.get(script_rel).ok_or_else(|| {
+            for script_rel in &validated_scripts {
+                let &data = assets.get(script_rel.as_str()).ok_or_else(|| {
                     VspError::UsageOrConfig(format!(
-                        "{rel_path}: declared script '{script_rel}' missing from packs/{}/",
-                        raw.id
+                        "{rel_path}: declared script '{}' missing from packs/{}/",
+                        script_rel, raw.id
                     ))
                 })?;
                 if collect_scripts {
-                    scripts_map.insert(script_rel.clone(), data.to_vec());
+                    scripts_map.insert(script_rel.as_str().to_string(), data.to_vec());
                 }
             }
             if collect_scripts {
@@ -1322,7 +2390,7 @@ fn parse_packs_from_snapshot(
             extensions: raw.extensions,
             settings: settings_refs,
             tasks: tasks_ref,
-            detect: raw.detect,
+            detect,
         };
 
         modules.insert(
@@ -1338,26 +2406,6 @@ fn parse_packs_from_snapshot(
     }
 
     Ok((modules, retire_on_switch, pack_scripts))
-}
-
-fn validate_default_profile_expectations(policy: &PolicyManifest) -> VspResult<()> {
-    for (key, expected_type) in [
-        ("telemetry.telemetryLevel", "string"),
-        ("security.workspace.trust.untrustedFiles", "string"),
-        ("extensions.autoUpdate", "boolean"),
-    ] {
-        let Some(exp) = policy.default_profile_expectations.get(key) else {
-            return Err(VspError::UsageOrConfig(format!(
-                "catalog/policy.jsonc: defaultProfileExpectations missing required key '{key}'"
-            )));
-        };
-        if exp.value_type != expected_type {
-            return Err(VspError::UsageOrConfig(format!(
-                "catalog/policy.jsonc: defaultProfileExpectations['{key}'].type must be '{expected_type}'"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn validate_and_map_lockfile(
@@ -1393,28 +2441,30 @@ fn validate_and_map_lockfile(
         required_tier1.insert(priv_id.to_ascii_lowercase());
     }
 
-    for (k, entry) in &lockfile.extensions {
-        if k != &k.to_ascii_lowercase() {
-            return Err(VspError::UsageOrConfig(format!(
-                "vsp.lock.json: non-lowercase extension key '{k}'"
-            )));
-        }
-        if !matches!(entry.tier, 1..=3) {
-            return Err(VspError::UsageOrConfig(format!(
-                "vsp.lock.json: invalid tier {} for '{k}' (must be 1, 2, or 3; Tier 0 lives in catalog/extensions.jsonc)",
-                entry.tier
-            )));
-        }
+    let mut acc = ValidationAccumulator::new("vsp.lock.json");
+    let ext_root = FieldPath::from_key("extensions");
+
+    for k in lockfile.extensions.keys() {
+        let entry_path = ext_root.with_key(k);
         let Some(rec) = extensions.extensions.get(k) else {
-            return Err(VspError::UsageOrConfig(format!(
-                "vsp.lock.json: unknown extension '{k}' missing from catalog/extensions.jsonc"
-            )));
+            acc.push(
+                entry_path,
+                ValidationCode::UnknownField,
+                ErrorClass::Config,
+                format!("unknown extension '{k}' missing from catalog/extensions.jsonc"),
+            );
+            continue;
         };
         if rec.status != ExtensionStatus::Active {
-            return Err(VspError::UsageOrConfig(format!(
-                "vsp.lock.json: non-active extension '{k}' (status={}) must not appear in lockfile",
-                rec.status.as_str()
-            )));
+            acc.push(
+                entry_path,
+                ValidationCode::PolicyViolation,
+                ErrorClass::Config,
+                format!(
+                    "non-active extension '{k}' (status={}) must not appear in lockfile",
+                    rec.status.as_str()
+                ),
+            );
         }
     }
 
@@ -1424,92 +2474,51 @@ fn validate_and_map_lockfile(
         if rec.status != ExtensionStatus::Active {
             continue;
         }
-        let entry = lockfile.extensions.get(ext_id).ok_or_else(|| {
-            VspError::UsageOrConfig(format!(
-                "vsp.lock.json: active extension '{ext_id}' is missing an explicit tier entry"
-            ))
-        })?;
+        let entry_path = ext_root.with_key(ext_id);
+        let Some(entry) = lockfile.extensions.get(ext_id) else {
+            acc.push(
+                entry_path,
+                ValidationCode::MissingRequired,
+                ErrorClass::Config,
+                format!("active extension '{ext_id}' is missing an explicit tier entry"),
+            );
+            continue;
+        };
 
-        if required_tier1.contains(ext_id) && entry.tier != 1 {
-            return Err(VspError::UsageOrConfig(format!(
-                "vsp.lock.json: privileged/default/AI extension '{ext_id}' must be tier 1 (found tier {})",
-                entry.tier
-            )));
+        if required_tier1.contains(ext_id) && entry.tier() != 1 {
+            acc.push(
+                entry_path.with_key("tier"),
+                ValidationCode::PolicyViolation,
+                ErrorClass::Config,
+                format!(
+                    "privileged/default/AI extension '{ext_id}' must be tier 1 (found tier {})",
+                    entry.tier()
+                ),
+            );
         }
 
-        if entry.tier == 1 {
-            let has_universal_digest = entry.sha256.is_some() || entry.vsix_url.is_some();
-            if entry.universal == Some(false) && has_universal_digest {
-                return Err(VspError::UsageOrConfig(format!(
-                    "vsp.lock.json: platform-only Tier 1 pin '{ext_id}' (universal: false) must not declare top-level sha256 or vsixUrl; use per-platform targets"
-                )));
-            }
-            let has_digest = has_universal_digest || !entry.targets.is_empty();
-            if entry.status == Some(LockEntryStatus::Verified) || has_digest {
-                let ver = entry.version.as_deref().unwrap_or("");
-                if ver.is_empty() || semver::Version::parse(ver).is_err() {
-                    return Err(VspError::UsageOrConfig(format!(
-                        "vsp.lock.json: verified Tier 1 pin '{ext_id}' has invalid semver version '{ver}'"
-                    )));
-                }
-                // Each per-platform target is validated for both record kinds.
-                for (platform, target) in &entry.targets {
-                    if !is_valid_sha256_hex(&target.sha256) {
-                        return Err(VspError::UsageOrConfig(format!(
-                            "vsp.lock.json: target '{platform}' for '{ext_id}' has invalid sha256"
-                        )));
-                    }
-                    if !is_valid_marketplace_vsix_url(&target.vsix_url) {
-                        return Err(VspError::SafetyRefusal(format!(
-                            "vsp.lock.json: target '{platform}' for '{ext_id}' has invalid Marketplace vsixUrl"
-                        )));
-                    }
-                }
-
-                // Universal records (`universal: true` or unset) and platform-only records
-                // (`universal: false`) are validated separately:
-                // - a universal record needs a top-level sha256 + vsixUrl;
-                // - a platform-only record forbids top-level sha256/vsixUrl (checked above),
-                //   forbids a `'universal'` target, and needs at least one per-platform target.
-                if entry.universal == Some(false) {
-                    if entry.targets.is_empty() {
-                        return Err(VspError::UsageOrConfig(format!(
-                            "vsp.lock.json: verified platform-only Tier 1 pin '{ext_id}' has no per-platform targets"
-                        )));
-                    }
-                    if entry.targets.contains_key("universal") {
-                        return Err(VspError::UsageOrConfig(format!(
-                            "vsp.lock.json: platform-only Tier 1 pin '{ext_id}' (universal: false) must not declare a 'universal' target"
-                        )));
-                    }
-                } else {
-                    let sha = entry.sha256.as_deref().unwrap_or("");
-                    let url = entry.vsix_url.as_deref().unwrap_or("");
-                    if !is_valid_sha256_hex(sha) {
-                        return Err(VspError::UsageOrConfig(format!(
-                            "vsp.lock.json: verified Tier 1 pin '{ext_id}' has invalid sha256 '{sha}'"
-                        )));
-                    }
-                    if !is_valid_marketplace_vsix_url(url) {
-                        return Err(VspError::SafetyRefusal(format!(
-                            "vsp.lock.json: verified Tier 1 pin '{ext_id}' has invalid Marketplace vsixUrl '{url}'"
-                        )));
-                    }
-                    // The flat pin manifest holds universal digests only. A platform-only
-                    // record is resolved per platform from the lockfile at install time.
-                    pins.insert(
-                        ext_id.clone(),
-                        ExtensionPin {
-                            sha256: sha.to_string(),
-                            version: ver.to_string(),
-                            vsix_url: url.to_string(),
-                            verified_at: entry.verified_at.clone(),
-                        },
-                    );
-                }
-            }
+        // The flat pin manifest holds verified universal Tier 1 digests only.
+        // Platform-specific records are resolved per host platform from the lockfile at install time.
+        if let LockEntry::Tier1(Tier1Lock::VerifiedUniversal {
+            version,
+            digest,
+            verified_at,
+            ..
+        }) = entry
+        {
+            pins.insert(
+                ext_id.clone(),
+                ExtensionPin {
+                    sha256: Some(digest.sha256.clone()),
+                    version: version.clone(),
+                    vsix_url: Some(PinVsixUrl::Marketplace(digest.vsix_url.clone())),
+                    verified_at: *verified_at,
+                },
+            );
         }
     }
+
+    acc.finish_vsp()?;
 
     Ok(ExtensionPinsManifest {
         version: 1,
@@ -1590,23 +2599,21 @@ fn resolve_single_preset(
         }
     }
 
-    let ux = entry.ux.clone().unwrap_or_else(|| {
-        parent
-            .as_ref()
-            .map_or_else(|| "default".to_string(), |p| p.ux.clone())
-    });
+    let ux = entry
+        .ux
+        .unwrap_or_else(|| parent.as_ref().map_or(UxPreset::Default, |p| p.ux));
 
     let (parent_ws, parent_prof) = parent
         .as_ref()
         .map(ProfileRecipe::split_overrides)
         .unwrap_or_default();
-    let (child_ws, child_prof) = split_raw_overrides(&entry.overrides, name)?;
-    let merged_ws = recursive_object_multiply(&parent_ws, &child_ws);
-    let merged_prof = recursive_object_multiply(&parent_prof, &child_prof);
-
-    let mut ov_root = Map::new();
-    ov_root.insert("workspace".to_string(), Value::Object(merged_ws));
-    ov_root.insert("profile".to_string(), Value::Object(merged_prof));
+    let child_ov = ScopedOverrides::from_raw_value(
+        entry.overrides.clone(),
+        &format!("presets.jsonc: preset '{name}'"),
+    )
+    .map_err(VspError::UsageOrConfig)?;
+    let merged_ws = recursive_object_multiply(&parent_ws, &child_ov.workspace);
+    let merged_prof = recursive_object_multiply(&parent_prof, &child_ov.profile);
 
     let recipe = ProfileRecipe {
         version: 1,
@@ -1616,74 +2623,50 @@ fn resolve_single_preset(
         modules,
         exclude_modules,
         ux,
-        overrides: Value::Object(ov_root),
+        overrides: ScopedOverrides {
+            workspace: merged_ws,
+            profile: merged_prof,
+        },
     };
     cache.insert(name.to_string(), recipe.clone());
     Ok(recipe)
-}
-
-fn split_raw_overrides(
-    overrides: &Value,
-    preset_name: &str,
-) -> VspResult<(Map<String, Value>, Map<String, Value>)> {
-    match overrides {
-        Value::Null => Ok((Map::new(), Map::new())),
-        Value::Object(map) => {
-            if map.is_empty() {
-                Ok((Map::new(), Map::new()))
-            } else if map.contains_key("workspace") || map.contains_key("profile") {
-                let ws = match map.get("workspace") {
-                    None | Some(Value::Null) => Map::new(),
-                    Some(Value::Object(m)) => m.clone(),
-                    Some(_) => {
-                        return Err(VspError::UsageOrConfig(format!(
-                            "presets.jsonc: preset '{preset_name}' overrides.workspace must be an object"
-                        )));
-                    }
-                };
-                let prof = match map.get("profile") {
-                    None | Some(Value::Null) => Map::new(),
-                    Some(Value::Object(m)) => m.clone(),
-                    Some(_) => {
-                        return Err(VspError::UsageOrConfig(format!(
-                            "presets.jsonc: preset '{preset_name}' overrides.profile must be an object"
-                        )));
-                    }
-                };
-                Ok((ws, prof))
-            } else {
-                Ok((Map::new(), map.clone()))
-            }
-        }
-        _ => Err(VspError::UsageOrConfig(format!(
-            "presets.jsonc: preset '{preset_name}' overrides must be an object"
-        ))),
-    }
 }
 
 fn validate_legacy_aliases(
     aliases: &BTreeMap<String, LegacyAliasEntry>,
     profiles: &BTreeMap<String, ProfileRecipe>,
 ) -> VspResult<()> {
+    let mut acc = ValidationAccumulator::new("presets.jsonc");
+    let alias_root = FieldPath::from_key("legacyAliases");
     for (alias, target) in aliases {
         if !profiles.contains_key(&target.preset) {
-            return Err(VspError::UsageOrConfig(format!(
-                "presets.jsonc: legacyAlias '{alias}' points to unknown preset '{}'",
-                target.preset
-            )));
+            acc.push(
+                alias_root.with_key(alias).with_key("preset"),
+                ValidationCode::MissingRequired,
+                ErrorClass::Config,
+                format!(
+                    "legacyAlias '{alias}' points to unknown preset '{}'",
+                    target.preset
+                ),
+            );
         }
     }
     for copilot_alias in ["ai-profile-crisp", "ai-profile-retina"] {
         if let Some(target) = aliases.get(copilot_alias) {
             if target.preset != "ai-copilot" {
-                return Err(VspError::SafetyRefusal(format!(
-                    "presets.jsonc: security invariant violated — '{copilot_alias}' MUST map to 'ai-copilot', found '{}'",
-                    target.preset
-                )));
+                acc.push(
+                    alias_root.with_key(copilot_alias).with_key("preset"),
+                    ValidationCode::PolicyViolation,
+                    ErrorClass::Safety,
+                    format!(
+                        "security invariant violated — '{copilot_alias}' MUST map to 'ai-copilot', found '{}'",
+                        target.preset
+                    ),
+                );
             }
         }
     }
-    Ok(())
+    acc.finish_vsp()
 }
 
 #[cfg(test)]

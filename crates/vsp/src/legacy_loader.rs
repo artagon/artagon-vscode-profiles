@@ -1,23 +1,195 @@
 //! Offline reader for the legacy repository layout (`catalog/`, `modules/`, `profiles/`).
 //!
-//! Parses JSONC strictly via `jsonc-parser`, resolves catalog roots safely without
-//! trusting arbitrary working directories, and validates directory/manifest identity
-//! invariants during discovery.
+//! Parses strict JSON via `serde_path_to_error` into `#[serde(deny_unknown_fields)]` wire DTOs,
+//! validates two-phase `garde` + `TryFrom` invariants via [`ValidationAccumulator`], resolves
+//! catalog roots via [`RuntimeSettings`], and enforces symlink/path-containment guards.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use garde::Validate;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use serde_with::{serde_as, DefaultOnNull};
+
 use crate::exit_codes::{VspError, VspResult};
 pub use crate::jsonc::{
-    parse_jsonc_settings_object, parse_jsonc_value, read_strict_json, read_strict_json_value,
+    parse_jsonc_settings_object, parse_jsonc_typed, parse_jsonc_value, parse_strict_json_str_typed,
+    read_strict_json, read_strict_json_typed, read_strict_json_value,
 };
 use crate::model::{
-    is_valid_module_id, DefaultsManifest, ExtensionCatalog, ExtensionPinsManifest,
-    ModuleDefinition, ModuleKind, ModuleManifest, PinsLoadState, ProfileRecipe, PublishersManifest,
-    SettingScopesManifest, WorkspaceCatalog,
+    is_valid_module_id, DefaultsManifest, DetectSpec, ExtensionCatalog, ExtensionPin,
+    ExtensionPinsManifest, ModuleDefinition, ModuleExtensions, ModuleKind, ModuleManifest,
+    ModuleSettingsRefs, PinVsixUrl, PinsLoadState, ProfileRecipe, PublishersManifest,
+    RawDetectSpecDto, ScopedOverrides, SettingScopeSpec, SettingScopesManifest, UxPreset,
+    WorkspaceCatalog,
 };
 use crate::provenance::check_path_contained;
+use crate::settings::RuntimeSettings;
+use crate::types::{Rfc3339Timestamp, SemverVersion, Sha256Hex};
+use crate::validation::{ErrorClass, FieldPath, ValidationAccumulator, ValidationCode};
+
+fn default_legacy_version() -> u32 {
+    1
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_recipe_ux() -> UxPreset {
+    UxPreset::Default
+}
+
+/// Strict Phase 1 wire DTO for a single pin entry inside `catalog/extension-pins.json`.
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawLegacyExtensionPinDto {
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    sha256: String,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    version: String,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    vsix_url: String,
+    #[serde(default)]
+    #[garde(skip)]
+    verified_at: Option<String>,
+}
+
+/// Strict Phase 1 wire DTO for `catalog/extension-pins.json`.
+#[serde_as]
+#[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawLegacyExtensionPinsManifestDto {
+    #[serde(default = "default_legacy_version")]
+    #[garde(skip)]
+    version: u32,
+    #[serde(default)]
+    #[garde(skip)]
+    note: Option<String>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pin_required: bool,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pins: BTreeMap<String, RawLegacyExtensionPinDto>,
+}
+
+/// Strict Phase 1 wire DTO for `catalog/setting-scopes.json`.
+#[serde_as]
+#[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawLegacySettingScopesManifestDto {
+    #[serde(default = "default_legacy_version")]
+    #[garde(skip)]
+    version: u32,
+    #[garde(length(min = 1))]
+    vscode_version: String,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    forbidden_keys: Vec<String>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    autonomy_deny_patterns: Vec<String>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    autonomy_deny_presence: Vec<String>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    settings: BTreeMap<String, SettingScopeSpec>,
+}
+
+/// Strict Phase 1 wire DTO for `modules/<kind>/<id>/module.json`.
+#[serde_as]
+#[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawLegacyModuleManifestDto {
+    #[serde(default = "default_legacy_version")]
+    #[garde(skip)]
+    version: u32,
+    #[garde(length(min = 1))]
+    id: String,
+    #[garde(skip)]
+    kind: ModuleKind,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    description: String,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    requires: Vec<String>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    default_with: Vec<String>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    conflicts: Vec<String>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    extensions: ModuleExtensions,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    settings: ModuleSettingsRefs,
+    #[serde(default)]
+    #[garde(skip)]
+    tasks: Option<String>,
+    #[serde(default)]
+    #[garde(skip)]
+    detect: Option<RawDetectSpecDto>,
+}
+
+/// Strict Phase 1 wire DTO for `profiles/<name>/profile.json`.
+#[serde_as]
+#[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawLegacyProfileRecipeDto {
+    #[serde(default = "default_legacy_version")]
+    #[garde(skip)]
+    version: u32,
+    #[garde(length(min = 1))]
+    name: String,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    description: String,
+    #[serde(default = "default_true")]
+    #[garde(skip)]
+    use_defaults: bool,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    modules: Vec<String>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    exclude_modules: Vec<String>,
+    #[serde(default = "default_recipe_ux")]
+    #[garde(skip)]
+    ux: UxPreset,
+    #[serde(default)]
+    #[garde(skip)]
+    overrides: Value,
+}
 
 /// Returns true if `dir` looks like a complete legacy catalog root containing
 /// `catalog/extensions.json`, `modules/`, and `profiles/`.
@@ -32,7 +204,7 @@ pub fn is_valid_legacy_root(dir: &Path) -> bool {
 ///
 /// Resolution priority:
 /// 1. Explicit `--catalog <DIR>` CLI flag (missing path exits `2`; invalid layout exits `4`).
-/// 2. `VSPCLI_ROOT` environment variable (when non-empty).
+/// 2. `VSPCLI_ROOT` environment variable via [`RuntimeSettings`] (when non-empty).
 /// 3. Ancestors of the currently executing `vsp` binary (e.g. `<repo>/target/debug/vsp`).
 /// 4. Current working directory (or its git/repo ancestor) ONLY when it contains the full
 ///    legacy layout (`catalog/extensions.json`, `modules/`, and `profiles/`).
@@ -67,30 +239,24 @@ pub fn resolve_catalog_root(cli_catalog: Option<&Path>) -> VspResult<PathBuf> {
         return Ok(canon);
     }
 
-    if let Ok(env_root) = std::env::var("VSPCLI_ROOT") {
-        let trimmed = env_root.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if !p.exists() {
-                return Err(VspError::TargetMissing(format!(
-                    "VSPCLI_ROOT directory not found: {}",
-                    p.display()
-                )));
-            }
-            let canon = fs::canonicalize(&p).map_err(|err| {
-                VspError::TargetMissing(format!(
-                    "cannot resolve VSPCLI_ROOT {}: {err}",
-                    p.display()
-                ))
-            })?;
-            if !canon.join("catalog/extensions.json").is_file() {
-                return Err(VspError::UsageOrConfig(format!(
-                    "VSPCLI_ROOT {} is missing catalog/extensions.json",
-                    canon.display()
-                )));
-            }
-            return Ok(canon);
+    let settings = RuntimeSettings::from_env();
+    if let Some(p) = settings.catalog_root_override {
+        if !p.exists() {
+            return Err(VspError::TargetMissing(format!(
+                "VSPCLI_ROOT directory not found: {}",
+                p.display()
+            )));
         }
+        let canon = fs::canonicalize(&p).map_err(|err| {
+            VspError::TargetMissing(format!("cannot resolve VSPCLI_ROOT {}: {err}", p.display()))
+        })?;
+        if !canon.join("catalog/extensions.json").is_file() {
+            return Err(VspError::UsageOrConfig(format!(
+                "VSPCLI_ROOT {} is missing catalog/extensions.json",
+                canon.display()
+            )));
+        }
+        return Ok(canon);
     }
 
     if let Ok(exe) = std::env::current_exe() {
@@ -120,11 +286,13 @@ pub fn resolve_catalog_root(cli_catalog: Option<&Path>) -> VspResult<PathBuf> {
 ///
 /// # Errors
 ///
-/// Returns [`VspError::UsageOrConfig`] on module discovery/identity violations or
-/// [`VspError::Operational`] on unreadable or malformed catalog JSON/JSONC files.
+/// Returns [`VspError::UsageOrConfig`] on schema/module discovery/identity violations,
+/// [`VspError::SafetyRefusal`] on path escapes or unsafe detect paths, or
+/// [`VspError::Operational`] on unreadable or syntactically malformed catalog JSON/JSONC files.
 pub fn load_legacy_catalog(root: &Path) -> VspResult<WorkspaceCatalog> {
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let catalog_dir = canon_root.join("catalog");
+    let settings = RuntimeSettings::from_env();
 
     // Each file is checked against the catalog root before it is read. A symbolic link or
     // a `..` path that leaves the root is refused (exit 5), as in the v2.2 loader.
@@ -140,12 +308,12 @@ pub fn load_legacy_catalog(root: &Path) -> VspResult<WorkspaceCatalog> {
 
     let defaults_path = catalog_dir.join("defaults.json");
     let defaults: DefaultsManifest = if defaults_path.is_file() {
-        read_strict_json(&defaults_path)?
+        read_strict_json_typed(&defaults_path)?
     } else {
         DefaultsManifest {
             version: 1,
             capabilities: Vec::new(),
-            ux: "crisp".to_string(),
+            ux: UxPreset::Crisp,
         }
     };
 
@@ -156,11 +324,11 @@ pub fn load_legacy_catalog(root: &Path) -> VspResult<WorkspaceCatalog> {
             extensions_path.display()
         )));
     }
-    let extensions: ExtensionCatalog = read_strict_json(&extensions_path)?;
+    let extensions: ExtensionCatalog = read_strict_json_typed(&extensions_path)?;
 
     let publishers_path = catalog_dir.join("publishers.json");
     let publishers: PublishersManifest = if publishers_path.is_file() {
-        read_strict_json(&publishers_path)?
+        read_strict_json_typed(&publishers_path)?
     } else {
         PublishersManifest {
             version: 1,
@@ -168,15 +336,15 @@ pub fn load_legacy_catalog(root: &Path) -> VspResult<WorkspaceCatalog> {
         }
     };
 
-    let pins_path = std::env::var("ARTAGON_VSCODE_PINS_FILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map_or_else(|| catalog_dir.join("extension-pins.json"), PathBuf::from);
+    let pins_path = settings
+        .pins_file_override
+        .unwrap_or_else(|| catalog_dir.join("extension-pins.json"));
     let pins = load_pins_state(&pins_path);
 
     let scopes_path = catalog_dir.join("setting-scopes.json");
     let setting_scopes = if scopes_path.is_file() {
-        Some(read_strict_json::<SettingScopesManifest>(&scopes_path)?)
+        let raw_scopes: RawLegacySettingScopesManifestDto = read_strict_json_typed(&scopes_path)?;
+        Some(convert_raw_setting_scopes(raw_scopes, &scopes_path)?)
     } else {
         None
     };
@@ -204,6 +372,35 @@ pub fn load_legacy_catalog(root: &Path) -> VspResult<WorkspaceCatalog> {
     })
 }
 
+fn convert_raw_setting_scopes(
+    raw: RawLegacySettingScopesManifestDto,
+    path: &Path,
+) -> VspResult<SettingScopesManifest> {
+    let mut acc = ValidationAccumulator::new(path.display().to_string());
+    if let Err(report) = raw.validate() {
+        acc.extend_garde(report, ValidationCode::ValueConstraint, ErrorClass::Config);
+    }
+    let vscode_version = match SemverVersion::parse(&raw.vscode_version) {
+        Ok(ver) => Some(ver),
+        Err(err) => {
+            acc.push_type_error(FieldPath::from_key("vscodeVersion"), err);
+            None
+        }
+    };
+    acc.finish_vsp()?;
+    let vscode_version = vscode_version.ok_or_else(|| {
+        VspError::UsageOrConfig(format!("{}: invalid vscodeVersion", path.display()))
+    })?;
+    Ok(SettingScopesManifest {
+        version: raw.version,
+        vscode_version,
+        forbidden_keys: raw.forbidden_keys,
+        autonomy_deny_patterns: raw.autonomy_deny_patterns,
+        autonomy_deny_presence: raw.autonomy_deny_presence,
+        settings: raw.settings,
+    })
+}
+
 /// Checks that `path` stays inside the catalog `root` after symbolic links and `..` are
 /// resolved. A path that does not exist yet is accepted when its resolved location is
 /// inside the root.
@@ -220,25 +417,123 @@ fn verify_inside_root(root: &Path, path: &Path) -> VspResult<()> {
     })
 }
 
-/// Loads `extension-pins.json` into a [`PinsLoadState`] without silently ignoring errors.
+/// Loads `extension-pins.json` (or an explicit `ARTAGON_VSCODE_PINS_FILE` override) into a
+/// [`PinsLoadState`] without silently ignoring errors.
 #[must_use]
 pub fn load_pins_state(path: &Path) -> PinsLoadState {
     if !path.is_file() {
         return PinsLoadState::Missing(path.to_path_buf());
     }
-    match fs::read_to_string(path) {
+    let allow_test_urls = RuntimeSettings::from_env().allow_test_pin_urls;
+    let raw_str = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            return PinsLoadState::Invalid {
+                path: path.to_path_buf(),
+                error: err.to_string(),
+            };
+        }
+    };
+    let label = path.display().to_string();
+    let raw: RawLegacyExtensionPinsManifestDto =
+        match parse_strict_json_str_typed(&raw_str, &label, ErrorClass::Config) {
+            Ok(dto) => dto,
+            Err(err) => {
+                return PinsLoadState::Invalid {
+                    path: path.to_path_buf(),
+                    error: err.to_string(),
+                };
+            }
+        };
+
+    match convert_raw_extension_pins(raw, &label, allow_test_urls) {
+        Ok(manifest) => PinsLoadState::Loaded(manifest),
         Err(err) => PinsLoadState::Invalid {
             path: path.to_path_buf(),
             error: err.to_string(),
         },
-        Ok(raw) => match serde_json::from_str::<ExtensionPinsManifest>(&raw) {
-            Ok(manifest) => PinsLoadState::Loaded(manifest),
-            Err(err) => PinsLoadState::Invalid {
-                path: path.to_path_buf(),
-                error: err.to_string(),
-            },
-        },
     }
+}
+
+fn convert_raw_extension_pins(
+    raw: RawLegacyExtensionPinsManifestDto,
+    label: &str,
+    allow_test_urls: bool,
+) -> VspResult<ExtensionPinsManifest> {
+    let mut acc = ValidationAccumulator::new(label);
+    let pins_root = FieldPath::from_key("pins");
+    let mut pins = BTreeMap::new();
+
+    for (ext_id, raw_pin) in raw.pins {
+        let pin_path = pins_root.with_key(&ext_id);
+        let before = acc.len();
+
+        let version = match SemverVersion::parse(&raw_pin.version) {
+            Ok(v) => Some(v),
+            Err(err) => {
+                acc.push_type_error(pin_path.with_key("version"), err);
+                None
+            }
+        };
+
+        let sha256 = if raw_pin.sha256.is_empty() {
+            None
+        } else {
+            match Sha256Hex::try_new(&raw_pin.sha256) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    acc.push_type_error(pin_path.with_key("sha256"), err);
+                    None
+                }
+            }
+        };
+
+        let vsix_url = if raw_pin.vsix_url.is_empty() {
+            None
+        } else {
+            match PinVsixUrl::parse(&raw_pin.vsix_url, allow_test_urls) {
+                Ok(u) => Some(u),
+                Err(err) => {
+                    acc.push_type_error(pin_path.with_key("vsix_url"), err);
+                    None
+                }
+            }
+        };
+
+        let verified_at = match raw_pin.verified_at.as_deref() {
+            None => None,
+            Some(ts) => match Rfc3339Timestamp::parse(ts) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    acc.push_type_error(pin_path.with_key("verified_at"), err);
+                    None
+                }
+            },
+        };
+
+        if acc.len() == before {
+            if let Some(version) = version {
+                pins.insert(
+                    ext_id,
+                    ExtensionPin {
+                        sha256,
+                        version,
+                        vsix_url,
+                        verified_at,
+                    },
+                );
+            }
+        }
+    }
+
+    acc.finish_vsp()?;
+
+    Ok(ExtensionPinsManifest {
+        version: raw.version,
+        note: raw.note,
+        pin_required: raw.pin_required,
+        pins,
+    })
 }
 
 /// Discovers and loads all modules under `modules/{capabilities,toolchains,ux}/`.
@@ -249,7 +544,8 @@ pub fn load_pins_state(path: &Path) -> PinsLoadState {
 /// # Errors
 ///
 /// Returns [`VspError::UsageOrConfig`] if a module directory is malformed, has an invalid
-/// or mismatched ID, or duplicates another module ID.
+/// or mismatched ID, or duplicates another module ID, or [`VspError::SafetyRefusal`] on path
+/// escapes or unsafe detection rule paths.
 pub fn discover_modules(root: &Path) -> VspResult<BTreeMap<String, ModuleDefinition>> {
     let mut modules = BTreeMap::new();
 
@@ -299,7 +595,8 @@ pub fn discover_modules(root: &Path) -> VspResult<BTreeMap<String, ModuleDefinit
                 )));
             }
 
-            let manifest: ModuleManifest = read_strict_json(&manifest_path)?;
+            let raw_manifest: RawLegacyModuleManifestDto = read_strict_json_typed(&manifest_path)?;
+            let manifest = convert_raw_module_manifest(raw_manifest, &manifest_path)?;
             if manifest.id != base {
                 return Err(VspError::UsageOrConfig(format!(
                     "module.json id '{}' does not match directory name '{}' in {}",
@@ -381,11 +678,41 @@ pub fn discover_modules(root: &Path) -> VspResult<BTreeMap<String, ModuleDefinit
     Ok(modules)
 }
 
+fn convert_raw_module_manifest(
+    raw: RawLegacyModuleManifestDto,
+    path: &Path,
+) -> VspResult<ModuleManifest> {
+    let mut acc = ValidationAccumulator::new(path.display().to_string());
+    if let Err(report) = raw.validate() {
+        acc.extend_garde(report, ValidationCode::ValueConstraint, ErrorClass::Config);
+    }
+    let detect: Option<DetectSpec> = match raw.detect {
+        Some(raw_detect) => raw_detect.into_domain(&FieldPath::from_key("detect"), &mut acc),
+        None => None,
+    };
+    acc.finish_vsp()?;
+
+    Ok(ModuleManifest {
+        version: raw.version,
+        id: raw.id,
+        kind: raw.kind,
+        description: raw.description,
+        requires: raw.requires,
+        default_with: raw.default_with,
+        conflicts: raw.conflicts,
+        extensions: raw.extensions,
+        settings: raw.settings,
+        tasks: raw.tasks,
+        detect,
+    })
+}
+
 /// Discovers and loads all canonical profile recipes under `profiles/*/profile.json`.
 ///
 /// # Errors
 ///
-/// Returns [`VspError::Operational`] if a profile recipe cannot be read or parsed.
+/// Returns [`VspError::Operational`] if a profile recipe cannot be read or has JSON syntax
+/// errors, or [`VspError::UsageOrConfig`] on schema errors.
 pub fn discover_profiles(root: &Path) -> VspResult<BTreeMap<String, ProfileRecipe>> {
     let mut profiles = BTreeMap::new();
     let profiles_dir = root.join("profiles");
@@ -417,11 +744,47 @@ pub fn discover_profiles(root: &Path) -> VspResult<BTreeMap<String, ProfileRecip
                 VspError::Operational(format!("non-UTF-8 profile directory: {}", dir.display()))
             })?
             .to_string();
-        let recipe: ProfileRecipe = read_strict_json(&recipe_path)?;
+        let raw_recipe: RawLegacyProfileRecipeDto = read_strict_json_typed(&recipe_path)?;
+        let recipe = convert_raw_profile_recipe(raw_recipe, &recipe_path)?;
         profiles.insert(base, recipe);
     }
 
     Ok(profiles)
+}
+
+fn convert_raw_profile_recipe(
+    raw: RawLegacyProfileRecipeDto,
+    path: &Path,
+) -> VspResult<ProfileRecipe> {
+    let mut acc = ValidationAccumulator::new(path.display().to_string());
+    if let Err(report) = raw.validate() {
+        acc.extend_garde(report, ValidationCode::ValueConstraint, ErrorClass::Config);
+    }
+    let overrides =
+        match ScopedOverrides::from_raw_value(raw.overrides, &format!("profile '{}'", raw.name)) {
+            Ok(ov) => Some(ov),
+            Err(msg) => {
+                acc.push(
+                    FieldPath::from_key("overrides"),
+                    ValidationCode::SchemaType,
+                    ErrorClass::Config,
+                    msg,
+                );
+                None
+            }
+        };
+    acc.finish_vsp()?;
+
+    Ok(ProfileRecipe {
+        version: raw.version,
+        name: raw.name,
+        description: raw.description,
+        use_defaults: raw.use_defaults,
+        modules: raw.modules,
+        exclude_modules: raw.exclude_modules,
+        ux: raw.ux,
+        overrides: overrides.unwrap_or_default(),
+    })
 }
 
 #[cfg(all(test, unix))]

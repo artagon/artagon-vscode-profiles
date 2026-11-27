@@ -12,13 +12,13 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::exit_codes::{ExitCode, VspError, VspResult};
-use crate::model::{ExtensionPinsManifest, PinsLoadState, UxPreset, WorkspaceCatalog};
-use crate::policy::{is_valid_marketplace_vsix_url, is_valid_sha256_hex};
+use crate::model::{ExtensionPinsManifest, PinVsixUrl, PinsLoadState, UxPreset, WorkspaceCatalog};
 use crate::provenance::{now_rfc3339_utc, write_file_atomic};
 use crate::resolver::{
     compile_profile_extensions, resolve_profile_recipe, to_canonical_json_string,
 };
-use crate::schema_loader::LockEntryStatus;
+use crate::schema_loader::{LockEntry, Tier1Lock, Tier2Lock};
+use crate::types::{redact_url_userinfo, Rfc3339Timestamp, Sha256Hex};
 use crate::vscode::{find_binary, find_code_binary, run_code_command};
 use crate::vsix::{
     allow_test_pin_urls, build_marketplace_http_agent, build_vsix_http_agent, catalog_is_embedded,
@@ -428,21 +428,22 @@ pub fn run_dev_pins_with_options(
         let mp_agent = build_marketplace_http_agent();
         let vsix_agent = build_vsix_http_agent(allow_test);
         let cache_dir = (!opts.dry_run).then(|| resolve_vsix_cache_dir(None));
-        let now = now_rfc3339_utc();
+        let now = Rfc3339Timestamp::now_utc();
         let mut pins = BTreeMap::new();
         for ext_id in &target_ids {
             let mut pin = query_marketplace_universal_pin_with_agent(&mp_agent, ext_id, &api_url)?;
             let digest = download_and_cache_vsix_with_agent(
                 &vsix_agent,
-                &pin.vsix_url,
+                pin.vsix_url_str(),
                 ext_id,
                 cache_dir.as_deref(),
                 allow_test,
             )?;
-            pin.sha256 = digest;
-            pin.verified_at = Some(now.clone());
+            let sha = Sha256Hex::try_new(digest)?;
+            pin.sha256 = Some(sha);
+            pin.verified_at = Some(now);
             if !opts.quiet && !opts.json {
-                println!("pinned {}@{} ({})", ext_id, pin.version, pin.sha256);
+                println!("pinned {}@{} ({})", ext_id, pin.version, pin.sha256_str());
             }
             pins.insert(ext_id.clone(), pin);
         }
@@ -494,16 +495,17 @@ pub fn run_dev_pins_with_options(
                 if k != &k.to_ascii_lowercase() {
                     errors.push(format!("non-lowercase pin key: {k}"));
                 }
-                if !is_valid_sha256_hex(&pin.sha256) {
+                if pin.sha256.is_none() {
                     errors.push(format!("invalid sha256 for pin {k}"));
                 }
-                if !is_valid_marketplace_vsix_url(&pin.vsix_url) {
-                    errors.push(format!("invalid vsix_url for pin {k}: {}", pin.vsix_url));
-                }
-                if pin.version.is_empty() || semver::Version::parse(&pin.version).is_err() {
+                if !pin
+                    .vsix_url
+                    .as_ref()
+                    .is_some_and(PinVsixUrl::is_marketplace)
+                {
                     errors.push(format!(
-                        "invalid semver version for pin {k}: {}",
-                        pin.version
+                        "invalid vsix_url for pin {k}: {}",
+                        redact_url_userinfo(pin.vsix_url_str())
                     ));
                 }
             }
@@ -566,96 +568,32 @@ fn check_v2_lockfile(catalog: &WorkspaceCatalog, opts: DevPinsOptions) -> VspRes
         if k != &k.to_ascii_lowercase() {
             errors.push(format!("vsp.lock.json: non-lowercase key: {k}"));
         }
-        match entry.tier {
-            1 => {
-                if entry.status == Some(LockEntryStatus::PendingRefresh) {
-                    pending_t1 += 1;
-                    if opts.strict_release_gate {
-                        errors.push(format!(
-                            "vsp.lock.json: Tier 1 entry '{k}' is pending_refresh (blocked by release gate)"
-                        ));
-                    }
-                    continue;
-                }
-                if entry.status != Some(LockEntryStatus::Verified) {
+        match entry {
+            LockEntry::Tier1(Tier1Lock::PendingRefresh { .. }) => {
+                pending_t1 += 1;
+                if opts.strict_release_gate {
                     errors.push(format!(
-                        "vsp.lock.json: Tier 1 entry '{k}' missing verified/pending_refresh status"
-                    ));
-                    continue;
-                }
-                verified_count += 1;
-                if entry
-                    .version
-                    .as_deref()
-                    .is_none_or(|v| semver::Version::parse(v).is_err())
-                {
-                    errors.push(format!(
-                        "vsp.lock.json: invalid semver version for Tier 1 '{k}': {:?}",
-                        entry.version
+                        "vsp.lock.json: Tier 1 entry '{k}' is pending_refresh (blocked by release gate)"
                     ));
                 }
-                if entry.universal == Some(false) {
-                    if entry.sha256.is_some() || entry.vsix_url.is_some() {
-                        errors.push(format!(
-                            "vsp.lock.json: non-universal Tier 1 '{k}' must not declare top-level sha256/vsixUrl"
-                        ));
-                    }
-                    if entry.targets.is_empty() {
-                        errors.push(format!(
-                            "vsp.lock.json: verified non-universal Tier 1 '{k}' has no platform targets"
-                        ));
-                    }
-                } else {
-                    let sha = entry.sha256.as_deref().unwrap_or("");
-                    let url = entry.vsix_url.as_deref().unwrap_or("");
-                    if !is_valid_sha256_hex(sha) {
-                        errors.push(format!("vsp.lock.json: invalid sha256 for Tier 1 '{k}'"));
-                    }
-                    if !is_valid_marketplace_vsix_url(url) {
-                        errors.push(format!(
-                            "vsp.lock.json: invalid vsixUrl for Tier 1 '{k}': {url}"
-                        ));
-                    }
-                }
-                for (plat, tgt) in &entry.targets {
-                    if !is_valid_sha256_hex(&tgt.sha256) {
-                        errors.push(format!(
-                            "vsp.lock.json: invalid sha256 for Tier 1 '{k}' target '{plat}'"
-                        ));
-                    }
-                    if !is_valid_marketplace_vsix_url(&tgt.vsix_url) {
-                        errors.push(format!(
-                            "vsp.lock.json: invalid vsixUrl for Tier 1 '{k}' target '{plat}': {}",
-                            tgt.vsix_url
-                        ));
-                    }
-                }
             }
-            2 => {
-                if entry.status == Some(LockEntryStatus::PendingRefresh)
-                    || entry.version.as_deref().is_none_or(str::is_empty)
-                {
-                    pending_t2 += 1;
-                    if opts.strict_release_gate {
-                        errors.push(format!(
-                            "vsp.lock.json: Tier 2 entry '{k}' is pending_refresh / unpinned (blocked by release gate)"
-                        ));
-                    }
-                    continue;
-                }
+            LockEntry::Tier1(
+                Tier1Lock::VerifiedUniversal { .. } | Tier1Lock::VerifiedPlatform { .. },
+            ) => {
                 verified_count += 1;
-                if let Some(ver) = entry.version.as_deref() {
-                    if semver::Version::parse(ver).is_err() {
-                        errors.push(format!(
-                            "vsp.lock.json: invalid semver version for Tier 2 '{k}': {ver}"
-                        ));
-                    }
+            }
+            LockEntry::Tier2(Tier2Lock::PendingRefresh { .. }) => {
+                pending_t2 += 1;
+                if opts.strict_release_gate {
+                    errors.push(format!(
+                        "vsp.lock.json: Tier 2 entry '{k}' is pending_refresh / unpinned (blocked by release gate)"
+                    ));
                 }
             }
-            3 => {}
-            other => {
-                errors.push(format!("vsp.lock.json: unexpected tier {other} for '{k}'"));
+            LockEntry::Tier2(Tier2Lock::Verified { .. }) => {
+                verified_count += 1;
             }
+            LockEntry::Tier3 => {}
         }
     }
 
@@ -933,10 +871,8 @@ fn resolve_target_vscode_version(
         }
     }
     if let Some(scopes) = &catalog.setting_scopes {
-        if !scopes.vscode_version.is_empty() {
-            if let Ok(clean) = parse_clean_semver(&scopes.vscode_version) {
-                return Ok(clean);
-            }
+        if let Ok(clean) = parse_clean_semver(scopes.vscode_version.as_str()) {
+            return Ok(clean);
         }
     }
     Err(VspError::IncompleteObservation(

@@ -14,7 +14,7 @@ use std::rc::Rc;
 use serde::Serialize;
 
 use crate::exit_codes::{VspError, VspResult};
-use crate::model::{DetectMatchMode, DetectRule, WorkspaceCatalog};
+use crate::model::{DetectMatchMode, DetectRule, DetectSearchDir, WorkspaceCatalog};
 use crate::types::SafeRelPath;
 
 /// Directories pruned during `glob` file searches.
@@ -288,12 +288,7 @@ impl WorkspaceTreeCache {
         result
     }
 
-    fn is_file_in_workspace(&mut self, ws_root: &Path, rel: &str) -> VspResult<bool> {
-        if rel.is_empty() {
-            return Ok(false);
-        }
-        let safe_rel = SafeRelPath::try_new(rel)
-            .map_err(|err| VspError::SafetyRefusal(format!("detect: {err}")))?;
+    fn is_file_in_workspace(&mut self, ws_root: &Path, safe_rel: &SafeRelPath) -> VspResult<bool> {
         let rel_str = safe_rel.as_str();
         if !rel_str.contains('/') {
             if let Some(entries) = self.read_dir_sorted(ws_root)? {
@@ -308,12 +303,7 @@ impl WorkspaceTreeCache {
         Ok(ws_root.join(safe_rel.as_path()).is_file())
     }
 
-    fn exists_in_workspace(&mut self, ws_root: &Path, rel: &str) -> VspResult<bool> {
-        if rel.is_empty() {
-            return Ok(false);
-        }
-        let safe_rel = SafeRelPath::try_new(rel)
-            .map_err(|err| VspError::SafetyRefusal(format!("detect: {err}")))?;
+    fn exists_in_workspace(&mut self, ws_root: &Path, safe_rel: &SafeRelPath) -> VspResult<bool> {
         let rel_str = safe_rel.as_str();
         if !rel_str.contains('/') {
             if let Some(entries) = self.read_dir_sorted(ws_root)? {
@@ -329,13 +319,11 @@ impl WorkspaceTreeCache {
     }
 }
 
-fn resolve_detect_search_dir(ws_root: &Path, dir: &str) -> VspResult<PathBuf> {
-    if dir == "." {
-        return Ok(ws_root.to_path_buf());
+fn resolve_detect_search_dir(ws_root: &Path, dir: &DetectSearchDir) -> PathBuf {
+    match dir {
+        DetectSearchDir::WorkspaceRoot => ws_root.to_path_buf(),
+        DetectSearchDir::Subdir(safe_dir) => ws_root.join(safe_dir.as_path()),
     }
-    let safe_dir = SafeRelPath::try_new(dir)
-        .map_err(|err| VspError::SafetyRefusal(format!("detect: {err}")))?;
-    Ok(ws_root.join(safe_dir.as_path()))
 }
 
 #[cfg(test)]
@@ -352,7 +340,7 @@ fn eval_rule_with_cache(
     match rule {
         DetectRule::File { path } => {
             if cache.is_file_in_workspace(ws_root, path)? {
-                Ok(Some(path.clone()))
+                Ok(Some(path.as_str().to_string()))
             } else {
                 Ok(None)
             }
@@ -360,7 +348,7 @@ fn eval_rule_with_cache(
         DetectRule::AnyFile { paths } => {
             for p in paths {
                 if cache.is_file_in_workspace(ws_root, p)? {
-                    return Ok(Some(p.clone()));
+                    return Ok(Some(p.as_str().to_string()));
                 }
             }
             Ok(None)
@@ -371,7 +359,7 @@ fn eval_rule_with_cache(
                 if !cache.is_file_in_workspace(ws_root, p)? {
                     return Ok(None);
                 }
-                matched.push(p.clone());
+                matched.push(p.as_str().to_string());
             }
             if matched.is_empty() {
                 return Ok(None);
@@ -380,7 +368,7 @@ fn eval_rule_with_cache(
                 let mut found_extra = None;
                 for p in any_extra {
                     if cache.is_file_in_workspace(ws_root, p)? {
-                        found_extra = Some(p.clone());
+                        found_extra = Some(p.as_str().to_string());
                         break;
                     }
                 }
@@ -399,7 +387,7 @@ fn eval_rule_with_cache(
             if pattern.is_empty() {
                 return Ok(None);
             }
-            let search_dir = resolve_detect_search_dir(ws_root, dir)?;
+            let search_dir = resolve_detect_search_dir(ws_root, dir);
             if !search_dir.is_dir() {
                 return Ok(None);
             }
@@ -421,10 +409,12 @@ fn eval_rule_with_cache(
             Ok(None)
         }
         DetectRule::FileAndAbsent { present, absent } => {
-            if cache.is_file_in_workspace(ws_root, present)?
-                && (absent.is_empty() || !cache.exists_in_workspace(ws_root, absent)?)
-            {
-                Ok(Some(present.clone()))
+            let absent_ok = match absent {
+                None => true,
+                Some(abs_path) => !cache.exists_in_workspace(ws_root, abs_path)?,
+            };
+            if cache.is_file_in_workspace(ws_root, present)? && absent_ok {
+                Ok(Some(present.as_str().to_string()))
             } else {
                 Ok(None)
             }
@@ -448,7 +438,7 @@ fn eval_rule_with_cache(
             if pattern.is_empty() {
                 return Ok(None);
             }
-            let search_base = resolve_detect_search_dir(ws_root, search_dir)?;
+            let search_base = resolve_detect_search_dir(ws_root, search_dir);
             if !search_base.is_dir() {
                 return Ok(None);
             }
@@ -656,8 +646,8 @@ mod tests {
         let mut latin1 = b"// caf\xe9\n@SpringBootApplication\n".to_vec();
         fs::write(ws.join("src/App.java"), &latin1).expect("write source");
         let grep = DetectRule::FileAndGrep {
-            paths: vec!["pom.xml".to_string()],
-            search_dir: ".".to_string(),
+            paths: vec![SafeRelPath::try_new("pom.xml").expect("pom")],
+            search_dir: DetectSearchDir::WorkspaceRoot,
             glob: "*.java".to_string(),
             pattern: "@SpringBootApplication".to_string(),
         };
@@ -689,7 +679,7 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod dir");
         let glob = DetectRule::Glob {
             pattern: "*.bats".to_string(),
-            dir: ".".to_string(),
+            dir: DetectSearchDir::WorkspaceRoot,
             max_depth: 3,
         };
         let err = eval_rule(ws, &glob).expect_err("unreadable directory");

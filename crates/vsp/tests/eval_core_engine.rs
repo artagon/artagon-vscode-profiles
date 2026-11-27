@@ -16,7 +16,7 @@ use vsp::jsonc::{
     parse_jsonc_bytes, parse_jsonc_settings_object, parse_jsonc_value, read_strict_json_value,
 };
 use vsp::legacy_loader::{self, load_legacy_catalog};
-use vsp::model::{PinsLoadState, UxPreset};
+use vsp::model::{PinsLoadState, TypedJsonValue, UxPreset};
 use vsp::policy::{
     check_autonomy_denylist_with_policy, check_default_profile_expectations,
     matches_autonomy_pattern, validate_repository,
@@ -356,8 +356,7 @@ fn declarative_policy_drives_validation_without_weakening_safety_floor() {
     pol.default_profile_expectations.insert(
         "update.mode".to_string(),
         DefaultProfileExpectation {
-            expected: json!("manual"),
-            value_type: "string".to_string(),
+            expected: TypedJsonValue::String("manual".to_string()),
             reason: "Require manual updates".to_string(),
         },
     );

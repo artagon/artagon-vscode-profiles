@@ -1,8 +1,9 @@
 //! Security policy checks and full repository integrity validator (`vsp dev validate`).
 //!
 //! Includes the nested-safe autonomy/exec-override deny-list defeating all 5 N1 payloads,
-//! strict Marketplace VSIX URL & pin validation, setting scope enforcement, recursive
-//! scalar-leaf & object-vs-leaf collision checking, and UX symmetry verification.
+//! strict Marketplace VSIX URL (with mandatory userinfo redaction) & pin validation, setting
+//! scope enforcement, recursive scalar-leaf & object-vs-leaf collision checking, and UX
+//! symmetry verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -11,10 +12,11 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::jsonc::{parse_jsonc_settings_object, read_strict_json_value};
+use crate::jsonc::{parse_jsonc_settings_object, read_strict_json, read_strict_json_value};
 use crate::model::{
-    ExtensionStatus, ModuleDefinition, ModuleKind, PinsLoadState, UxPreset, WorkspaceCatalog,
-    COMPILER_UNION_KEYS,
+    is_json_integer_value, CodeProfileBundle, ExtensionLifecycle, ExtensionStatus, JsonValueType,
+    ModuleDefinition, ModuleKind, PinsLoadState, SettingScope, TypedJsonValue, UxPreset,
+    WorkspaceCatalog, COMPILER_UNION_KEYS,
 };
 use crate::resolver::{
     compile_canonical_profile_settings, compile_canonical_profile_settings_from_resolved,
@@ -23,6 +25,8 @@ use crate::resolver::{
 use crate::schema_loader::{
     embedded_snapshot_files, AutonomyDenyListPolicy, PolicyManifest, EMBEDDED_ROOT_LABEL,
 };
+use crate::types::{redact_url_userinfo, Sha256Hex, VsixDownloadUrl};
+use crate::validation::{ValidationCode, ValidationIssue};
 
 /// Execution-override keys denied anywhere in configuration (matched case-insensitively
 /// against both leaf keys and joined dot-paths).
@@ -53,13 +57,77 @@ pub const EXEC_OVERRIDE_KEY_PREFIXES: &[&str] = &[
 /// `claudeCode.initialPermissionMode` values that remove the per-action confirmation.
 const DENIED_PERMISSION_MODES: &[&str] = &["bypassPermissions", "acceptEdits"];
 
-/// Individual policy or validation violation.
+/// Individual policy or validation violation emitted by [`validate_repository`] and security
+/// policy checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicyViolation {
     /// File or logical source where the violation was found.
     pub source: String,
     /// Human-readable description of the violation.
     pub message: String,
+    /// Optional structured JSON/JSONC field path where the violation occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional machine-readable validation code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ValidationCode>,
+}
+
+impl PolicyViolation {
+    /// Creates a [`PolicyViolation`] with only `source` and `message`.
+    #[must_use]
+    pub fn new(source: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            source: source.into(),
+            message: message.into(),
+            path: None,
+            code: None,
+        }
+    }
+
+    /// Creates a [`PolicyViolation`] tagged with a machine-readable [`ValidationCode`].
+    #[must_use]
+    pub fn with_code(
+        source: impl Into<String>,
+        code: ValidationCode,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            message: message.into(),
+            path: None,
+            code: Some(code),
+        }
+    }
+
+    /// Creates a [`PolicyViolation`] carrying an explicit field path and [`ValidationCode`].
+    #[must_use]
+    pub fn with_details(
+        source: impl Into<String>,
+        path: impl Into<String>,
+        code: ValidationCode,
+        message: impl Into<String>,
+    ) -> Self {
+        let path_str = path.into();
+        Self {
+            source: source.into(),
+            message: message.into(),
+            path: (!path_str.is_empty()).then_some(path_str),
+            code: Some(code),
+        }
+    }
+}
+
+impl From<ValidationIssue> for PolicyViolation {
+    fn from(issue: ValidationIssue) -> Self {
+        let path = (!issue.path.is_empty()).then(|| issue.path.to_string());
+        Self {
+            source: issue.source,
+            message: issue.message,
+            path,
+            code: Some(issue.code),
+        }
+    }
 }
 
 /// Aggregated report returned by [`validate_repository`].
@@ -76,6 +144,17 @@ impl ValidationReport {
     #[must_use]
     pub fn is_ok(&self) -> bool {
         self.violations.is_empty()
+    }
+
+    /// Appends a structured [`ValidationIssue`] into [`Self::violations`].
+    pub fn push_issue(&mut self, issue: ValidationIssue) {
+        self.violations.push(PolicyViolation::from(issue));
+    }
+
+    /// Appends an iterator of structured [`ValidationIssue`]s into [`Self::violations`].
+    pub fn extend_issues(&mut self, issues: impl IntoIterator<Item = ValidationIssue>) {
+        self.violations
+            .extend(issues.into_iter().map(PolicyViolation::from));
     }
 }
 
@@ -128,34 +207,40 @@ pub fn matches_key_prefix(leaf_key: &str, joined_path: &str, prefix: &str) -> bo
 /// case-insensitive.
 #[must_use]
 pub fn check_tasks_denylist(tasks_doc: &Value, label: &str) -> Vec<PolicyViolation> {
-    fn walk(value: &Value, label: &str, out: &mut Vec<PolicyViolation>) {
+    fn walk(value: &Value, path: &mut Vec<String>, label: &str, out: &mut Vec<PolicyViolation>) {
         match value {
             Value::Object(map) => {
                 for (key, val) in map {
+                    path.push(key.clone());
                     if key.eq_ignore_ascii_case("runOn")
                         && val
                             .as_str()
                             .is_some_and(|s| s.eq_ignore_ascii_case("folderOpen"))
                     {
-                        out.push(PolicyViolation {
-                            source: label.to_string(),
-                            message: "forbidden auto-run task: runOptions.runOn=folderOpen"
-                                .to_string(),
-                        });
+                        out.push(PolicyViolation::with_details(
+                            label,
+                            path.join("."),
+                            ValidationCode::AutonomyPolicy,
+                            "forbidden auto-run task: runOptions.runOn=folderOpen",
+                        ));
                     }
-                    walk(val, label, out);
+                    walk(val, path, label, out);
+                    path.pop();
                 }
             }
             Value::Array(items) => {
-                for item in items {
-                    walk(item, label, out);
+                for (idx, item) in items.iter().enumerate() {
+                    path.push(format!("[{idx}]"));
+                    walk(item, path, label, out);
+                    path.pop();
                 }
             }
             _ => {}
         }
     }
     let mut violations = Vec::new();
-    walk(tasks_doc, label, &mut violations);
+    let mut path = Vec::new();
+    walk(tasks_doc, &mut path, label, &mut violations);
     violations
 }
 
@@ -485,6 +570,20 @@ pub fn check_autonomy_denylist_with_policy(
     violations
 }
 
+/// Inspects a JSON object map directly against the autonomy deny-list without cloning into
+/// `Value::Object`.
+fn check_autonomy_map_with_policy(
+    map: &Map<String, Value>,
+    prefix: &[&str],
+    label: &str,
+    policy: Option<&AutonomyDenyListPolicy>,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    let mut path: Vec<String> = prefix.iter().map(|s| (*s).to_string()).collect();
+    let compiled = policy.map(CompiledAutonomyPolicy::compile);
+    inspect_autonomy_map(map, &mut path, label, compiled.as_ref(), violations);
+}
+
 /// Checks a Default-profile `settings.json` map against the union of the built-in security
 /// floor (`telemetry.telemetryLevel == "off"`,
 /// `security.workspace.trust.untrustedFiles == "prompt"`, `extensions.autoUpdate == false`)
@@ -499,31 +598,32 @@ pub fn check_default_profile_expectations(
     let mut checked_keys: BTreeSet<String> = BTreeSet::new();
 
     // Built-in security floor (cannot be weakened by external policy).
-    let floor: [(&str, Value, &str); 3] = [
+    let floor: [(&str, TypedJsonValue); 3] = [
         (
             "telemetry.telemetryLevel",
-            Value::String("off".to_string()),
-            "string",
+            TypedJsonValue::String("off".to_string()),
         ),
         (
             "security.workspace.trust.untrustedFiles",
-            Value::String("prompt".to_string()),
-            "string",
+            TypedJsonValue::String("prompt".to_string()),
         ),
-        ("extensions.autoUpdate", Value::Bool(false), "boolean"),
+        ("extensions.autoUpdate", TypedJsonValue::Boolean(false)),
     ];
 
-    for (key, expected, expected_type) in &floor {
+    for (key, expected) in &floor {
         checked_keys.insert((*key).to_string());
         let actual = settings.get(*key);
-        if actual != Some(expected) {
-            violations.push(PolicyViolation {
-                source: label.to_string(),
-                message: format!(
-                    "default profile expectation failed for '{key}': expected {expected_type} {expected}, found {}",
+        if !actual.is_some_and(|v| expected.matches_json(v)) {
+            violations.push(PolicyViolation::with_details(
+                label,
+                *key,
+                ValidationCode::PolicyViolation,
+                format!(
+                    "default profile expectation failed for '{key}': expected {} {expected}, found {}",
+                    expected.value_type(),
                     actual.map_or_else(|| "missing".to_string(), Value::to_string)
                 ),
-            });
+            ));
         }
     }
 
@@ -533,25 +633,142 @@ pub fn check_default_profile_expectations(
             let already_checked_same = checked_keys.contains(key)
                 && floor
                     .iter()
-                    .any(|(fk, fv, _)| fk == key && fv == &exp.expected);
+                    .any(|(fk, fv)| fk == key && fv == &exp.expected);
             if already_checked_same {
                 continue;
             }
-            if actual != Some(&exp.expected) {
-                violations.push(PolicyViolation {
-                    source: label.to_string(),
-                    message: format!(
+            if !actual.is_some_and(|v| exp.expected.matches_json(v)) {
+                violations.push(PolicyViolation::with_details(
+                    label,
+                    key.as_str(),
+                    ValidationCode::PolicyViolation,
+                    format!(
                         "default profile expectation failed for '{key}': expected {} {}, found {}",
-                        exp.value_type,
+                        exp.value_type(),
                         exp.expected,
                         actual.map_or_else(|| "missing".to_string(), Value::to_string)
                     ),
-                });
+                ));
             }
         }
     }
 
     violations
+}
+
+fn inspect_autonomy_map(
+    map: &Map<String, Value>,
+    path: &mut Vec<String>,
+    label: &str,
+    policy: Option<&CompiledAutonomyPolicy<'_>>,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    for (key, val) in map {
+        path.push(key.clone());
+        let joined_owned;
+        let joined: &str = if path.len() == 1 {
+            key.as_str()
+        } else {
+            joined_owned = path.join(".");
+            joined_owned.as_str()
+        };
+        let norm_b = normalize_bool(val);
+
+        let matches_pattern = matches_chat_tools_autoapprove(key)
+            || (path.len() > 1 && matches_chat_tools_autoapprove(joined))
+            || policy.is_some_and(|p| {
+                p.extra_patterns
+                    .iter()
+                    .any(|pat| pat.matches(key) || (path.len() > 1 && pat.matches(joined)))
+            });
+
+        let matches_deny_true = norm_b == Some(true)
+            && (matches_key_or_path(key, joined, "claudeCode.allowDangerouslySkipPermissions")
+                || matches_key_or_path(key, joined, "geminicodeassist.agentYoloMode")
+                || policy.is_some_and(|p| {
+                    p.raw
+                        .deny_true_keys
+                        .iter()
+                        .any(|target| matches_key_or_path(key, joined, target))
+                }));
+
+        let denied_mode: Option<String> = val.as_str().and_then(|s| {
+            if matches_key_or_path(key, joined, "claudeCode.initialPermissionMode") {
+                if let Some(mode) = DENIED_PERMISSION_MODES
+                    .iter()
+                    .find(|denied| s.eq_ignore_ascii_case(denied))
+                {
+                    return Some((*mode).to_string());
+                }
+            }
+            if let Some(p) = policy {
+                for (target_key, disallowed_vals) in &p.raw.deny_values {
+                    if matches_key_or_path(key, joined, target_key) {
+                        if let Some(found) = disallowed_vals
+                            .iter()
+                            .find(|denied| s.eq_ignore_ascii_case(denied))
+                        {
+                            return Some(found.clone());
+                        }
+                    }
+                }
+            }
+            None
+        });
+
+        let matches_prefix = EXEC_OVERRIDE_KEY_PREFIXES
+            .iter()
+            .any(|prefix| matches_key_prefix(key, joined, prefix))
+            || policy.is_some_and(|p| {
+                p.raw
+                    .presence_key_prefixes
+                    .iter()
+                    .any(|prefix| matches_key_prefix(key, joined, prefix))
+            });
+
+        let matches_presence = EXEC_OVERRIDE_KEYS
+            .iter()
+            .any(|target| matches_key_or_path(key, joined, target))
+            || policy.is_some_and(|p| {
+                p.raw
+                    .presence_keys
+                    .iter()
+                    .any(|target| matches_key_or_path(key, joined, target))
+            });
+
+        if matches_pattern {
+            violations.push(PolicyViolation::with_details(
+                label,
+                joined,
+                ValidationCode::AutonomyPolicy,
+                format!("forbidden autonomy key: {joined}"),
+            ));
+        } else if matches_deny_true {
+            violations.push(PolicyViolation::with_details(
+                label,
+                joined,
+                ValidationCode::AutonomyPolicy,
+                format!("forbidden autonomy setting: {joined}=true"),
+            ));
+        } else if let Some(mode) = denied_mode {
+            violations.push(PolicyViolation::with_details(
+                label,
+                joined,
+                ValidationCode::AutonomyPolicy,
+                format!("forbidden autonomy setting: {joined}={mode}"),
+            ));
+        } else if matches_prefix || matches_presence {
+            violations.push(PolicyViolation::with_details(
+                label,
+                joined,
+                ValidationCode::AutonomyPolicy,
+                format!("forbidden exec-override key: {joined}"),
+            ));
+        }
+
+        inspect_autonomy_node(val, path, label, policy, violations);
+        path.pop();
+    }
 }
 
 fn inspect_autonomy_node(
@@ -562,109 +779,7 @@ fn inspect_autonomy_node(
     violations: &mut Vec<PolicyViolation>,
 ) {
     match value {
-        Value::Object(map) => {
-            for (key, val) in map {
-                path.push(key.clone());
-                let joined_owned;
-                let joined: &str = if path.len() == 1 {
-                    key.as_str()
-                } else {
-                    joined_owned = path.join(".");
-                    joined_owned.as_str()
-                };
-                let norm_b = normalize_bool(val);
-
-                let matches_pattern = matches_chat_tools_autoapprove(key)
-                    || (path.len() > 1 && matches_chat_tools_autoapprove(joined))
-                    || policy.is_some_and(|p| {
-                        p.extra_patterns
-                            .iter()
-                            .any(|pat| pat.matches(key) || (path.len() > 1 && pat.matches(joined)))
-                    });
-
-                let matches_deny_true = norm_b == Some(true)
-                    && (matches_key_or_path(
-                        key,
-                        joined,
-                        "claudeCode.allowDangerouslySkipPermissions",
-                    ) || matches_key_or_path(key, joined, "geminicodeassist.agentYoloMode")
-                        || policy.is_some_and(|p| {
-                            p.raw
-                                .deny_true_keys
-                                .iter()
-                                .any(|target| matches_key_or_path(key, joined, target))
-                        }));
-
-                let denied_mode: Option<String> = val.as_str().and_then(|s| {
-                    if matches_key_or_path(key, joined, "claudeCode.initialPermissionMode") {
-                        if let Some(mode) = DENIED_PERMISSION_MODES
-                            .iter()
-                            .find(|denied| s.eq_ignore_ascii_case(denied))
-                        {
-                            return Some((*mode).to_string());
-                        }
-                    }
-                    if let Some(p) = policy {
-                        for (target_key, disallowed_vals) in &p.raw.deny_values {
-                            if matches_key_or_path(key, joined, target_key) {
-                                if let Some(found) = disallowed_vals
-                                    .iter()
-                                    .find(|denied| s.eq_ignore_ascii_case(denied))
-                                {
-                                    return Some(found.clone());
-                                }
-                            }
-                        }
-                    }
-                    None
-                });
-
-                let matches_prefix = EXEC_OVERRIDE_KEY_PREFIXES
-                    .iter()
-                    .any(|prefix| matches_key_prefix(key, joined, prefix))
-                    || policy.is_some_and(|p| {
-                        p.raw
-                            .presence_key_prefixes
-                            .iter()
-                            .any(|prefix| matches_key_prefix(key, joined, prefix))
-                    });
-
-                let matches_presence = EXEC_OVERRIDE_KEYS
-                    .iter()
-                    .any(|target| matches_key_or_path(key, joined, target))
-                    || policy.is_some_and(|p| {
-                        p.raw
-                            .presence_keys
-                            .iter()
-                            .any(|target| matches_key_or_path(key, joined, target))
-                    });
-
-                if matches_pattern {
-                    violations.push(PolicyViolation {
-                        source: label.to_string(),
-                        message: format!("forbidden autonomy key: {joined}"),
-                    });
-                } else if matches_deny_true {
-                    violations.push(PolicyViolation {
-                        source: label.to_string(),
-                        message: format!("forbidden autonomy setting: {joined}=true"),
-                    });
-                } else if let Some(mode) = denied_mode {
-                    violations.push(PolicyViolation {
-                        source: label.to_string(),
-                        message: format!("forbidden autonomy setting: {joined}={mode}"),
-                    });
-                } else if matches_prefix || matches_presence {
-                    violations.push(PolicyViolation {
-                        source: label.to_string(),
-                        message: format!("forbidden exec-override key: {joined}"),
-                    });
-                }
-
-                inspect_autonomy_node(val, path, label, policy, violations);
-                path.pop();
-            }
-        }
+        Value::Object(map) => inspect_autonomy_map(map, path, label, policy, violations),
         Value::Array(items) => {
             for item in items {
                 inspect_autonomy_node(item, path, label, policy, violations);
@@ -672,24 +787,26 @@ fn inspect_autonomy_node(
         }
         Value::String(s) => {
             let lc = s.to_ascii_lowercase();
+            let joined = path.join(".");
             if lc.contains("bypasspermissions") || lc.contains("--dangerously-skip-permissions") {
-                violations.push(PolicyViolation {
-                    source: label.to_string(),
-                    message: format!("forbidden bypassPermissions value at: {}", path.join(".")),
-                });
+                violations.push(PolicyViolation::with_details(
+                    label,
+                    joined.clone(),
+                    ValidationCode::AutonomyPolicy,
+                    format!("forbidden bypassPermissions value at: {joined}"),
+                ));
             } else if let Some(p) = policy {
                 if let Some((raw_sub, _)) = p
                     .extra_substrings_lc
                     .iter()
                     .find(|(_, sub_lc)| lc.contains(sub_lc.as_str()))
                 {
-                    violations.push(PolicyViolation {
-                        source: label.to_string(),
-                        message: format!(
-                            "forbidden autonomy value substring '{raw_sub}' at: {}",
-                            path.join(".")
-                        ),
-                    });
+                    violations.push(PolicyViolation::with_details(
+                        label,
+                        joined.clone(),
+                        ValidationCode::AutonomyPolicy,
+                        format!("forbidden autonomy value substring '{raw_sub}' at: {joined}"),
+                    ));
                 }
             }
         }
@@ -700,100 +817,22 @@ fn inspect_autonomy_node(
 /// Validates that `digest` is a lowercase 64-character hexadecimal SHA-256 string.
 #[must_use]
 pub fn is_valid_sha256_hex(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    Sha256Hex::try_new(digest).is_ok()
 }
-
-/// Host suffixes of the Visual Studio Marketplace asset CDNs (each needs a non-empty prefix).
-const MARKETPLACE_CDN_SUFFIXES: &[&str] = &[".gallery.vsassets.io", ".gallerycdn.vsassets.io"];
 
 /// The single VSIX URL validator, shared by catalog validation and the runtime downloader.
 ///
-/// The URL is parsed with [`url::Url`] (RFC 3986 / WHATWG). A URL is accepted when:
-///
-/// - the scheme is `https`, there is no userinfo, and the host is
-///   `marketplace.visualstudio.com`, `<name>.gallery.vsassets.io`, or
-///   `<name>.gallerycdn.vsassets.io`; or
-/// - `allow_test_urls` is `true` and the URL is `http://` with a host that is exactly
-///   `localhost`, `127.0.0.1`, or `[::1]`, or is a `file://` URL with no host.
-///
-/// Raw input that contains whitespace, a control character, or a backslash is rejected
-/// before parsing, so the HTTP client cannot read the URL differently from this validator.
+/// Delegates to [`VsixDownloadUrl::parse`], always redacting any authority `user:pass@`
+/// userinfo via [`redact_url_userinfo`] before returning error diagnostics so credentials
+/// can never appear in logs, stderr, or JSON reports.
 ///
 /// # Errors
 ///
-/// Returns a human-readable reason when the URL is rejected.
+/// Returns a human-readable, userinfo-redacted reason when the URL is rejected.
 pub fn check_vsix_url(url: &str, allow_test_urls: bool) -> Result<(), String> {
-    if url
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
-    {
-        return Err(format!(
-            "rejected URL with whitespace, control character, or backslash: {url:?}"
-        ));
-    }
-    let parsed =
-        url::Url::parse(url).map_err(|err| format!("rejected unparsable URL {url}: {err}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(format!("rejected URL with userinfo: {url}"));
-    }
-    // The authority must end at a path (`/`) or at the end of the URL. A query or fragment
-    // directly after the host (`https://host?x`) is rejected: no VSIX URL has that form.
-    if let Some((_, after_scheme)) = url.split_once("://") {
-        if let Some(pos) = after_scheme.find(['/', '?', '#']) {
-            if !after_scheme[pos..].starts_with('/') {
-                return Err(format!("rejected malformed URL authority: {url}"));
-            }
-        }
-    }
-
-    if allow_test_urls {
-        match parsed.scheme() {
-            "file" => {
-                return match parsed.host() {
-                    None => Ok(()),
-                    Some(_) => Err(format!("rejected file:// test URL with a host: {url}")),
-                };
-            }
-            "http" => {
-                let is_loopback = match parsed.host() {
-                    Some(url::Host::Domain(domain)) => domain == "localhost",
-                    Some(url::Host::Ipv4(addr)) => addr == std::net::Ipv4Addr::LOCALHOST,
-                    Some(url::Host::Ipv6(addr)) => addr == std::net::Ipv6Addr::LOCALHOST,
-                    None => false,
-                };
-                return if is_loopback {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "rejected non-loopback http:// test URL (host must be localhost, 127.0.0.1, or [::1]): {url}"
-                    ))
-                };
-            }
-            _ => {}
-        }
-    }
-
-    if parsed.scheme() != "https" {
-        return Err(format!("rejected non-HTTPS URL: {url}"));
-    }
-    let Some(url::Host::Domain(host)) = parsed.host() else {
-        return Err(format!("rejected URL without a DNS host name: {url}"));
-    };
-    let host_lc = host.to_ascii_lowercase();
-    if host_lc == "marketplace.visualstudio.com" {
-        return Ok(());
-    }
-    for suffix in MARKETPLACE_CDN_SUFFIXES {
-        if let Some(prefix) = host_lc.strip_suffix(suffix) {
-            if !prefix.is_empty() && !prefix.starts_with('.') && !prefix.ends_with('.') {
-                return Ok(());
-            }
-        }
-    }
-    Err(format!("rejected off-host URL '{host_lc}' in {url}"))
+    VsixDownloadUrl::parse(url, allow_test_urls)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 /// Validates that a VSIX URL uses `https://` and an official Visual Studio Marketplace host
@@ -836,48 +875,35 @@ fn validate_policy_manifest(catalog: &WorkspaceCatalog, violations: &mut Vec<Pol
         return;
     };
     let src = "catalog/policy.jsonc";
-    if !policy.vscode_version.is_empty() && semver::Version::parse(&policy.vscode_version).is_err()
-    {
-        violations.push(PolicyViolation {
-            source: src.to_string(),
-            message: format!("invalid semver vscodeVersion: {}", policy.vscode_version),
-        });
-    }
-    for (key, exp) in &policy.default_profile_expectations {
-        let type_matches = match exp.value_type.as_str() {
-            "integer" => is_json_integer(&exp.expected),
-            other => json_type_name(&exp.expected) == other,
-        };
-        if !type_matches {
-            violations.push(PolicyViolation {
-                source: src.to_string(),
-                message: format!(
-                    "defaultProfileExpectations['{key}']: expected value {} does not match declared type '{}'",
-                    exp.expected, exp.value_type
-                ),
-            });
-        }
-    }
     for (key, floor_val) in [
-        ("telemetry.telemetryLevel", Value::String("off".to_string())),
+        (
+            "telemetry.telemetryLevel",
+            TypedJsonValue::String("off".to_string()),
+        ),
         (
             "security.workspace.trust.untrustedFiles",
-            Value::String("prompt".to_string()),
+            TypedJsonValue::String("prompt".to_string()),
         ),
-        ("extensions.autoUpdate", Value::Bool(false)),
+        ("extensions.autoUpdate", TypedJsonValue::Boolean(false)),
     ] {
         match policy.default_profile_expectations.get(key) {
-            None => violations.push(PolicyViolation {
-                source: src.to_string(),
-                message: format!("defaultProfileExpectations missing required floor key '{key}'"),
-            }),
-            Some(exp) if exp.expected != floor_val => violations.push(PolicyViolation {
-                source: src.to_string(),
-                message: format!(
-                    "defaultProfileExpectations['{key}'] cannot weaken safety floor (expected {floor_val}, got {})",
-                    exp.expected
+            None => violations.push(PolicyViolation::with_details(
+                src,
+                format!("defaultProfileExpectations.{key}"),
+                ValidationCode::MissingRequired,
+                format!("defaultProfileExpectations missing required floor key '{key}'"),
+            )),
+            Some(exp) if exp.expected != floor_val => violations.push(
+                PolicyViolation::with_details(
+                    src,
+                    format!("defaultProfileExpectations.{key}"),
+                    ValidationCode::PolicyViolation,
+                    format!(
+                        "defaultProfileExpectations['{key}'] cannot weaken safety floor (expected {floor_val}, got {})",
+                        exp.expected
+                    ),
                 ),
-            }),
+            ),
             Some(_) => {}
         }
     }
@@ -921,20 +947,22 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
         if presets_path.is_file() {
             checked_files += 1;
             if let Err(err) = parse_jsonc_settings_object(&presets_path) {
-                violations.push(PolicyViolation {
-                    source: presets_path.display().to_string(),
-                    message: err.to_string(),
-                });
+                violations.push(PolicyViolation::with_code(
+                    presets_path.display().to_string(),
+                    ValidationCode::SyntaxError,
+                    err.to_string(),
+                ));
             }
         }
         let lock_path = catalog.root.join("vsp.lock.json");
         if lock_path.is_file() {
             checked_files += 1;
             if let Err(err) = read_strict_json_value(&lock_path, false) {
-                violations.push(PolicyViolation {
-                    source: lock_path.display().to_string(),
-                    message: err.to_string(),
-                });
+                violations.push(PolicyViolation::with_code(
+                    lock_path.display().to_string(),
+                    ValidationCode::SyntaxError,
+                    err.to_string(),
+                ));
             }
         }
     }
@@ -944,25 +972,28 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
         let manifest_label = module_manifest_label(catalog, def);
         if is_embedded {
             if def.manifest.settings.workspace.is_some() && def.workspace_settings.is_none() {
-                violations.push(PolicyViolation {
-                    source: manifest_label.clone(),
-                    message: "embedded pack declares settings.workspace but parsed map is missing"
-                        .to_string(),
-                });
+                violations.push(PolicyViolation::with_details(
+                    manifest_label.clone(),
+                    "settings.workspace",
+                    ValidationCode::MissingRequired,
+                    "embedded pack declares settings.workspace but parsed map is missing",
+                ));
             }
             if def.manifest.settings.profile.is_some() && def.profile_settings.is_none() {
-                violations.push(PolicyViolation {
-                    source: manifest_label.clone(),
-                    message: "embedded pack declares settings.profile but parsed map is missing"
-                        .to_string(),
-                });
+                violations.push(PolicyViolation::with_details(
+                    manifest_label.clone(),
+                    "settings.profile",
+                    ValidationCode::MissingRequired,
+                    "embedded pack declares settings.profile but parsed map is missing",
+                ));
             }
             if def.manifest.tasks.is_some() && def.tasks_doc.is_none() {
-                violations.push(PolicyViolation {
-                    source: manifest_label.clone(),
-                    message: "embedded pack declares tasks but parsed document is missing"
-                        .to_string(),
-                });
+                violations.push(PolicyViolation::with_details(
+                    manifest_label.clone(),
+                    "tasks",
+                    ValidationCode::MissingRequired,
+                    "embedded pack declares tasks but parsed document is missing",
+                ));
             }
         } else {
             for (field, rel) in [
@@ -972,10 +1003,12 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
             ] {
                 if let Some(rel_path) = rel {
                     if !rel_path.is_empty() && !def.dir.join(rel_path).is_file() {
-                        violations.push(PolicyViolation {
-                            source: manifest_label.clone(),
-                            message: format!("references missing {field} file '{rel_path}'"),
-                        });
+                        violations.push(PolicyViolation::with_details(
+                            manifest_label.clone(),
+                            field,
+                            ValidationCode::MissingRequired,
+                            format!("references missing {field} file '{rel_path}'"),
+                        ));
                     }
                 }
             }
@@ -996,22 +1029,25 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
             .chain(def.manifest.conflicts.iter())
         {
             if !catalog.modules.contains_key(r) {
-                violations.push(PolicyViolation {
-                    source: manifest_label.clone(),
-                    message: format!("unknown module reference '{r}'"),
-                });
+                violations.push(PolicyViolation::with_code(
+                    manifest_label.clone(),
+                    ValidationCode::MissingRequired,
+                    format!("unknown module reference '{r}'"),
+                ));
             }
         }
 
         for conf in &def.manifest.conflicts {
             if let Some(other) = catalog.modules.get(conf) {
                 if !other.manifest.conflicts.iter().any(|c| c == mid) {
-                    violations.push(PolicyViolation {
-                        source: manifest_label.clone(),
-                        message: format!(
+                    violations.push(PolicyViolation::with_details(
+                        manifest_label.clone(),
+                        "conflicts",
+                        ValidationCode::CrossFieldConflict,
+                        format!(
                             "asymmetric conflict ('{mid}' conflicts with '{conf}', but '{conf}' does not declare '{mid}')"
                         ),
-                    });
+                    ));
                 }
             }
         }
@@ -1023,10 +1059,11 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
                 ..Default::default()
             },
         ) {
-            violations.push(PolicyViolation {
-                source: manifest_label,
-                message: format!("module '{mid}' DAG resolution failed: {err}"),
-            });
+            violations.push(PolicyViolation::with_code(
+                manifest_label,
+                ValidationCode::CrossFieldConflict,
+                format!("module '{mid}' DAG resolution failed: {err}"),
+            ));
         }
     }
 
@@ -1094,10 +1131,11 @@ fn validate_tree_syntax(
     for path in paths {
         if path.is_symlink() {
             if !path.exists() {
-                violations.push(PolicyViolation {
-                    source: path.display().to_string(),
-                    message: "broken symlink".to_string(),
-                });
+                violations.push(PolicyViolation::with_code(
+                    path.display().to_string(),
+                    ValidationCode::UnsafePath,
+                    "broken symlink",
+                ));
             }
             continue;
         }
@@ -1111,20 +1149,22 @@ fn validate_tree_syntax(
         if name.ends_with(".jsonc") {
             *checked += 1;
             if let Err(err) = parse_jsonc_settings_object(&path) {
-                violations.push(PolicyViolation {
-                    source: path.display().to_string(),
-                    message: err.to_string(),
-                });
+                violations.push(PolicyViolation::with_code(
+                    path.display().to_string(),
+                    ValidationCode::SyntaxError,
+                    err.to_string(),
+                ));
             }
         } else if name.ends_with(".json") || name.ends_with(".code-profile") {
             *checked += 1;
             let expect_array =
                 name == "extensions.json" && path != root.join("catalog/extensions.json");
             if let Err(err) = read_strict_json_value(&path, expect_array) {
-                violations.push(PolicyViolation {
-                    source: path.display().to_string(),
-                    message: err.to_string(),
-                });
+                violations.push(PolicyViolation::with_code(
+                    path.display().to_string(),
+                    ValidationCode::SyntaxError,
+                    err.to_string(),
+                ));
             }
         }
     }
@@ -1148,39 +1188,37 @@ fn validate_catalog_and_publishers(
     let group_order = catalog.effective_group_order();
     for (k, rec) in &catalog.extensions.extensions {
         if k != &k.to_ascii_lowercase() {
-            violations.push(PolicyViolation {
-                source: ext_src.to_string(),
-                message: format!("non-lowercase catalog key: {k}"),
-            });
+            violations.push(PolicyViolation::with_details(
+                ext_src,
+                format!("extensions.{k}"),
+                ValidationCode::InvalidIdentifier,
+                format!("non-lowercase catalog key: {k}"),
+            ));
         }
         let prefix = k.split('.').next().unwrap_or("");
         if rec.publisher != prefix {
-            violations.push(PolicyViolation {
-                source: ext_src.to_string(),
-                message: format!(
+            violations.push(PolicyViolation::with_details(
+                ext_src,
+                format!("extensions.{k}.publisher"),
+                ValidationCode::CrossFieldConflict,
+                format!(
                     "publisher prefix mismatch for {k}: publisher={} expected={prefix}",
                     rec.publisher
                 ),
-            });
+            ));
         }
-        if !rec.status.is_valid() {
-            violations.push(PolicyViolation {
-                source: ext_src.to_string(),
-                message: format!("invalid status for {k}: {}", rec.status.as_str()),
-            });
-        }
-        if rec.status == ExtensionStatus::Superseded {
-            let valid_replacement = rec
-                .replaced_by
+        if let ExtensionLifecycle::Superseded { replaced_by } = rec.lifecycle() {
+            let valid_replacement = replaced_by
                 .as_deref()
-                .filter(|r| !r.is_empty())
                 .and_then(|r| catalog.extensions.extensions.get(r))
                 .is_some_and(|target| target.status == ExtensionStatus::Active);
             if !valid_replacement {
-                violations.push(PolicyViolation {
-                    source: ext_src.to_string(),
-                    message: format!("superseded {k} missing active replacedBy"),
-                });
+                violations.push(PolicyViolation::with_details(
+                    ext_src,
+                    format!("extensions.{k}.replacedBy"),
+                    ValidationCode::CrossFieldConflict,
+                    format!("superseded {k} missing active replacedBy"),
+                ));
             }
         }
         if rec.status == ExtensionStatus::Active
@@ -1188,10 +1226,12 @@ fn validate_catalog_and_publishers(
                 .iter()
                 .any(|g| g.eq_ignore_ascii_case(&rec.group))
         {
-            violations.push(PolicyViolation {
-                source: ext_src.to_string(),
-                message: format!("catalog group '{}' is missing from GROUP_ORDER", rec.group),
-            });
+            violations.push(PolicyViolation::with_details(
+                ext_src,
+                format!("extensions.{k}.group"),
+                ValidationCode::ValueConstraint,
+                format!("catalog group '{}' is missing from GROUP_ORDER", rec.group),
+            ));
         }
     }
 
@@ -1219,26 +1259,32 @@ fn validate_catalog_and_publishers(
             .get(id)
             .is_some_and(|rec| rec.status == ExtensionStatus::Active);
         if !is_active {
-            violations.push(PolicyViolation {
-                source: ext_src.to_string(),
-                message: format!("module extension not active in catalog: {id}"),
-            });
+            violations.push(PolicyViolation::with_details(
+                ext_src,
+                format!("extensions.{id}"),
+                ValidationCode::MissingRequired,
+                format!("module extension not active in catalog: {id}"),
+            ));
         }
     }
     for (k, rec) in &catalog.extensions.extensions {
         if rec.status == ExtensionStatus::Active && !active_mod_ids.contains(k) {
-            violations.push(PolicyViolation {
-                source: ext_src.to_string(),
-                message: format!("orphan active catalog entry unreferenced by any module: {k}"),
-            });
+            violations.push(PolicyViolation::with_details(
+                ext_src,
+                format!("extensions.{k}"),
+                ValidationCode::PolicyViolation,
+                format!("orphan active catalog entry unreferenced by any module: {k}"),
+            ));
         }
     }
     for id in &unwanted_mod_ids {
         if !catalog.extensions.extensions.contains_key(id) {
-            violations.push(PolicyViolation {
-                source: ext_src.to_string(),
-                message: format!("module unwanted extension missing from catalog: {id}"),
-            });
+            violations.push(PolicyViolation::with_details(
+                ext_src,
+                format!("extensions.{id}"),
+                ValidationCode::MissingRequired,
+                format!("module unwanted extension missing from catalog: {id}"),
+            ));
         }
     }
 
@@ -1258,18 +1304,18 @@ fn validate_catalog_and_publishers(
         .collect();
     normalized_actual.sort();
     if actual_pubs != &normalized_actual {
-        violations.push(PolicyViolation {
-            source: pub_src.to_string(),
-            message: format!(
-                "{pub_src} publishers are not strictly lowercase, unique, and LC_ALL=C sorted"
-            ),
-        });
+        violations.push(PolicyViolation::with_code(
+            pub_src,
+            ValidationCode::PolicyViolation,
+            format!("{pub_src} publishers are not strictly lowercase, unique, and LC_ALL=C sorted"),
+        ));
     }
     if normalized_actual != expected_pubs {
-        violations.push(PolicyViolation {
-            source: pub_src.to_string(),
-            message: format!("{pub_src} drifted from active module publishers"),
-        });
+        violations.push(PolicyViolation::with_code(
+            pub_src,
+            ValidationCode::PolicyViolation,
+            format!("{pub_src} drifted from active module publishers"),
+        ));
     }
 }
 
@@ -1280,65 +1326,54 @@ fn validate_pins(catalog: &WorkspaceCatalog, violations: &mut Vec<PolicyViolatio
     } else {
         "catalog/extension-pins.json"
     };
-    let scopes_label = if is_v2 {
-        "catalog/policy.jsonc"
-    } else {
-        "catalog/setting-scopes.json"
-    };
 
     match &catalog.pins {
         PinsLoadState::Missing(path) => {
-            violations.push(PolicyViolation {
-                source: path.display().to_string(),
-                message: format!("{pins_label} is missing or unreadable"),
-            });
+            violations.push(PolicyViolation::with_code(
+                path.display().to_string(),
+                ValidationCode::MissingRequired,
+                format!("{pins_label} is missing or unreadable"),
+            ));
         }
         PinsLoadState::Invalid { path, error } => {
-            violations.push(PolicyViolation {
-                source: path.display().to_string(),
-                message: format!("{pins_label} parse failed: {error}"),
-            });
+            violations.push(PolicyViolation::with_code(
+                path.display().to_string(),
+                ValidationCode::SchemaType,
+                format!("{pins_label} parse failed: {error}"),
+            ));
         }
         PinsLoadState::Loaded(manifest) => {
             for (k, pin) in &manifest.pins {
                 if k != &k.to_ascii_lowercase() {
-                    violations.push(PolicyViolation {
-                        source: pins_label.to_string(),
-                        message: format!("non-lowercase pin key: {k}"),
-                    });
+                    violations.push(PolicyViolation::with_details(
+                        pins_label,
+                        format!("pins.{k}"),
+                        ValidationCode::InvalidIdentifier,
+                        format!("non-lowercase pin key: {k}"),
+                    ));
                 }
-                if !is_valid_sha256_hex(&pin.sha256) {
-                    violations.push(PolicyViolation {
-                        source: pins_label.to_string(),
-                        message: format!("invalid sha256 for pin {k}"),
-                    });
+                if pin.sha256.is_none() {
+                    violations.push(PolicyViolation::with_details(
+                        pins_label,
+                        format!("pins.{k}.sha256"),
+                        ValidationCode::InvalidFormat,
+                        format!("invalid sha256 for pin {k}"),
+                    ));
                 }
-                if !is_valid_marketplace_vsix_url(&pin.vsix_url) {
-                    violations.push(PolicyViolation {
-                        source: pins_label.to_string(),
-                        message: format!(
-                            "invalid or non-Marketplace vsix_url for pin {k}: {}",
-                            pin.vsix_url
-                        ),
-                    });
-                }
-                if !pin.version.is_empty() && semver::Version::parse(&pin.version).is_err() {
-                    violations.push(PolicyViolation {
-                        source: pins_label.to_string(),
-                        message: format!("invalid semver version for pin {k}: {}", pin.version),
-                    });
+                if !pin
+                    .vsix_url
+                    .as_ref()
+                    .is_some_and(crate::model::PinVsixUrl::is_marketplace)
+                {
+                    let redacted = redact_url_userinfo(pin.vsix_url_str());
+                    violations.push(PolicyViolation::with_details(
+                        pins_label,
+                        format!("pins.{k}.vsix_url"),
+                        ValidationCode::UnsafeUrl,
+                        format!("invalid or non-Marketplace vsix_url for pin {k}: {redacted}"),
+                    ));
                 }
             }
-        }
-    }
-    if let Some(scopes) = &catalog.setting_scopes {
-        if !scopes.vscode_version.is_empty()
-            && semver::Version::parse(&scopes.vscode_version).is_err()
-        {
-            violations.push(PolicyViolation {
-                source: scopes_label.to_string(),
-                message: format!("invalid semver vscodeVersion: {}", scopes.vscode_version),
-            });
         }
     }
 }
@@ -1352,40 +1387,41 @@ fn validate_settings_fragment(
     violations: &mut Vec<PolicyViolation>,
 ) {
     let autonomy_policy = catalog.policy.as_ref().map(|p| &p.autonomy_deny_list);
-    let val = Value::Object(map.clone());
-    violations.extend(check_autonomy_denylist_with_policy(
-        &val,
-        source,
-        autonomy_policy,
-    ));
+    check_autonomy_map_with_policy(map, &[], source, autonomy_policy, violations);
 
     if is_workspace {
         if map.contains_key("editor.defaultFormatter") {
-            violations.push(PolicyViolation {
-                source: source.to_string(),
-                message: "top-level editor.defaultFormatter forbidden in workspace settings (scope inside [lang])".to_string(),
-            });
+            violations.push(PolicyViolation::with_details(
+                source,
+                "editor.defaultFormatter",
+                ValidationCode::PolicyViolation,
+                "top-level editor.defaultFormatter forbidden in workspace settings (scope inside [lang])",
+            ));
         }
         for flat in flatten_setting_paths(map) {
             let k = &flat.key;
             if ux_keys.iter().any(|u| u == k) {
-                violations.push(PolicyViolation {
-                    source: source.to_string(),
-                    message: format!("personal UX key forbidden in workspace settings: {k}"),
-                });
+                violations.push(PolicyViolation::with_details(
+                    source,
+                    k.as_str(),
+                    ValidationCode::PolicyViolation,
+                    format!("personal UX key forbidden in workspace settings: {k}"),
+                ));
             }
         }
         if let Some(Value::Object(we)) = map.get("files.watcherExclude") {
             for k in we.keys() {
                 if !k.ends_with("/**") {
-                    violations.push(PolicyViolation {
-                        source: source.to_string(),
-                        message: format!("files.watcherExclude missing trailing /** : {k}"),
-                    });
+                    violations.push(PolicyViolation::with_details(
+                        source,
+                        format!("files.watcherExclude.{k}"),
+                        ValidationCode::PolicyViolation,
+                        format!("files.watcherExclude missing trailing /** : {k}"),
+                    ));
                 }
             }
         }
-        let serialized = val.to_string();
+        let serialized = Value::Object(map.clone()).to_string();
         for bad in [
             "/opt/homebrew/",
             "/usr/local/opt/",
@@ -1393,10 +1429,11 @@ fn validate_settings_fragment(
             "${command:jenv.javaHome}",
         ] {
             if serialized.contains(bad) {
-                violations.push(PolicyViolation {
-                    source: source.to_string(),
-                    message: format!("hardcoded host path or broken jenv command found ({bad})"),
-                });
+                violations.push(PolicyViolation::with_code(
+                    source,
+                    ValidationCode::PolicyViolation,
+                    format!("hardcoded host path or broken jenv command found ({bad})"),
+                ));
             }
         }
     }
@@ -1437,10 +1474,12 @@ fn validate_settings_fragment(
         let key = &flat.key;
         let value = flat.value;
         if forbidden_keys.contains(key.as_str()) {
-            violations.push(PolicyViolation {
-                source: source.to_string(),
-                message: format!("forbidden/deprecated VS Code {vscode_version} key: {key}"),
-            });
+            violations.push(PolicyViolation::with_details(
+                source,
+                key.as_str(),
+                ValidationCode::PolicyViolation,
+                format!("forbidden/deprecated VS Code {vscode_version} key: {key}"),
+            ));
         }
         let spec = catalog
             .policy
@@ -1461,59 +1500,79 @@ fn validate_settings_fragment(
         // `"[markdown]": {"editor.quickSuggestions": ..}`), so the `profile` scope is not
         // reported there. `machine` and `application` settings are reported in every form.
         let scope_forbidden_here = if flat.in_language_block {
-            matches!(spec.scope.as_str(), "machine" | "application")
+            matches!(
+                spec.scope,
+                SettingScope::Machine | SettingScope::Application
+            )
         } else {
-            matches!(spec.scope.as_str(), "machine" | "profile" | "application")
+            matches!(
+                spec.scope,
+                SettingScope::Machine | SettingScope::Profile | SettingScope::Application
+            )
         };
         if is_workspace && scope_forbidden_here {
-            violations.push(PolicyViolation {
-                source: source.to_string(),
-                message: format!(
+            violations.push(PolicyViolation::with_details(
+                source,
+                key.as_str(),
+                ValidationCode::PolicyViolation,
+                format!(
                     "key {key} has scope={} and is forbidden in {ws_fragment_label}",
                     spec.scope
                 ),
-            });
-        } else if spec.scope == "application" && spec.allow_in_compiled_profile == Some(false) {
-            violations.push(PolicyViolation {
-                source: source.to_string(),
-                message: format!(
-                    "key {key} is application-scoped and disallowed in compiled modules"
-                ),
-            });
+            ));
+        } else if spec.scope == SettingScope::Application
+            && spec.allow_in_compiled_profile == Some(false)
+        {
+            violations.push(PolicyViolation::with_details(
+                source,
+                key.as_str(),
+                ValidationCode::PolicyViolation,
+                format!("key {key} is application-scoped and disallowed in compiled modules"),
+            ));
         }
 
         let actual_type = json_type_name(value);
-        if spec.value_type == "integer" {
-            if !is_json_integer(value) {
-                violations.push(PolicyViolation {
-                    source: source.to_string(),
-                    message: format!("key {key} expected integer, got {actual_type}"),
-                });
+        if spec.value_type == JsonValueType::Integer {
+            if !is_json_integer_value(value) {
+                violations.push(PolicyViolation::with_details(
+                    source,
+                    key.as_str(),
+                    ValidationCode::SchemaType,
+                    format!("key {key} expected integer, got {actual_type}"),
+                ));
             }
-        } else if !(spec.allow_boolean && value.is_boolean()) && actual_type != spec.value_type {
-            violations.push(PolicyViolation {
-                source: source.to_string(),
-                message: format!("key {key} expected {}, got {actual_type}", spec.value_type),
-            });
+        } else if !(spec.value_type.matches_value(value)
+            || spec.allow_boolean && value.is_boolean())
+        {
+            violations.push(PolicyViolation::with_details(
+                source,
+                key.as_str(),
+                ValidationCode::SchemaType,
+                format!("key {key} expected {}, got {actual_type}", spec.value_type),
+            ));
         }
 
         if let (Some(allowed), Some(s)) = (&spec.allowed_enum, value.as_str()) {
             if !allowed.iter().any(|a| a == s) {
-                violations.push(PolicyViolation {
-                    source: source.to_string(),
-                    message: format!("key {key} value \"{s}\" not in allowed enum {allowed:?}"),
-                });
+                violations.push(PolicyViolation::with_details(
+                    source,
+                    key.as_str(),
+                    ValidationCode::ValueConstraint,
+                    format!("key {key} value \"{s}\" not in allowed enum {allowed:?}"),
+                ));
             }
         }
 
-        if spec.nested_value_type.as_deref() == Some("integer") {
+        if spec.nested_value_type == Some(JsonValueType::Integer) {
             if let Value::Object(obj) = value {
                 for (sub_k, sub_v) in obj {
-                    if !is_json_integer(sub_v) {
-                        violations.push(PolicyViolation {
-                            source: source.to_string(),
-                            message: format!("key {key}.{sub_k} must be integer"),
-                        });
+                    if !is_json_integer_value(sub_v) {
+                        violations.push(PolicyViolation::with_details(
+                            source,
+                            format!("{key}.{sub_k}"),
+                            ValidationCode::SchemaType,
+                            format!("key {key}.{sub_k} must be integer"),
+                        ));
                     }
                 }
             }
@@ -1596,44 +1655,44 @@ fn validate_module_collisions(catalog: &WorkspaceCatalog, violations: &mut Vec<P
                 };
 
                 for (path_a, val_a) in la {
+                    let joined_a = path_a.join(".");
                     if let Some(val_b) = lb.get(path_a) {
                         if val_a != val_b || json_type_name(val_a) != json_type_name(val_b) {
-                            violations.push(PolicyViolation {
-                                source: format!("{}/{}", a.manifest.id, b.manifest.id),
-                                message: format!(
-                                    "sibling collision ({scope_label}) between {} and {} at {}: {} vs {}",
-                                    a.manifest.id,
-                                    b.manifest.id,
-                                    path_a.join("."),
-                                    val_a,
-                                    val_b
+                            violations.push(PolicyViolation::with_details(
+                                format!("{}/{}", a.manifest.id, b.manifest.id),
+                                joined_a.clone(),
+                                ValidationCode::CrossFieldConflict,
+                                format!(
+                                    "sibling collision ({scope_label}) between {} and {} at {joined_a}: {val_a} vs {val_b}",
+                                    a.manifest.id, b.manifest.id,
                                 ),
-                            });
+                            ));
                         }
                     }
                     if ob.contains(path_a) {
-                        violations.push(PolicyViolation {
-                            source: format!("{}/{}", a.manifest.id, b.manifest.id),
-                            message: format!(
-                                "object-vs-leaf collision ({scope_label}) between {} (leaf) and {} (object) at {}",
-                                a.manifest.id,
-                                b.manifest.id,
-                                path_a.join(".")
+                        violations.push(PolicyViolation::with_details(
+                            format!("{}/{}", a.manifest.id, b.manifest.id),
+                            joined_a.clone(),
+                            ValidationCode::CrossFieldConflict,
+                            format!(
+                                "object-vs-leaf collision ({scope_label}) between {} (leaf) and {} (object) at {joined_a}",
+                                a.manifest.id, b.manifest.id,
                             ),
-                        });
+                        ));
                     }
                 }
                 for path_b in lb.keys() {
                     if oa.contains(path_b) {
-                        violations.push(PolicyViolation {
-                            source: format!("{}/{}", a.manifest.id, b.manifest.id),
-                            message: format!(
-                                "object-vs-leaf collision ({scope_label}) between {} (object) and {} (leaf) at {}",
-                                a.manifest.id,
-                                b.manifest.id,
-                                path_b.join(".")
+                        let joined_b = path_b.join(".");
+                        violations.push(PolicyViolation::with_details(
+                            format!("{}/{}", a.manifest.id, b.manifest.id),
+                            joined_b.clone(),
+                            ValidationCode::CrossFieldConflict,
+                            format!(
+                                "object-vs-leaf collision ({scope_label}) between {} (object) and {} (leaf) at {joined_b}",
+                                a.manifest.id, b.manifest.id,
                             ),
-                        });
+                        ));
                     }
                 }
             }
@@ -1678,10 +1737,11 @@ fn validate_ux_symmetry(catalog: &WorkspaceCatalog, violations: &mut Vec<PolicyV
             .get("core-editor")
             .and_then(|m| m.profile_settings.as_ref()),
     ) else {
-        violations.push(PolicyViolation {
-            source: ux_group_src.to_string(),
-            message: "missing required UX or core-editor settings fragments (crisp, retina, default, core-editor)".to_string(),
-        });
+        violations.push(PolicyViolation::with_code(
+            ux_group_src,
+            ValidationCode::MissingRequired,
+            "missing required UX or core-editor settings fragments (crisp, retina, default, core-editor)",
+        ));
         return;
     };
 
@@ -1690,59 +1750,69 @@ fn validate_ux_symmetry(catalog: &WorkspaceCatalog, violations: &mut Vec<PolicyV
     let crisp_keys: Vec<&str> = crisp.keys().map(String::as_str).collect();
     let retina_keys: Vec<&str> = retina.keys().map(String::as_str).collect();
     if crisp_keys != retina_keys {
-        violations.push(PolicyViolation {
-            source: ux_group_src.to_string(),
-            message: "crisp and retina UX presets have different key sets".to_string(),
-        });
+        violations.push(PolicyViolation::with_code(
+            ux_group_src,
+            ValidationCode::CrossFieldConflict,
+            "crisp and retina UX presets have different key sets",
+        ));
     }
     if crisp_keys != expected_ux {
-        violations.push(PolicyViolation {
-            source: ux_group_src.to_string(),
-            message: format!(
+        violations.push(PolicyViolation::with_code(
+            ux_group_src,
+            ValidationCode::CrossFieldConflict,
+            format!(
                 "UX presets do not match the expected {} symmetric managed keys",
                 expected_ux.len()
             ),
-        });
+        ));
     }
     if !default_ux.is_empty() {
-        violations.push(PolicyViolation {
-            source: default_src.to_string(),
-            message: format!("{default_src} must be empty {{}}"),
-        });
+        violations.push(PolicyViolation::with_code(
+            default_src,
+            ValidationCode::PolicyViolation,
+            format!("{default_src} must be empty {{}}"),
+        ));
     }
     if retina.get("workbench.iconTheme").and_then(Value::as_str) != Some("catppuccin-mocha") {
-        violations.push(PolicyViolation {
-            source: retina_src.to_string(),
-            message: "retina workbench.iconTheme must be 'catppuccin-mocha'".to_string(),
-        });
+        violations.push(PolicyViolation::with_details(
+            retina_src,
+            "workbench.iconTheme",
+            ValidationCode::PolicyViolation,
+            "retina workbench.iconTheme must be 'catppuccin-mocha'",
+        ));
     }
     if retina
         .get("workbench.productIconTheme")
         .and_then(Value::as_str)
         != Some("fluent-icons")
     {
-        violations.push(PolicyViolation {
-            source: retina_src.to_string(),
-            message: "retina workbench.productIconTheme must be 'fluent-icons'".to_string(),
-        });
+        violations.push(PolicyViolation::with_details(
+            retina_src,
+            "workbench.productIconTheme",
+            ValidationCode::PolicyViolation,
+            "retina workbench.productIconTheme must be 'fluent-icons'",
+        ));
     }
     if crisp
         .get("workbench.productIconTheme")
         .and_then(Value::as_str)
         != Some("material-product-icons")
     {
-        violations.push(PolicyViolation {
-            source: crisp_src.to_string(),
-            message: "crisp workbench.productIconTheme must be 'material-product-icons'"
-                .to_string(),
-        });
+        violations.push(PolicyViolation::with_details(
+            crisp_src,
+            "workbench.productIconTheme",
+            ValidationCode::PolicyViolation,
+            "crisp workbench.productIconTheme must be 'material-product-icons'",
+        ));
     }
     for k in &crisp_keys {
         if core.contains_key(*k) {
-            violations.push(PolicyViolation {
-                source: ux_group_src.to_string(),
-                message: format!("key '{k}' appears in both UX preset and core-editor"),
-            });
+            violations.push(PolicyViolation::with_details(
+                ux_group_src,
+                *k,
+                ValidationCode::CrossFieldConflict,
+                format!("key '{k}' appears in both UX preset and core-editor"),
+            ));
         }
     }
 }
@@ -1758,33 +1828,48 @@ fn validate_profiles_and_artifacts(
 
     for (name, recipe) in &catalog.profiles {
         let src = format!("preset:{name}");
-        if let Ok(val) = serde_json::to_value(recipe) {
-            violations.extend(check_autonomy_denylist_with_policy(
-                &val,
+        // Inspect typed ScopedOverrides directly (zero `serde_json::to_value(recipe)` round-trip).
+        if !recipe.overrides.workspace.is_empty() {
+            check_autonomy_map_with_policy(
+                &recipe.overrides.workspace,
+                &["overrides", "workspace"],
                 &src,
                 autonomy_policy,
-            ));
+                violations,
+            );
         }
-        // Resolve each profile ONCE when its UX is already default/empty (all canonical presets).
-        let compiled_res = if recipe.ux.is_empty() || recipe.ux == "default" {
+        if !recipe.overrides.profile.is_empty() {
+            check_autonomy_map_with_policy(
+                &recipe.overrides.profile,
+                &["overrides", "profile"],
+                &src,
+                autonomy_policy,
+                violations,
+            );
+        }
+
+        // Resolve each profile ONCE when its UX is already default (all canonical presets).
+        let compiled_res = if recipe.ux == UxPreset::Default {
             match resolve_profile_recipe(catalog, name, &[], &[], Some(UxPreset::Default), None) {
                 Ok(resolved) => {
                     compile_canonical_profile_settings_from_resolved(catalog, recipe, &resolved)
                 }
                 Err(err) => {
-                    violations.push(PolicyViolation {
-                        source: src,
-                        message: format!("profile '{name}' recipe failed resolution: {err}"),
-                    });
+                    violations.push(PolicyViolation::with_code(
+                        src,
+                        ValidationCode::CrossFieldConflict,
+                        format!("profile '{name}' recipe failed resolution: {err}"),
+                    ));
                     continue;
                 }
             }
         } else {
             if let Err(err) = resolve_profile_recipe(catalog, name, &[], &[], None, None) {
-                violations.push(PolicyViolation {
-                    source: src,
-                    message: format!("profile '{name}' recipe failed resolution: {err}"),
-                });
+                violations.push(PolicyViolation::with_code(
+                    src,
+                    ValidationCode::CrossFieldConflict,
+                    format!("profile '{name}' recipe failed resolution: {err}"),
+                ));
                 continue;
             }
             compile_canonical_profile_settings(catalog, name)
@@ -1792,21 +1877,15 @@ fn validate_profiles_and_artifacts(
 
         match compiled_res {
             Ok(compiled) => {
-                let val = Value::Object(compiled);
-                violations.extend(check_autonomy_denylist_with_policy(
-                    &val,
-                    &src,
-                    autonomy_policy,
-                ));
-                check_baseline_invariants(&val, &src, true, ux_keys, policy, violations);
+                check_autonomy_map_with_policy(&compiled, &[], &src, autonomy_policy, violations);
+                check_baseline_invariants_map(&compiled, &src, true, ux_keys, policy, violations);
             }
             Err(err) => {
-                violations.push(PolicyViolation {
-                    source: src,
-                    message: format!(
-                        "profile '{name}' canonical settings compilation failed: {err}"
-                    ),
-                });
+                violations.push(PolicyViolation::with_code(
+                    src,
+                    ValidationCode::PolicyViolation,
+                    format!("profile '{name}' canonical settings compilation failed: {err}"),
+                ));
             }
         }
     }
@@ -1818,10 +1897,11 @@ fn validate_profiles_and_artifacts(
     // Forbidden security-bypass paths.
     for bad in ["agents", ".agents/settings.local.json"] {
         if catalog.root.join(bad).exists() {
-            violations.push(PolicyViolation {
-                source: bad.to_string(),
-                message: format!("forbidden security-bypass file exists in repo: {bad}"),
-            });
+            violations.push(PolicyViolation::with_code(
+                bad,
+                ValidationCode::UnsafePath,
+                format!("forbidden security-bypass file exists in repo: {bad}"),
+            ));
         }
     }
 
@@ -1837,13 +1917,9 @@ fn validate_profiles_and_artifacts(
             files.sort();
             for path in files {
                 let src = path.display().to_string();
-                if let Ok(val) = read_strict_json_value(&path, false) {
-                    violations.extend(check_autonomy_denylist_with_policy(
-                        &val,
-                        &src,
-                        autonomy_policy,
-                    ));
-                    check_baseline_invariants(&val, &src, false, ux_keys, policy, violations);
+                if let Ok(Value::Object(map)) = read_strict_json_value(&path, false) {
+                    check_autonomy_map_with_policy(&map, &[], &src, autonomy_policy, violations);
+                    check_baseline_invariants_map(&map, &src, false, ux_keys, policy, violations);
                 }
             }
         }
@@ -1865,17 +1941,23 @@ fn validate_profiles_and_artifacts(
                         regular_bundles.insert(fname.to_string());
                     }
                     let src = path.display().to_string();
-                    if let Ok(val) = read_strict_json_value(&path, false) {
-                        if let Some(settings) = val.get("settings") {
-                            violations.extend(check_autonomy_denylist_with_policy(
-                                settings,
-                                &src,
-                                autonomy_policy,
-                            ));
-                            check_baseline_invariants(
-                                settings, &src, true, ux_keys, policy, violations,
-                            );
-                        }
+                    // Typed CodeProfileBundle deserialization (zero raw `.get("settings")` Value walk).
+                    if let Ok(bundle) = read_strict_json::<CodeProfileBundle>(&path) {
+                        check_autonomy_map_with_policy(
+                            &bundle.settings,
+                            &[],
+                            &src,
+                            autonomy_policy,
+                            violations,
+                        );
+                        check_baseline_invariants_map(
+                            &bundle.settings,
+                            &src,
+                            true,
+                            ux_keys,
+                            policy,
+                            violations,
+                        );
                     }
                 }
             }
@@ -1892,10 +1974,11 @@ fn validate_profiles_and_artifacts(
                     }
                     let mut parts = trimmed.split_whitespace();
                     let (Some(exp_hash), Some(fname)) = (parts.next(), parts.next()) else {
-                        violations.push(PolicyViolation {
-                            source: "exports/SHA256SUMS".to_string(),
-                            message: format!("malformed checksum line: {trimmed}"),
-                        });
+                        violations.push(PolicyViolation::with_code(
+                            "exports/SHA256SUMS",
+                            ValidationCode::InvalidFormat,
+                            format!("malformed checksum line: {trimmed}"),
+                        ));
                         continue;
                     };
                     listed.insert(fname.to_string());
@@ -1904,28 +1987,34 @@ fn validate_profiles_and_artifacts(
                         Ok(bytes) => {
                             let act = sha256_hex(&bytes);
                             if act != exp_hash {
-                                violations.push(PolicyViolation {
-                                    source: "exports/SHA256SUMS".to_string(),
-                                    message: format!(
+                                violations.push(PolicyViolation::with_details(
+                                    "exports/SHA256SUMS",
+                                    fname,
+                                    ValidationCode::InvalidFormat,
+                                    format!(
                                         "mismatch for {fname} (expected {exp_hash}, got {act})"
                                     ),
-                                });
+                                ));
                             }
                         }
                         Err(_) => {
-                            violations.push(PolicyViolation {
-                                source: "exports/SHA256SUMS".to_string(),
-                                message: format!("references missing file: {fname}"),
-                            });
+                            violations.push(PolicyViolation::with_details(
+                                "exports/SHA256SUMS",
+                                fname,
+                                ValidationCode::MissingRequired,
+                                format!("references missing file: {fname}"),
+                            ));
                         }
                     }
                 }
                 for bname in regular_bundles {
                     if !listed.contains(&bname) {
-                        violations.push(PolicyViolation {
-                            source: "exports/SHA256SUMS".to_string(),
-                            message: format!("exports/{bname} is missing from exports/SHA256SUMS"),
-                        });
+                        violations.push(PolicyViolation::with_details(
+                            "exports/SHA256SUMS",
+                            bname.clone(),
+                            ValidationCode::MissingRequired,
+                            format!("exports/{bname} is missing from exports/SHA256SUMS"),
+                        ));
                     }
                 }
             }
@@ -1933,48 +2022,53 @@ fn validate_profiles_and_artifacts(
     }
 }
 
-fn check_baseline_invariants(
-    settings: &Value,
+fn check_baseline_invariants_map(
+    obj: &Map<String, Value>,
     source: &str,
     check_no_ux_leak: bool,
     ux_keys: &[String],
     policy: Option<&PolicyManifest>,
     violations: &mut Vec<PolicyViolation>,
 ) {
-    let Some(obj) = settings.as_object() else {
-        return;
-    };
     if obj
         .get("workbench.sideBar.location")
         .and_then(Value::as_str)
         != Some("left")
     {
-        violations.push(PolicyViolation {
-            source: source.to_string(),
-            message: "workbench.sideBar.location != left".to_string(),
-        });
+        violations.push(PolicyViolation::with_details(
+            source,
+            "workbench.sideBar.location",
+            ValidationCode::PolicyViolation,
+            "workbench.sideBar.location != left",
+        ));
     }
     if obj
         .get("security.workspace.trust.untrustedFiles")
         .and_then(Value::as_str)
         != Some("prompt")
     {
-        violations.push(PolicyViolation {
-            source: source.to_string(),
-            message: "security.workspace.trust.untrustedFiles != prompt".to_string(),
-        });
+        violations.push(PolicyViolation::with_details(
+            source,
+            "security.workspace.trust.untrustedFiles",
+            ValidationCode::PolicyViolation,
+            "security.workspace.trust.untrustedFiles != prompt",
+        ));
     }
     if obj.get("telemetry.telemetryLevel").and_then(Value::as_str) != Some("off") {
-        violations.push(PolicyViolation {
-            source: source.to_string(),
-            message: "telemetry.telemetryLevel != off".to_string(),
-        });
+        violations.push(PolicyViolation::with_details(
+            source,
+            "telemetry.telemetryLevel",
+            ValidationCode::PolicyViolation,
+            "telemetry.telemetryLevel != off",
+        ));
     }
     if obj.get("editor.hover.enabled").and_then(Value::as_str) != Some("on") {
-        violations.push(PolicyViolation {
-            source: source.to_string(),
-            message: "editor.hover.enabled != \"on\"".to_string(),
-        });
+        violations.push(PolicyViolation::with_details(
+            source,
+            "editor.hover.enabled",
+            ValidationCode::PolicyViolation,
+            "editor.hover.enabled != \"on\"",
+        ));
     }
     // Enforce any additional compiled-profile-compatible expectations declared in catalog/policy.jsonc.
     if let Some(pol) = policy {
@@ -1992,28 +2086,33 @@ fn check_baseline_invariants(
             if disallowed_in_compiled {
                 continue;
             }
-            if obj.get(key) != Some(&exp.expected) {
-                violations.push(PolicyViolation {
-                    source: source.to_string(),
-                    message: format!("{key} != {}", exp.expected),
-                });
+            if !obj.get(key).is_some_and(|v| exp.expected.matches_json(v)) {
+                violations.push(PolicyViolation::with_details(
+                    source,
+                    key.as_str(),
+                    ValidationCode::PolicyViolation,
+                    format!("{key} != {}", exp.expected),
+                ));
             }
         }
     }
     if obj.contains_key("$schema") || obj.contains_key("@extends") {
-        violations.push(PolicyViolation {
-            source: source.to_string(),
-            message: "contains forbidden $schema or @extends metadata key".to_string(),
-        });
+        violations.push(PolicyViolation::with_code(
+            source,
+            ValidationCode::PolicyViolation,
+            "contains forbidden $schema or @extends metadata key",
+        ));
     }
     if check_no_ux_leak {
         for flat in flatten_setting_paths(obj) {
             let k = &flat.key;
             if ux_keys.iter().any(|u| u == k) {
-                violations.push(PolicyViolation {
-                    source: source.to_string(),
-                    message: format!("exported bundle leaks UX key: {k}"),
-                });
+                violations.push(PolicyViolation::with_details(
+                    source,
+                    k.as_str(),
+                    ValidationCode::PolicyViolation,
+                    format!("exported bundle leaks UX key: {k}"),
+                ));
             }
         }
     }
@@ -2079,21 +2178,6 @@ fn json_type_name(val: &Value) -> &'static str {
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
-    }
-}
-
-fn is_json_integer(val: &Value) -> bool {
-    match val {
-        Value::Number(n) => {
-            if n.is_i64() || n.is_u64() {
-                true
-            } else if let Some(f) = n.as_f64() {
-                f.is_finite() && f.fract() == 0.0
-            } else {
-                false
-            }
-        }
-        _ => false,
     }
 }
 
@@ -2236,9 +2320,9 @@ mod tests {
         assert_eq!(telemetry_hits, 2, "{violations:?}");
     }
 
-    /// The shared validator rejects a query or fragment directly after the host.
+    /// The shared validator rejects a query or fragment directly after the host and redacts userinfo.
     #[test]
-    fn vsix_url_validator_requires_a_path_after_the_host() {
+    fn vsix_url_validator_requires_a_path_after_the_host_and_redacts_userinfo() {
         assert!(check_vsix_url("https://marketplace.visualstudio.com/x?y=1#z", false).is_ok());
         for bad in [
             "https://marketplace.visualstudio.com?evil=1",
@@ -2247,6 +2331,14 @@ mod tests {
         ] {
             assert!(check_vsix_url(bad, false).is_err(), "{bad}");
         }
+        let userinfo_err = check_vsix_url(
+            "https://alice:hunter2-secret@marketplace.visualstudio.com/pkg.vsix",
+            false,
+        )
+        .expect_err("userinfo must be rejected");
+        assert!(userinfo_err.contains("rejected URL with userinfo"));
+        assert!(!userinfo_err.contains("hunter2-secret"));
+        assert!(!userinfo_err.contains("alice"));
     }
 
     #[test]

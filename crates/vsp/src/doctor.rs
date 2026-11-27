@@ -16,7 +16,7 @@ use crate::jsonc::parse_jsonc_value;
 use crate::model::{ExtensionStatus, WorkspaceCatalog};
 use crate::policy::validate_repository;
 use crate::provenance::{load_profile_provenance, ProfileProvenance};
-use crate::schema_loader::LockEntryStatus;
+use crate::schema_loader::{LockEntry, LockEntryStatus, Tier1Lock, Tier2Lock};
 use crate::user_config::{ExtensionTrustTier, UserConfig, UserOverlay, USER_UNLOCKED_LABEL};
 use crate::vscode::{
     find_code_binary, list_installed_extensions, list_storage_profiles, resolve_vscode_store,
@@ -208,20 +208,18 @@ pub fn run_doctor_with_options(
             let mut pending_t1 = 0usize;
             let mut pending_t2 = 0usize;
             for (id, entry) in &lockfile.extensions {
-                match entry.tier {
-                    1 if entry.status == Some(LockEntryStatus::PendingRefresh) => {
+                match entry {
+                    LockEntry::Tier1(Tier1Lock::PendingRefresh { .. }) => {
                         pending_t1 += 1;
                     }
-                    2 if entry.status == Some(LockEntryStatus::PendingRefresh)
-                        || entry.version.as_deref().is_none_or(str::is_empty) =>
-                    {
+                    LockEntry::Tier2(Tier2Lock::PendingRefresh { .. }) => {
                         pending_t2 += 1;
                     }
-                    _ => {}
+                    LockEntry::Tier1(_) | LockEntry::Tier2(_) | LockEntry::Tier3 => {}
                 }
-                if pins_override.is_none() && entry.status == Some(LockEntryStatus::Verified) {
-                    if let Some(ver) = entry.version.as_deref().filter(|v| !v.is_empty()) {
-                        locked_versions.insert(id.to_ascii_lowercase(), ver.to_string());
+                if pins_override.is_none() && entry.status() == Some(LockEntryStatus::Verified) {
+                    if let Some(ver) = entry.version() {
+                        locked_versions.insert(id.to_ascii_lowercase(), ver.as_str().to_string());
                     }
                 }
             }
@@ -412,7 +410,6 @@ pub fn run_doctor_with_options(
                                 }
                                 let expected_pin_ver = catalog
                                     .lookup_pin(&ext.id)
-                                    .filter(|p| !p.version.is_empty())
                                     .map(|p| p.version.as_str())
                                     .or_else(|| {
                                         locked_versions
@@ -756,7 +753,7 @@ fn audit_default_profile_settings(
     if let Some(policy) = &catalog.policy {
         for (key, exp) in &policy.default_profile_expectations {
             if let Some(existing) = expectations.iter_mut().find(|(k, _, _, _)| k == key) {
-                if !exp.reason.is_empty() && existing.1 == exp.expected {
+                if !exp.reason.is_empty() && exp.expected.matches_json(&existing.1) {
                     existing.3 = format!(
                         "application-scope requires {} ({})",
                         exp.expected, exp.reason
@@ -764,17 +761,19 @@ fn audit_default_profile_settings(
                 }
             } else {
                 let reason = if exp.reason.is_empty() {
-                    format!("policy requires {} {}", exp.value_type, exp.expected)
+                    format!("policy requires {} {}", exp.value_type(), exp.expected)
                 } else {
                     format!(
                         "policy requires {} {} ({})",
-                        exp.value_type, exp.expected, exp.reason
+                        exp.value_type(),
+                        exp.expected,
+                        exp.reason
                     )
                 };
                 expectations.push((
                     key.clone(),
-                    exp.expected.clone(),
-                    exp.value_type.clone(),
+                    exp.expected.to_json_value(),
+                    exp.value_type().as_str().to_string(),
                     reason,
                 ));
             }

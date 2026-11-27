@@ -23,8 +23,9 @@ use crate::resolver::{
     compile_workspace_extensions, recursive_object_multiply, resolve_modules,
     resolve_profile_recipe, ResolveRequest, RtkTaskMode, SettingsScope,
 };
-use crate::schema_loader::{LockEntry, LockEntryStatus};
+use crate::schema_loader::{LockEntry, Tier2Lock};
 use crate::sync::PruneMode;
+use crate::types::TargetPlatform;
 use crate::user_config::{ExtensionTrustTier, UserOverlay};
 use crate::vscode::{
     find_code_binary, find_storage_profile_location, list_installed_extensions,
@@ -1281,7 +1282,6 @@ fn diff_profile_extensions(
                 ExtensionStatus::Compromised | ExtensionStatus::Removed => {
                     Some(ExtensionChangeKind::UninstallCompromised)
                 }
-                ExtensionStatus::Unknown(_) => None,
                 ExtensionStatus::Superseded => rec
                     .replaced_by
                     .as_deref()
@@ -1368,9 +1368,7 @@ fn classify_install_lock_status(
         || record.is_some_and(|rec| {
             matches!(
                 rec.status,
-                ExtensionStatus::Compromised
-                    | ExtensionStatus::Removed
-                    | ExtensionStatus::Unknown(_)
+                ExtensionStatus::Compromised | ExtensionStatus::Removed
             )
         });
     if is_tier0_blocked {
@@ -1402,7 +1400,7 @@ fn classify_install_lock_status(
     match &catalog.pins {
         PinsLoadState::Loaded(manifest) => {
             if let Some(pin) = catalog.lookup_pin(ext_id_lc) {
-                if !pin.sha256.is_empty() && !pin.vsix_url.is_empty() {
+                if pin.sha256.is_some() && pin.vsix_url.is_some() {
                     return ("verified", None);
                 }
             }
@@ -1456,8 +1454,8 @@ fn classify_from_lockfile_entry(
         };
     };
 
-    match entry.tier {
-        1 => {
+    match entry {
+        LockEntry::Tier1(_) => {
             if lock_entry_has_verified_host_artifact(entry, host_platform) {
                 ("verified", None)
             } else {
@@ -1469,63 +1467,27 @@ fn classify_from_lockfile_entry(
                 ("pending", refusal)
             }
         }
-        2 => {
-            let pending = entry.status == Some(LockEntryStatus::PendingRefresh);
-            let version = entry.version.as_deref().unwrap_or("");
-            if !pending && !version.is_empty() {
-                if semver::Version::parse(version).is_ok() {
-                    ("version", None)
-                } else {
-                    let refusal = (!allow_unlocked).then(|| {
-                        format!("{ext_id_lc}: Tier 2 version lock is not valid semver: '{version}'")
-                    });
-                    ("pending", refusal)
-                }
-            } else {
-                let refusal = (pin_required && !allow_unlocked).then(|| {
-                    format!(
-                        "{ext_id_lc}: pinRequired=true and Tier 2 version lock is pending_refresh"
-                    )
-                });
-                ("pending", refusal)
-            }
+        LockEntry::Tier2(Tier2Lock::Verified { .. }) => ("version", None),
+        LockEntry::Tier2(Tier2Lock::PendingRefresh { .. }) => {
+            let refusal = (pin_required && !allow_unlocked).then(|| {
+                format!("{ext_id_lc}: pinRequired=true and Tier 2 version lock is pending_refresh")
+            });
+            ("pending", refusal)
         }
-        3 => {
+        LockEntry::Tier3 => {
             let refusal = (pin_required && !allow_unlocked).then(|| {
                 format!("{ext_id_lc}: pinRequired=true and Tier 3 extension has no VSIX pin")
             });
             ("unlocked", refusal)
         }
-        _ => {
-            let refusal = (!allow_unlocked).then(|| {
-                format!(
-                    "{ext_id_lc}: unrecognized lock tier {} in vsp.lock.json",
-                    entry.tier
-                )
-            });
-            ("pending", refusal)
-        }
     }
 }
 
 fn lock_entry_has_verified_host_artifact(entry: &LockEntry, host_platform: &str) -> bool {
-    if entry.status == Some(LockEntryStatus::PendingRefresh) {
-        return false;
-    }
-    let has_target = |key: &str| {
-        entry
-            .targets
-            .get(key)
-            .is_some_and(|t| !t.sha256.is_empty() && !t.vsix_url.is_empty())
-    };
-    if entry.universal == Some(false) {
-        return host_platform != "universal" && has_target(host_platform);
-    }
-    if has_target(host_platform) || has_target("universal") {
-        return true;
-    }
-    entry.sha256.as_deref().is_some_and(|s| !s.is_empty())
-        && entry.vsix_url.as_deref().is_some_and(|u| !u.is_empty())
+    TargetPlatform::parse(host_platform)
+        .ok()
+        .and_then(|tp| entry.host_digest(tp))
+        .is_some()
 }
 
 fn diff_settings_maps(

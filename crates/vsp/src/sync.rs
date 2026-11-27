@@ -548,11 +548,11 @@ fn run_user_default_sync(catalog: &WorkspaceCatalog, opts: &SyncOptions) -> VspR
     if let Some(policy) = &catalog.policy {
         for (key, exp) in &policy.default_profile_expectations {
             if key == "extensions.autoUpdate" {
-                desired_settings.insert(key.clone(), exp.expected.clone());
+                desired_settings.insert(key.clone(), exp.expected.to_json_value());
             } else {
                 desired_settings
                     .entry(key.clone())
-                    .or_insert_with(|| exp.expected.clone());
+                    .or_insert_with(|| exp.expected.to_json_value());
             }
         }
     }
@@ -1329,7 +1329,7 @@ pub fn install_single_extension(
     if let Some(rec) = catalog.extension_record(ext_id) {
         if matches!(
             rec.status,
-            ExtensionStatus::Compromised | ExtensionStatus::Removed | ExtensionStatus::Unknown(_)
+            ExtensionStatus::Compromised | ExtensionStatus::Removed
         ) {
             return Err(VspError::SafetyRefusal(format!(
                 "extension '{ext_id}' has catalog status '{}' and cannot be installed",
@@ -1594,7 +1594,7 @@ pub fn prepare_bundle_import(
                     ));
                     continue;
                 }
-                ExtensionStatus::Active | ExtensionStatus::Unknown(_) => {}
+                ExtensionStatus::Active => {}
             }
         }
         let is_ai_group = catalog.extension_group(&eid).eq_ignore_ascii_case("AI");
@@ -2150,9 +2150,7 @@ fn execute_step3_prune(
         }
         match catalog.extension_record(&lc) {
             Some(rec) => match rec.status {
-                ExtensionStatus::Compromised
-                | ExtensionStatus::Removed
-                | ExtensionStatus::Unknown(_) => {}
+                ExtensionStatus::Compromised | ExtensionStatus::Removed => {}
                 ExtensionStatus::Superseded => {
                     let rep_installed = rec
                         .replaced_by

@@ -355,12 +355,9 @@ pub fn resolve_profile_recipe(
     }
     roots.extend(recipe.modules.iter().map(String::as_str));
 
-    let effective_ux: &str = match ux_override {
-        Some(u) => u.as_str(),
-        None => recipe.ux.as_str(),
-    };
-    if !effective_ux.is_empty() && effective_ux != "default" {
-        roots.push(effective_ux);
+    let effective_ux = ux_override.unwrap_or(recipe.ux);
+    if effective_ux != UxPreset::Default {
+        roots.push(effective_ux.as_str());
     }
 
     // Recipe excludes are already split module IDs; only CLI `--with`/`--without` may carry CSV.

@@ -19,15 +19,14 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use vsp::cst_merge::merge_workspace_extensions_jsonc;
-use vsp::detect::detect_workspace;
 use vsp::exit_codes::ExitCode;
 use vsp::marketplace::{
     ExtensionQueryRequest, ExtensionQueryResponse, ASSET_TYPE_VSIX_PACKAGE, FLAGS_VSIX_VERSIONS,
     MARKETPLACE_ACCEPT_HEADER,
 };
 use vsp::model::{
-    DetectMatchMode, DetectRule, DetectSpec, ModuleDefinition, ModuleExtensions, ModuleKind,
-    ModuleManifest, ModuleSettingsRefs, UxPreset, WorkspaceExtensionsFile,
+    ModuleDefinition, ModuleExtensions, ModuleKind, ModuleManifest, ModuleSettingsRefs,
+    RawDetectSpecDto, UxPreset, WorkspaceExtensionsFile,
 };
 use vsp::resolver::{
     build_dist_with_options, compile_profile_extensions, compile_workspace_extensions,
@@ -40,6 +39,7 @@ use vsp::types::{
     redact_url_userinfo, ExtensionId, MarketplaceVsixUrl, Sha256Hex, TargetPlatform,
     VsixDownloadUrl,
 };
+use vsp::validation::{FieldPath, ValidationAccumulator};
 use vsp::vsix::{
     build_marketplace_http_agent, build_vsix_http_agent, current_lock_platform,
     download_and_cache_vsix_with_agent, fetch_and_verify_vsix_with_agent,
@@ -830,63 +830,35 @@ fn resolver_borrowed_dfs_handles_cycles_conflicts_csv_ext_dedup_and_golden_sha25
 
 #[test]
 fn detect_rejects_unsafe_traversal_and_absolute_rule_paths_with_exit_5() {
-    let tmp = TempDir::new().expect("tmp");
-    let ws = tmp.path().join("ws");
-    fs::create_dir_all(&ws).expect("mkdir ws");
-    fs::write(tmp.path().join("outside-secret.txt"), "secret").expect("write outside");
-
     let unsafe_rules = [
-        DetectRule::File {
-            path: "../outside-secret.txt".to_string(),
-        },
-        DetectRule::File {
-            path: "/etc/hosts".to_string(),
-        },
-        DetectRule::Glob {
-            pattern: "*.txt".to_string(),
-            dir: "..".to_string(),
-            max_depth: 1,
-        },
-        DetectRule::FileAndGrep {
-            paths: vec!["Cargo.toml".to_string()],
-            search_dir: "../escape".to_string(),
-            glob: "*.rs".to_string(),
-            pattern: "fn main".to_string(),
-        },
+        json!({ "type": "file", "path": "../outside-secret.txt" }),
+        json!({ "type": "file", "path": "/etc/hosts" }),
+        json!({ "type": "glob", "pattern": "*.txt", "dir": "..", "max_depth": 1 }),
+        json!({
+            "type": "file_and_grep",
+            "paths": ["Cargo.toml"],
+            "search_dir": "../escape",
+            "glob": "*.rs",
+            "pattern": "fn main"
+        }),
     ];
-    fs::write(ws.join("Cargo.toml"), "[package]\n").expect("write cargo");
 
     for (idx, rule) in unsafe_rules.into_iter().enumerate() {
-        let mut catalog = load_embedded().expect("embedded");
-        catalog.modules.insert(
-            "unsafe-detect-mod".to_string(),
-            ModuleDefinition {
-                manifest: ModuleManifest {
-                    version: 1,
-                    id: "unsafe-detect-mod".to_string(),
-                    kind: ModuleKind::Toolchain,
-                    description: String::new(),
-                    requires: Vec::new(),
-                    default_with: Vec::new(),
-                    conflicts: Vec::new(),
-                    extensions: ModuleExtensions::default(),
-                    settings: ModuleSettingsRefs::default(),
-                    tasks: None,
-                    detect: Some(DetectSpec {
-                        priority: 1,
-                        fallback: false,
-                        match_mode: DetectMatchMode::Any,
-                        supersedes: Vec::new(),
-                        rules: vec![rule],
-                    }),
-                },
-                dir: PathBuf::from("<synthetic>"),
-                workspace_settings: None,
-                profile_settings: None,
-                tasks_doc: None,
-            },
+        let raw: RawDetectSpecDto = serde_json::from_value(json!({
+            "priority": 1,
+            "fallback": false,
+            "match": "any",
+            "supersedes": [],
+            "rules": [rule]
+        }))
+        .expect("raw detect spec deserializes in Phase 1");
+        let mut acc = ValidationAccumulator::new("unsafe-detect-mod");
+        assert!(
+            raw.into_domain(&FieldPath::from_key("detect"), &mut acc)
+                .is_none(),
+            "rule {idx}: unsafe detect path must not produce a DetectSpec"
         );
-        let err = detect_workspace(&catalog, &ws).expect_err("unsafe detect path must fail");
+        let err = acc.finish_vsp().expect_err("unsafe detect path must fail");
         assert_eq!(
             err.exit_code(),
             ExitCode::SafetyRefusal,

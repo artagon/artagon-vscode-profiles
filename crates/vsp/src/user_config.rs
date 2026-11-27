@@ -53,7 +53,9 @@ use serde_with::{serde_as, DefaultOnNull};
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::jsonc::parse_jsonc_value;
-use crate::model::{AiMode, ExtensionStatus, ProfileRecipe, UxPreset, WorkspaceCatalog};
+use crate::model::{
+    AiMode, ExtensionStatus, ProfileRecipe, ScopedOverrides, UxPreset, WorkspaceCatalog,
+};
 use crate::policy::check_autonomy_denylist;
 use crate::provenance::{ensure_no_symlink_components, write_file_atomic};
 use crate::resolver::{
@@ -1583,7 +1585,7 @@ fn build_recipe(
                 true,
                 Vec::new(),
                 Vec::new(),
-                "default".to_string(),
+                UxPreset::Default,
                 Map::new(),
                 Map::new(),
             ),
@@ -1594,7 +1596,7 @@ fn build_recipe(
                         recipe.use_defaults,
                         recipe.modules.clone(),
                         recipe.exclude_modules.clone(),
-                        recipe.ux.clone(),
+                        recipe.ux,
                         ws,
                         prof,
                     )
@@ -1603,7 +1605,7 @@ fn build_recipe(
                         true,
                         vec![base.to_string()],
                         Vec::new(),
-                        "default".to_string(),
+                        UxPreset::Default,
                         Map::new(),
                         Map::new(),
                     )
@@ -1646,12 +1648,10 @@ fn build_recipe(
         }
     }
 
-    let mut overrides = Map::new();
-    overrides.insert("workspace".to_string(), Value::Object(base_ws));
-    overrides.insert(
-        "profile".to_string(),
-        Value::Object(recursive_object_multiply(&base_prof, &profile.overrides)),
-    );
+    let overrides = ScopedOverrides {
+        workspace: base_ws,
+        profile: recursive_object_multiply(&base_prof, &profile.overrides),
+    };
 
     let description = if profile.description.is_empty() {
         match &profile.extends {
@@ -1670,7 +1670,7 @@ fn build_recipe(
         modules,
         exclude_modules,
         ux: base_ux,
-        overrides: Value::Object(overrides),
+        overrides,
     })
 }
 
@@ -1721,9 +1721,7 @@ fn resolve_extra_extensions(
                     );
                     continue;
                 }
-                ExtensionStatus::Compromised
-                | ExtensionStatus::Removed
-                | ExtensionStatus::Unknown(_) => {
+                ExtensionStatus::Compromised | ExtensionStatus::Removed => {
                     acc.push(
                         item_path,
                         ValidationCode::BlockedPublisher,

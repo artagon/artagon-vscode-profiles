@@ -16,9 +16,10 @@ use sha2::{Digest, Sha256};
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::marketplace::{post_extension_query, ExtensionQueryRequest};
-use crate::model::{ExtensionPin, PinsLoadState, WorkspaceCatalog};
+use crate::model::{ExtensionPin, PinVsixUrl, PinsLoadState, WorkspaceCatalog};
 use crate::schema_loader::{
-    embedded_snapshot_files, LockEntryStatus, LockfileManifest, EMBEDDED_ROOT_LABEL,
+    embedded_snapshot_files, parse_lockfile_manifest_bytes, parse_raw_lockfile_bytes, LockEntry,
+    LockEntryStatus, LockfileManifest, RawLockEntryDto, Tier1Lock, Tier2Lock, EMBEDDED_ROOT_LABEL,
 };
 use crate::settings::RuntimeSettings;
 use crate::types::{
@@ -291,9 +292,131 @@ pub fn load_lockfile_strict(catalog: &WorkspaceCatalog) -> VspResult<Option<Lock
 }
 
 fn parse_lockfile_bytes(raw_bytes: &[u8], label: &str) -> VspResult<LockfileManifest> {
-    serde_json::from_slice::<LockfileManifest>(raw_bytes).map_err(|err| {
+    parse_lockfile_manifest_bytes(raw_bytes, label).map_err(|err| {
         VspError::SafetyRefusal(format!("vsix: malformed vsp.lock.json {label}: {err}"))
     })
+}
+
+fn push_domain_lock_entry(
+    entries: &mut BTreeMap<String, LockPinEntry>,
+    ext_id: &str,
+    rec: &LockEntry,
+    host_target: TargetPlatform,
+    pin_required: bool,
+) {
+    let lc = ext_id.to_ascii_lowercase();
+    match rec {
+        LockEntry::Tier1(t1) => {
+            let (version, sha, url, pending) = match t1 {
+                Tier1Lock::VerifiedUniversal {
+                    version, digest, ..
+                } => (
+                    version.as_str().to_string(),
+                    digest.sha256.as_str().to_string(),
+                    digest.vsix_url.as_str().to_string(),
+                    false,
+                ),
+                Tier1Lock::VerifiedPlatform { version, .. } => {
+                    let digest = rec.host_digest(host_target);
+                    (
+                        version.as_str().to_string(),
+                        digest.map_or_else(String::new, |d| d.sha256.as_str().to_string()),
+                        digest.map_or_else(String::new, |d| d.vsix_url.as_str().to_string()),
+                        false,
+                    )
+                }
+                Tier1Lock::PendingRefresh { .. } => {
+                    (String::new(), String::new(), String::new(), true)
+                }
+            };
+            entries.insert(
+                lc.clone(),
+                LockPinEntry {
+                    id: lc,
+                    version,
+                    sha256: sha,
+                    vsix_url: url,
+                    required: true,
+                    tier: Some(1),
+                    status_pending: pending,
+                },
+            );
+        }
+        LockEntry::Tier2(t2) => {
+            let (version, pending) = match t2 {
+                Tier2Lock::Verified { version, .. } => (version.as_str().to_string(), false),
+                Tier2Lock::PendingRefresh { .. } => (String::new(), true),
+            };
+            entries.insert(
+                lc.clone(),
+                LockPinEntry {
+                    id: lc,
+                    version,
+                    sha256: String::new(),
+                    vsix_url: String::new(),
+                    required: pin_required,
+                    tier: Some(2),
+                    status_pending: pending,
+                },
+            );
+        }
+        LockEntry::Tier3 => {}
+    }
+}
+
+fn push_raw_lock_entry(
+    entries: &mut BTreeMap<String, LockPinEntry>,
+    ext_id: &str,
+    rec: &RawLockEntryDto,
+    host_platform: &str,
+    pin_required: bool,
+) {
+    if !matches!(rec.tier, 1 | 2) {
+        return;
+    }
+    let pending = rec.status == Some(LockEntryStatus::PendingRefresh);
+    let native_only = rec.universal == Some(false);
+    let targets = rec.targets.as_ref();
+    let (sha, url) = if pending {
+        ("", "")
+    } else if native_only {
+        // Platform-specific record (`universal: false`): require a matching host-platform
+        // target; never fall back to `"universal"` or flat top-level `sha256`/`vsixUrl`.
+        let target = (host_platform != "universal")
+            .then(|| targets.and_then(|t| t.get(host_platform)))
+            .flatten();
+        (
+            target.map_or("", |t| t.sha256.as_str()),
+            target.map_or("", |t| t.vsix_url.as_str()),
+        )
+    } else {
+        let platform_target = targets
+            .and_then(|t| t.get(host_platform))
+            .or_else(|| targets.and_then(|t| t.get("universal")));
+        (
+            platform_target
+                .map(|t| t.sha256.as_str())
+                .or(rec.sha256.as_deref())
+                .unwrap_or(""),
+            platform_target
+                .map(|t| t.vsix_url.as_str())
+                .or(rec.vsix_url.as_deref())
+                .unwrap_or(""),
+        )
+    };
+    let lc = ext_id.to_ascii_lowercase();
+    entries.insert(
+        lc.clone(),
+        LockPinEntry {
+            id: lc,
+            version: rec.version.clone().unwrap_or_default(),
+            sha256: sha.to_ascii_lowercase(),
+            vsix_url: url.to_string(),
+            required: rec.tier == 1 || pin_required,
+            tier: Some(rec.tier),
+            status_pending: pending,
+        },
+    );
 }
 
 /// Resolves a VSIX lock index combining `vsp.lock.json` and `catalog/extension-pins.json`
@@ -333,65 +456,35 @@ fn load_combined_pin_index_with_settings(
                 path.display()
             );
         }
+    } else if !catalog_is_embedded(catalog) && catalog.root.join("vsp.lock.json").is_file() {
+        let lock_path = catalog.root.join("vsp.lock.json");
+        let bytes = fs::read(&lock_path).map_err(|err| {
+            VspError::SafetyRefusal(format!(
+                "vsix: unreadable vsp.lock.json {}: {err}",
+                lock_path.display()
+            ))
+        })?;
+        let raw_doc =
+            parse_raw_lockfile_bytes(&bytes, &lock_path.display().to_string()).map_err(|err| {
+                VspError::SafetyRefusal(format!(
+                    "vsix: malformed vsp.lock.json {}: {err}",
+                    lock_path.display()
+                ))
+            })?;
+        if raw_doc.pin_required {
+            pin_required = true;
+        }
+        let host_platform = current_lock_platform();
+        for (k, raw_rec) in &raw_doc.extensions {
+            push_raw_lock_entry(&mut entries, k, raw_rec, host_platform, pin_required);
+        }
     } else if let Some(lock_doc) = load_lockfile_strict(catalog)? {
         if lock_doc.pin_required {
             pin_required = true;
         }
-        let host_platform = current_lock_platform();
-        // Tier 1 and Tier 2 records always stay in the index, also when they are
-        // `pending_refresh` or have no digest for this platform. Such a record has an empty
-        // digest, and `resolve_and_verify_batch` fails closed on it for Tier 1 (or warns and
-        // records provenance for Tier 2).
+        let host_target = TargetPlatform::current();
         for (k, rec) in &lock_doc.extensions {
-            let tier = Some(rec.tier);
-            let pending = rec.status == Some(LockEntryStatus::PendingRefresh);
-            let native_only = rec.universal == Some(false);
-            let (sha, url) = if pending {
-                ("", "")
-            } else if native_only {
-                // Platform-specific record (`universal: false`): require a matching
-                // host-platform target; never fall back to `"universal"` or flat
-                // top-level `sha256`/`vsixUrl`.
-                let target = (host_platform != "universal")
-                    .then(|| rec.targets.get(host_platform))
-                    .flatten();
-                (
-                    target.map_or("", |t| t.sha256.as_str()),
-                    target.map_or("", |t| t.vsix_url.as_str()),
-                )
-            } else {
-                let platform_target = rec
-                    .targets
-                    .get(host_platform)
-                    .or_else(|| rec.targets.get("universal"));
-                (
-                    platform_target
-                        .map(|t| t.sha256.as_str())
-                        .or(rec.sha256.as_deref())
-                        .unwrap_or(""),
-                    platform_target
-                        .map(|t| t.vsix_url.as_str())
-                        .or(rec.vsix_url.as_deref())
-                        .unwrap_or(""),
-                )
-            };
-            let keep = matches!(rec.tier, 1 | 2);
-            if !keep {
-                continue;
-            }
-            let lc = k.to_ascii_lowercase();
-            entries.insert(
-                lc.clone(),
-                LockPinEntry {
-                    id: lc,
-                    version: rec.version.clone().unwrap_or_default(),
-                    sha256: sha.to_ascii_lowercase(),
-                    vsix_url: url.to_string(),
-                    required: rec.tier == 1 || pin_required,
-                    tier,
-                    status_pending: pending,
-                },
-            );
+            push_domain_lock_entry(&mut entries, k, rec, host_target, pin_required);
         }
     }
 
@@ -405,9 +498,9 @@ fn load_combined_pin_index_with_settings(
                 let lc = k.to_ascii_lowercase();
                 entries.entry(lc.clone()).or_insert_with(|| LockPinEntry {
                     id: lc,
-                    version: pin.version.clone(),
-                    sha256: pin.sha256.to_ascii_lowercase(),
-                    vsix_url: pin.vsix_url.clone(),
+                    version: pin.version.as_str().to_string(),
+                    sha256: pin.sha256_str().to_string(),
+                    vsix_url: pin.vsix_url_str().to_string(),
                     required: manifest.pin_required,
                     tier: None,
                     status_pending: false,
@@ -1371,11 +1464,17 @@ pub fn query_marketplace_universal_pin_with_agent(
             continue;
         }
         if let Some(vsix_url) = ver.vsix_url {
-            validate_vsix_url(&vsix_url, allow_test)?;
+            let pin_url = PinVsixUrl::parse(&vsix_url, allow_test)
+                .map_err(|err| VspError::SafetyRefusal(format!("vsix: {err}")))?;
+            let version = SemverVersion::parse(&ver.version).map_err(|err| {
+                VspError::IncompleteObservation(format!(
+                    "Marketplace returned invalid semver for '{ext_id}': {err}"
+                ))
+            })?;
             return Ok(ExtensionPin {
-                sha256: String::new(),
-                version: ver.version,
-                vsix_url,
+                sha256: None,
+                version,
+                vsix_url: Some(pin_url),
                 verified_at: None,
             });
         }
