@@ -563,7 +563,7 @@ EOF
   [[ -f "${lock2}/sentinel" ]]
   rmdir "${lock2}.reclaim"
 
-  # 3. Broken ps prevents false-dead reclamation.
+  # 3. Broken ps (non-zero exit OR exit 0 with empty output missing $$) prevents false-dead reclamation.
   bad_ps_bin="${TEST_TMP}/bad-ps-bin"
   mkdir -p "${bad_ps_bin}"
   cat > "${bad_ps_bin}/ps" <<'EOF'
@@ -572,6 +572,17 @@ exit 1
 EOF
   chmod 0755 "${bad_ps_bin}/ps"
   PATH="${bad_ps_bin}:${PATH}" run --separate-stderr "${BASH}" -c "source '${LIB_DIR}/common.sh'; acquire_lock '${lock2}' 0 --break-stale-lock"
+  [[ "${status}" -ne 0 ]]
+  [[ -f "${lock2}/sentinel" ]]
+
+  empty_ps_bin="${TEST_TMP}/empty-ps-bin"
+  mkdir -p "${empty_ps_bin}"
+  cat > "${empty_ps_bin}/ps" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  chmod 0755 "${empty_ps_bin}/ps"
+  PATH="${empty_ps_bin}:${PATH}" run --separate-stderr "${BASH}" -c "source '${LIB_DIR}/common.sh'; acquire_lock '${lock2}' 0 --break-stale-lock"
   [[ "${status}" -ne 0 ]]
   [[ -f "${lock2}/sentinel" ]]
 
@@ -617,9 +628,14 @@ EOF
   [[ "${worker_rc}" -eq 0 ]]
   if [[ -s "${err_log}" ]]; then
     cat "${err_log}" >&2
+    printf -- '--- events_log ---\n' >&2
+    cat "${events_log}" >&2
+    printf -- '--- TEST_TMP ---\n' >&2
+    ls -la "${TEST_TMP}" >&2
     false
   fi
   [[ ! -d "${lock3}" && ! -d "${lock3}.reclaim" ]]
+  [[ -z "$(find "${TEST_TMP}" -maxdepth 1 \( -name 'lock-contested.lock.reap.*' -o -name 'lock-contested.lock.release.*' \) -print)" ]]
 
   # Verify all 4 workers completed and max concurrency was strictly 1.
   awk '
