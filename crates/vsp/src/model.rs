@@ -1,12 +1,23 @@
 //! Typed domain model for `vsp` catalogs, capability/toolchain/UX modules,
-//! profile recipes, extensions, setting scopes, and legacy aliases.
+//! profile recipes, extensions, setting scopes, detection rules, and legacy aliases.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
+use garde::Validate;
+use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use serde_with::{serde_as, DefaultOnNull};
+
+use crate::types::{
+    MarketplaceVsixUrl, Rfc3339Timestamp, SafeRelPath, SemverVersion, Sha256Hex, TypeError,
+    TypeErrorKind, VsixDownloadUrl,
+};
+use crate::validation::{ErrorClass, FieldPath, ValidationAccumulator, ValidationCode};
 
 /// Authoritative extension group display/install order matching `install-extensions.sh`.
 pub const GROUP_ORDER: &[&str] = &[
@@ -107,7 +118,7 @@ pub const LEGACY_BUNDLE_ALIASES: &[(&str, &str)] = &[
 ];
 
 /// Supported UX preset identifiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum UxPreset {
     /// Crisp preset tuned for 1x external QHD displays.
@@ -128,6 +139,31 @@ impl UxPreset {
             Self::Default => "default",
         }
     }
+
+    /// Parses a UX preset string (`"crisp"`, `"retina"`, or `"default"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError`] if `raw` is not one of the 3 supported UX presets.
+    pub fn parse(raw: &str) -> Result<Self, TypeError> {
+        match raw {
+            "crisp" => Ok(Self::Crisp),
+            "retina" => Ok(Self::Retina),
+            "default" => Ok(Self::Default),
+            _ => Err(TypeError::new(
+                TypeErrorKind::InvalidPackId,
+                format!("unsupported UX preset '{raw}' (expected crisp, retina, or default)"),
+            )),
+        }
+    }
+}
+
+impl FromStr for UxPreset {
+    type Err = TypeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
 }
 
 impl fmt::Display for UxPreset {
@@ -137,7 +173,7 @@ impl fmt::Display for UxPreset {
 }
 
 /// Supported AI composition modes for `--ai`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AiMode {
     /// Full default AI suite (`ai-agents`: Antigravity, Claude Code, Codex, Copilot Chat).
@@ -206,25 +242,25 @@ pub fn is_valid_module_id(id: &str) -> bool {
     bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Complete offline catalog loaded from the legacy repository layout
+/// Complete offline catalog loaded from the v2.2 consolidated layout or legacy repository layout
 /// (`catalog/`, `modules/`, and `profiles/`).
 #[derive(Debug, Clone)]
 pub struct WorkspaceCatalog {
     /// Canonical root directory from which the catalog was loaded.
     pub root: PathBuf,
-    /// Default capabilities and UX preset (`catalog/defaults.json`).
+    /// Default capabilities and UX preset (`catalog/defaults.json` or `catalog/extensions.jsonc`).
     pub defaults: DefaultsManifest,
-    /// Extension lifecycle registry (`catalog/extensions.json`).
+    /// Extension lifecycle registry (`catalog/extensions.json` or `catalog/extensions.jsonc`).
     pub extensions: ExtensionCatalog,
-    /// Publisher allowlist (`catalog/publishers.json`).
+    /// Publisher allowlist (`catalog/publishers.json` or derived from `catalog/extensions.jsonc`).
     pub publishers: PublishersManifest,
-    /// VSIX SHA-256 pin manifest load state (`catalog/extension-pins.json`).
+    /// VSIX SHA-256 pin manifest load state (`catalog/extension-pins.json` or mapped from `vsp.lock.json`).
     pub pins: PinsLoadState,
-    /// VS Code setting scope and schema registry (`catalog/setting-scopes.json`).
+    /// VS Code setting scope and schema registry (`catalog/setting-scopes.json` or mapped from `catalog/policy.jsonc`).
     pub setting_scopes: Option<SettingScopesManifest>,
-    /// All discovered modules indexed by module ID (`modules/{capabilities,toolchains,ux}/`).
+    /// All discovered modules indexed by module ID (`packs/` or `modules/{capabilities,toolchains,ux}/`).
     pub modules: BTreeMap<String, ModuleDefinition>,
-    /// All discovered canonical profile recipes indexed by profile name (`profiles/`).
+    /// All discovered canonical profile recipes indexed by profile name (`presets.jsonc` or `profiles/`).
     pub profiles: BTreeMap<String, ProfileRecipe>,
     /// Legacy aliases declared in `presets.jsonc` (`alias -> (canonical preset, UX preset)`).
     /// Empty for the legacy repository layout, which uses the built-in alias table only.
@@ -284,24 +320,24 @@ pub fn derive_blocked_publishers(
         .filter(|name| !name.is_empty())
         .collect()
     };
-    let with_status = |wanted: &ExtensionStatus| -> BTreeSet<String> {
+    let with_status = |wanted: ExtensionStatus| -> BTreeSet<String> {
         extensions
             .extensions
             .iter()
-            .filter(|(_, rec)| rec.status == *wanted)
+            .filter(|(_, rec)| rec.status == wanted)
             .flat_map(|(ext_id, rec)| publishers_of(ext_id, rec))
             .collect()
     };
 
-    let active = with_status(&ExtensionStatus::Active);
+    let active = with_status(ExtensionStatus::Active);
     let mut blocked: BTreeSet<String> = explicit
         .iter()
         .map(|name| name.trim().to_ascii_lowercase())
         .filter(|name| !name.is_empty())
         .collect();
-    blocked.extend(with_status(&ExtensionStatus::Compromised));
+    blocked.extend(with_status(ExtensionStatus::Compromised));
     blocked.extend(
-        with_status(&ExtensionStatus::Removed)
+        with_status(ExtensionStatus::Removed)
             .into_iter()
             .filter(|name| !active.contains(name)),
     );
@@ -422,11 +458,8 @@ impl WorkspaceCatalog {
             use_defaults: base.is_none_or(|b| b.use_defaults),
             modules,
             exclude_modules: base.map(|b| b.exclude_modules.clone()).unwrap_or_default(),
-            ux: base.map_or_else(|| "default".to_string(), |b| b.ux.clone()),
-            overrides: base.map_or_else(
-                || serde_json::json!({ "workspace": {}, "profile": {} }),
-                |b| b.overrides.clone(),
-            ),
+            ux: base.map_or(UxPreset::Default, |b| b.ux),
+            overrides: base.map_or_else(ScopedOverrides::default, |b| b.overrides.clone()),
         })
     }
 
@@ -504,30 +537,40 @@ pub enum PinsLoadState {
     },
 }
 
-/// Parsed `catalog/defaults.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Parsed `catalog/defaults.json` (or `defaults` block inside `catalog/extensions.jsonc`).
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultsManifest {
     /// Manifest format version.
     #[serde(default = "default_version")]
+    #[garde(skip)]
     pub version: u32,
     /// Ordered default capability module IDs included when `useDefaults` is true.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub capabilities: Vec<String>,
-    /// Default UX preset name (e.g. `"crisp"`).
-    #[serde(default = "default_ux_name")]
-    pub ux: String,
+    /// Default UX preset (`crisp`, `retina`, or `default`).
+    #[serde(default = "default_ux_preset")]
+    #[garde(skip)]
+    pub ux: UxPreset,
 }
 
 fn default_version() -> u32 {
     1
 }
 
-fn default_ux_name() -> String {
-    "crisp".to_string()
+const fn default_ux_preset() -> UxPreset {
+    UxPreset::Crisp
 }
 
-/// Lifecycle status of an extension in `catalog/extensions.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Lifecycle status of an extension in `catalog/extensions.json` or `catalog/extensions.jsonc`.
+///
+/// Unrecognized status strings are rejected fail-closed at raw DTO deserialization.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ExtensionStatus {
     /// Actively referenced by one or more modules.
@@ -540,58 +583,107 @@ pub enum ExtensionStatus {
     Compromised,
     /// Retired/unmaintained extension no longer included in default profiles.
     Retired,
-    /// Unrecognized status captured for strict validation reporting.
-    #[serde(untagged)]
-    Unknown(String),
 }
 
 impl ExtensionStatus {
-    /// Returns the string label of this status.
+    /// Returns the canonical lowercase string label of this status.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
             Self::Superseded => "superseded",
             Self::Removed => "removed",
             Self::Compromised => "compromised",
             Self::Retired => "retired",
-            Self::Unknown(s) => s.as_str(),
         }
-    }
-
-    /// Returns true if this status is one of the 5 recognized lifecycle states.
-    #[must_use]
-    pub const fn is_valid(&self) -> bool {
-        !matches!(self, Self::Unknown(_))
     }
 }
 
-/// Individual extension entry in `catalog/extensions.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl fmt::Display for ExtensionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Discriminated lifecycle view of an [`ExtensionRecord`], pairing [`Self::Superseded`]
+/// directly with its optional replacement extension ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ExtensionLifecycle {
+    /// Actively referenced by one or more packs/modules.
+    Active,
+    /// Replaced by a newer active extension (`replacedBy`).
+    Superseded {
+        /// Replacement extension ID declared by `replacedBy` (non-empty when present).
+        #[serde(rename = "replacedBy", skip_serializing_if = "Option::is_none")]
+        replaced_by: Option<String>,
+    },
+    /// Removed from the Marketplace (e.g., HTTP 404).
+    Removed,
+    /// Security-compromised extension requiring unconditional Step 0 uninstall.
+    Compromised,
+    /// Retired/unmaintained extension no longer included in default profiles.
+    Retired,
+}
+
+/// Individual extension entry in `catalog/extensions.json` or `catalog/extensions.jsonc`.
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ExtensionRecord {
     /// Expected lowercase publisher prefix matching the segment before `.`.
+    #[garde(length(min = 1))]
     pub publisher: String,
     /// Logical extension group (must appear in [`GROUP_ORDER`] when active).
     #[serde(default = "default_group")]
+    #[garde(skip)]
     pub group: String,
     /// Lifecycle status.
+    #[garde(skip)]
     pub status: ExtensionStatus,
     /// Whether the extension ships a universal platform-independent VSIX.
     #[serde(default)]
+    #[garde(skip)]
     pub universal: bool,
     /// Active replacement ID when `status == superseded`.
     #[serde(default)]
+    #[garde(skip)]
     pub replaced_by: Option<String>,
     /// Child extensions installed as part of an extension pack.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub pack_members: Vec<String>,
     /// Theme labels contributed by theme extensions.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub theme_labels: Vec<String>,
     /// Optional human-readable maintainer notes.
     #[serde(default)]
+    #[garde(skip)]
     pub notes: Option<String>,
+}
+
+impl ExtensionRecord {
+    /// Returns the discriminated [`ExtensionLifecycle`] pairing `Superseded` with its
+    /// non-empty `replaced_by` target.
+    #[must_use]
+    pub fn lifecycle(&self) -> ExtensionLifecycle {
+        match self.status {
+            ExtensionStatus::Active => ExtensionLifecycle::Active,
+            ExtensionStatus::Superseded => ExtensionLifecycle::Superseded {
+                replaced_by: self
+                    .replaced_by
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            },
+            ExtensionStatus::Removed => ExtensionLifecycle::Removed,
+            ExtensionStatus::Compromised => ExtensionLifecycle::Compromised,
+            ExtensionStatus::Retired => ExtensionLifecycle::Retired,
+        }
+    }
 }
 
 fn default_group() -> String {
@@ -599,114 +691,458 @@ fn default_group() -> String {
 }
 
 /// Parsed `catalog/extensions.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ExtensionCatalog {
     /// Manifest format version.
     #[serde(default = "default_version")]
+    #[garde(skip)]
     pub version: u32,
     /// Map from extension ID to its lifecycle metadata.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
     pub extensions: BTreeMap<String, ExtensionRecord>,
 }
 
 /// Parsed `catalog/publishers.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PublishersManifest {
     /// Manifest format version.
     #[serde(default = "default_version")]
+    #[garde(skip)]
     pub version: u32,
     /// Sorted unique lowercase allowlisted publishers.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub publishers: Vec<String>,
 }
 
-/// Individual VSIX SHA-256 pin record in `catalog/extension-pins.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Validated VSIX download URL stored in an [`ExtensionPin`].
+///
+/// Production pins from `catalog/extension-pins.json` and `vsp.lock.json` always hold
+/// [`Self::Marketplace`]. Offline test fixtures under `ARTAGON_VSCODE_ALLOW_TEST_PIN_URL=1`
+/// may hold [`Self::Test`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PinVsixUrl {
+    /// Official Visual Studio Marketplace HTTPS VSIX download URL.
+    Marketplace(MarketplaceVsixUrl),
+    /// Offline test-only loopback `http://` or hostless `file://` download URL.
+    Test(VsixDownloadUrl),
+}
+
+impl PinVsixUrl {
+    /// Parses a VSIX pin URL, preferring [`Self::Marketplace`] and accepting [`Self::Test`]
+    /// only when `allow_test_urls` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError`] (`exit 5`) when the URL fails Marketplace / test URL policy.
+    pub fn parse(raw: &str, allow_test_urls: bool) -> Result<Self, TypeError> {
+        match MarketplaceVsixUrl::parse(raw) {
+            Ok(mp) => Ok(Self::Marketplace(mp)),
+            Err(_) if allow_test_urls => VsixDownloadUrl::parse(raw, true).map(Self::Test),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns the original validated URL string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Marketplace(u) => u.as_str(),
+            Self::Test(u) => u.as_str(),
+        }
+    }
+
+    /// Returns `true` when this URL is an official HTTPS Marketplace URL.
+    #[must_use]
+    pub const fn is_marketplace(&self) -> bool {
+        matches!(self, Self::Marketplace(_))
+    }
+
+    /// Returns the inner [`MarketplaceVsixUrl`] when this is [`Self::Marketplace`].
+    #[must_use]
+    pub const fn as_marketplace(&self) -> Option<&MarketplaceVsixUrl> {
+        match self {
+            Self::Marketplace(u) => Some(u),
+            Self::Test(_) => None,
+        }
+    }
+}
+
+impl From<MarketplaceVsixUrl> for PinVsixUrl {
+    fn from(url: MarketplaceVsixUrl) -> Self {
+        Self::Marketplace(url)
+    }
+}
+
+impl fmt::Display for PinVsixUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for PinVsixUrl {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Serialize for PinVsixUrl {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+fn serialize_opt_sha256_or_empty<S: serde::Serializer>(
+    val: &Option<Sha256Hex>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(val.as_ref().map_or("", Sha256Hex::as_str))
+}
+
+fn serialize_opt_pin_url_or_empty<S: serde::Serializer>(
+    val: &Option<PinVsixUrl>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(val.as_ref().map_or("", PinVsixUrl::as_str))
+}
+
+/// Individual VSIX SHA-256 pin record in `catalog/extension-pins.json` (or mapped from
+/// verified universal Tier 1 entries in `vsp.lock.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExtensionPin {
-    /// Expected lowercase 64-hex SHA-256 digest of the VSIX archive.
-    #[serde(default)]
-    pub sha256: String,
-    /// Pinned extension version string.
-    #[serde(default)]
-    pub version: String,
-    /// Official Marketplace HTTPS VSIX download URL.
-    #[serde(default)]
-    pub vsix_url: String,
-    /// Optional RFC 3339 verification timestamp.
-    #[serde(default)]
-    pub verified_at: Option<String>,
+    /// Validated lowercase 64-hex SHA-256 digest of the VSIX archive (`None` only for unhashed
+    /// placeholder entries prior to `vsp dev pins --refresh`).
+    #[serde(serialize_with = "serialize_opt_sha256_or_empty")]
+    pub sha256: Option<Sha256Hex>,
+    /// Validated non-empty pinned extension semver version.
+    pub version: SemverVersion,
+    /// Validated VSIX download URL ([`PinVsixUrl::Marketplace`] in production catalogs;
+    /// `None` only for unrefreshed placeholder entries).
+    #[serde(serialize_with = "serialize_opt_pin_url_or_empty")]
+    pub vsix_url: Option<PinVsixUrl>,
+    /// Optional validated RFC 3339 verification timestamp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<Rfc3339Timestamp>,
+}
+
+impl ExtensionPin {
+    /// Returns the lowercase 64-hex SHA-256 digest string, or `""` when unhashed.
+    #[must_use]
+    pub fn sha256_str(&self) -> &str {
+        self.sha256.as_ref().map_or("", Sha256Hex::as_str)
+    }
+
+    /// Returns the VSIX download URL string, or `""` when unset.
+    #[must_use]
+    pub fn vsix_url_str(&self) -> &str {
+        self.vsix_url.as_ref().map_or("", PinVsixUrl::as_str)
+    }
 }
 
 /// Parsed `catalog/extension-pins.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionPinsManifest {
     /// Manifest format version.
-    #[serde(default = "default_version")]
     pub version: u32,
     /// Optional explanatory note.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Whether unpinned installs must fail closed.
-    #[serde(default)]
     pub pin_required: bool,
     /// Pinned extension records indexed by lowercase extension ID.
-    #[serde(default)]
     pub pins: BTreeMap<String, ExtensionPin>,
 }
 
-/// Individual setting specification in `catalog/setting-scopes.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Supported JSON value type declared in [`SettingScopeSpec`] and [`TypedJsonValue`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum JsonValueType {
+    /// JSON string (`"string"`).
+    String,
+    /// JSON boolean (`"boolean"`).
+    Boolean,
+    /// JSON integer number (`"integer"`).
+    Integer,
+    /// JSON number (`"number"`).
+    Number,
+    /// JSON object (`"object"`).
+    Object,
+    /// JSON array (`"array"`).
+    Array,
+}
+
+impl JsonValueType {
+    /// Returns the canonical lowercase JSON type name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Boolean => "boolean",
+            Self::Integer => "integer",
+            Self::Number => "number",
+            Self::Object => "object",
+            Self::Array => "array",
+        }
+    }
+
+    /// Returns `true` if `value` conforms to this JSON value type.
+    #[must_use]
+    pub fn matches_value(self, value: &Value) -> bool {
+        match self {
+            Self::String => value.is_string(),
+            Self::Boolean => value.is_boolean(),
+            Self::Integer => is_json_integer_value(value),
+            Self::Number => value.is_number(),
+            Self::Object => value.is_object(),
+            Self::Array => value.is_array(),
+        }
+    }
+}
+
+impl fmt::Display for JsonValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Returns `true` when `val` is a JSON number representing a finite integer.
+#[must_use]
+pub fn is_json_integer_value(val: &Value) -> bool {
+    match val {
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                true
+            } else if let Some(f) = n.as_f64() {
+                f.is_finite() && f.fract() == 0.0
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Strictly typed JSON value pairing a concrete value with its [`JsonValueType`] so
+/// type/value mismatches are unrepresentable by construction.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TypedJsonValue {
+    /// JSON string (`type == "string"`).
+    String(String),
+    /// JSON boolean (`type == "boolean"`).
+    Boolean(bool),
+    /// JSON integer (`type == "integer"`).
+    Integer(i64),
+    /// JSON floating-point number (`type == "number"`).
+    Number(f64),
+    /// JSON array (`type == "array"`).
+    Array(Vec<Value>),
+    /// JSON object (`type == "object"`).
+    Object(Map<String, Value>),
+}
+
+impl TypedJsonValue {
+    /// Validates and constructs a [`TypedJsonValue`] from an explicit `(value_type, value)` pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable mismatch description if `value` does not match `value_type`.
+    pub fn from_type_and_value(value_type: JsonValueType, value: Value) -> Result<Self, String> {
+        match (value_type, value) {
+            (JsonValueType::String, Value::String(s)) => Ok(Self::String(s)),
+            (JsonValueType::Boolean, Value::Bool(b)) => Ok(Self::Boolean(b)),
+            (JsonValueType::Integer, Value::Number(n)) => {
+                if let Some(i) = n.as_i64() {
+                    Ok(Self::Integer(i))
+                } else {
+                    Err(format!(
+                        "expected value {n} does not match declared type 'integer'"
+                    ))
+                }
+            }
+            (JsonValueType::Number, Value::Number(n)) => n
+                .as_f64()
+                .map(Self::Number)
+                .ok_or_else(|| format!("expected value {n} is not a finite 'number'")),
+            (JsonValueType::Array, Value::Array(items)) => Ok(Self::Array(items)),
+            (JsonValueType::Object, Value::Object(map)) => Ok(Self::Object(map)),
+            (expected_ty, other) => Err(format!(
+                "expected value {other} does not match declared type '{expected_ty}'"
+            )),
+        }
+    }
+
+    /// Returns the [`JsonValueType`] of this value.
+    #[must_use]
+    pub const fn value_type(&self) -> JsonValueType {
+        match self {
+            Self::String(_) => JsonValueType::String,
+            Self::Boolean(_) => JsonValueType::Boolean,
+            Self::Integer(_) => JsonValueType::Integer,
+            Self::Number(_) => JsonValueType::Number,
+            Self::Array(_) => JsonValueType::Array,
+            Self::Object(_) => JsonValueType::Object,
+        }
+    }
+
+    /// Converts this typed value back into a [`serde_json::Value`].
+    #[must_use]
+    pub fn to_json_value(&self) -> Value {
+        match self {
+            Self::String(s) => Value::String(s.clone()),
+            Self::Boolean(b) => Value::Bool(*b),
+            Self::Integer(i) => Value::Number((*i).into()),
+            Self::Number(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
+            Self::Array(a) => Value::Array(a.clone()),
+            Self::Object(o) => Value::Object(o.clone()),
+        }
+    }
+
+    /// Returns `true` when `actual` equals this typed value.
+    #[must_use]
+    pub fn matches_json(&self, actual: &Value) -> bool {
+        match (self, actual) {
+            (Self::String(a), Value::String(b)) => a == b,
+            (Self::Boolean(a), Value::Bool(b)) => a == b,
+            (Self::Integer(a), Value::Number(b)) => b.as_i64() == Some(*a),
+            (Self::Number(a), Value::Number(b)) => b.as_f64() == Some(*a),
+            (Self::Array(a), Value::Array(b)) => a == b,
+            (Self::Object(a), Value::Object(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for TypedJsonValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_json_value())
+    }
+}
+
+/// VS Code configuration scope declared in `catalog/policy.jsonc` / `catalog/setting-scopes.json`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SettingScope {
+    /// Workspace-shareable setting (`.vscode/settings.json`).
+    Workspace,
+    /// User/profile-level setting (`User/settings.json` or profile `settings.json`).
+    Profile,
+    /// Machine-local setting forbidden in shared workspace fragments.
+    Machine,
+    /// Application-wide setting applied to VS Code's Default profile.
+    Application,
+}
+
+impl SettingScope {
+    /// Returns the canonical lowercase scope label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Profile => "profile",
+            Self::Machine => "machine",
+            Self::Application => "application",
+        }
+    }
+}
+
+impl fmt::Display for SettingScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Advisory effective configuration target declared on application-scoped [`SettingScopeSpec`]s.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum EffectiveTarget {
+    /// Setting takes effect only in VS Code's built-in Default profile (`"default-profile"`).
+    DefaultProfile,
+}
+
+impl EffectiveTarget {
+    /// Returns the canonical kebab-case effective target label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefaultProfile => "default-profile",
+        }
+    }
+}
+
+impl fmt::Display for EffectiveTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Individual setting specification in `catalog/policy.jsonc` (`scopes`) or `catalog/setting-scopes.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SettingScopeSpec {
     /// Expected JSON value type (`string`, `boolean`, `integer`, `number`, `object`, `array`).
     #[serde(rename = "type")]
-    pub value_type: String,
+    #[garde(skip)]
+    pub value_type: JsonValueType,
     /// VS Code setting scope (`workspace`, `profile`, `machine`, `application`).
-    pub scope: String,
+    #[garde(skip)]
+    pub scope: SettingScope,
     /// Optional allowed string enum values.
     #[serde(rename = "enum", default)]
+    #[garde(skip)]
     pub allowed_enum: Option<Vec<String>>,
     /// Whether boolean values are also accepted for string-typed settings.
     #[serde(default)]
+    #[garde(skip)]
     pub allow_boolean: bool,
-    /// Optional object value type constraint (e.g. `"integer"`).
+    /// Optional object value type constraint (e.g. [`JsonValueType::Integer`]).
     #[serde(rename = "valueType", default)]
-    pub nested_value_type: Option<String>,
+    #[garde(skip)]
+    pub nested_value_type: Option<JsonValueType>,
     /// Whether application-scoped keys are permitted in compiled profile fragments.
     #[serde(default)]
+    #[garde(skip)]
     pub allow_in_compiled_profile: Option<bool>,
-    /// Optional advisory effective target (e.g. `"default-profile"`).
+    /// Optional advisory effective target ([`EffectiveTarget::DefaultProfile`]).
     #[serde(default)]
-    pub effective_target: Option<String>,
+    #[garde(skip)]
+    pub effective_target: Option<EffectiveTarget>,
 }
 
-/// Parsed `catalog/setting-scopes.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Parsed `catalog/setting-scopes.json` (or compatibility projection from `catalog/policy.jsonc`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingScopesManifest {
     /// Manifest format version.
-    #[serde(default = "default_version")]
     pub version: u32,
-    /// Target VS Code baseline version string.
-    #[serde(default)]
-    pub vscode_version: String,
+    /// Target VS Code baseline semantic version.
+    pub vscode_version: SemverVersion,
     /// Deprecated or removed VS Code setting keys forbidden across all fragments.
-    #[serde(default)]
     pub forbidden_keys: Vec<String>,
     /// Regex patterns for denied autonomy keys.
-    #[serde(default)]
     pub autonomy_deny_patterns: Vec<String>,
     /// Keys forbidden anywhere in configuration regardless of value.
-    #[serde(default)]
     pub autonomy_deny_presence: Vec<String>,
     /// Setting scope and type rules indexed by key name.
-    #[serde(default)]
     pub settings: BTreeMap<String, SettingScopeSpec>,
 }
 
-/// Category of a composable module under `modules/`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Category of a composable module under `packs/` or `modules/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ModuleKind {
     /// Cross-cutting developer capability (`modules/capabilities/`).
@@ -745,33 +1181,44 @@ impl fmt::Display for ModuleKind {
     }
 }
 
-/// Extensions declared by a `module.json` manifest.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Extensions declared by a pack or `module.json` manifest.
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ModuleExtensions {
     /// Team-shareable workspace recommendation IDs.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub workspace: Vec<String>,
     /// Profile-scoped extension IDs.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub profile: Vec<String>,
     /// Unwanted/superseded extension IDs suppressed in workspace recommendations.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub unwanted: Vec<String>,
 }
 
 /// Relative settings fragment references declared in `module.json`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ModuleSettingsRefs {
     /// Relative path to workspace settings fragment (e.g. `settings.workspace.jsonc`).
     #[serde(default)]
+    #[garde(skip)]
     pub workspace: Option<String>,
     /// Relative path to profile settings fragment (e.g. `settings.profile.jsonc`).
     #[serde(default)]
+    #[garde(skip)]
     pub profile: Option<String>,
 }
 
 /// Rule combination mode for module auto-detection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DetectMatchMode {
     /// Module matches when any rule succeeds.
@@ -781,57 +1228,126 @@ pub enum DetectMatchMode {
     All,
 }
 
-/// Individual data-driven detection rule inside `module.json`'s `detect.rules[]`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Validated workspace-relative search directory for [`DetectRule::Glob`] and
+/// [`DetectRule::FileAndGrep`].
+///
+/// Represents either the workspace root (`"."`) or a validated traversal-free [`SafeRelPath`]
+/// subdirectory (for example `".github/workflows"` or `"src/main/java"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum DetectSearchDir {
+    /// Search from the workspace root (`"."`).
+    #[default]
+    WorkspaceRoot,
+    /// Search from a validated relative subdirectory inside the workspace root.
+    Subdir(SafeRelPath),
+}
+
+impl DetectSearchDir {
+    /// Parses a search directory string (`"."` -> [`Self::WorkspaceRoot`], otherwise a
+    /// validated [`SafeRelPath`] rejecting empty paths, absolute paths, and `..` traversal with
+    /// exit `5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError`] (`exit 5`) if `raw` is not `"."` and fails [`SafeRelPath::try_new`].
+    pub fn parse(raw: &str) -> Result<Self, TypeError> {
+        if raw == "." {
+            return Ok(Self::WorkspaceRoot);
+        }
+        SafeRelPath::try_new(raw).map(Self::Subdir)
+    }
+
+    /// Returns the string representation (`"."` or relative subdirectory path).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::WorkspaceRoot => ".",
+            Self::Subdir(p) => p.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for DetectSearchDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for DetectSearchDir {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl JsonSchema for DetectSearchDir {
+    fn schema_name() -> Cow<'static, str> {
+        "DetectSearchDir".into()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        concat!(module_path!(), "::DetectSearchDir").into()
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "minLength": 1
+        })
+    }
+}
+
+/// Individual validated data-driven detection rule inside `packs/*.jsonc` or `module.json`'s
+/// `detect.rules[]`.
+///
+/// Every file/directory path is validated as a non-empty [`SafeRelPath`] (or [`DetectSearchDir`])
+/// during two-phase DTO loading so empty paths, absolute paths, and `..` traversals are
+/// unrepresentable by construction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DetectRule {
     /// Matches if a single relative file path exists as a regular file.
     File {
-        /// Relative file path inside workspace root.
-        path: String,
+        /// Validated relative file path inside workspace root.
+        path: SafeRelPath,
     },
     /// Matches if any of the listed relative paths exists as a regular file.
     AnyFile {
-        /// Candidate relative file paths.
-        paths: Vec<String>,
+        /// Non-empty list of candidate validated relative file paths.
+        paths: Vec<SafeRelPath>,
     },
     /// Matches if all `paths` exist and (when non-empty) at least one `any_extra` file exists.
     AllFiles {
-        /// Required relative file paths.
-        paths: Vec<String>,
-        /// Optional extra paths where at least one must exist.
+        /// Non-empty list of required validated relative file paths.
+        paths: Vec<SafeRelPath>,
+        /// Optional extra validated paths where at least one must exist.
         #[serde(default)]
-        any_extra: Vec<String>,
+        any_extra: Vec<SafeRelPath>,
     },
     /// Matches if any regular file matching `pattern` exists under `dir` within `max_depth`.
     Glob {
         /// Filename glob pattern (e.g. `*.bats`, `*.yml`).
         pattern: String,
-        /// Optional relative subdirectory to search (defaults to `.`).
-        #[serde(default = "default_dot")]
-        dir: String,
+        /// Validated workspace-relative search root (defaults to `"."`).
+        dir: DetectSearchDir,
         /// Maximum directory depth (defaults to `3`).
-        #[serde(default = "default_glob_depth")]
         max_depth: usize,
     },
-    /// Matches if `present` is a regular file and `absent` does not exist.
+    /// Matches if `present` is a regular file and `absent` (when specified) does not exist.
     FileAndAbsent {
-        /// Relative path that must exist as a file.
-        present: String,
-        /// Relative path that must NOT exist.
-        #[serde(default)]
-        absent: String,
+        /// Validated relative path that must exist as a file.
+        present: SafeRelPath,
+        /// Optional validated relative path that must NOT exist.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        absent: Option<SafeRelPath>,
     },
     /// Matches if any manifest in `paths` exists AND a file matching `glob` under `search_dir`
     /// contains the literal substring `pattern`.
     FileAndGrep {
-        /// Candidate manifest paths (at least one must exist).
-        paths: Vec<String>,
-        /// Relative subdirectory to scan (defaults to `.`).
-        #[serde(default = "default_dot")]
-        search_dir: String,
+        /// Non-empty candidate manifest paths (at least one must exist).
+        paths: Vec<SafeRelPath>,
+        /// Validated workspace-relative subdirectory to scan (defaults to `"."`).
+        search_dir: DetectSearchDir,
         /// Filename glob pattern (defaults to `*`).
-        #[serde(default = "default_star")]
         glob: String,
         /// Literal substring to search inside matching files.
         pattern: String,
@@ -846,77 +1362,328 @@ fn default_star() -> String {
     "*".to_string()
 }
 
-fn default_glob_depth() -> usize {
+const fn default_glob_depth() -> usize {
     3
 }
 
-fn default_detect_priority() -> u32 {
+const fn default_detect_priority() -> u32 {
     50
 }
 
-/// Auto-detection specification inside `module.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DetectSpec {
-    /// Ascending priority order (lower values evaluate and sort earlier).
+/// Strict Phase 1 wire DTO for a single rule inside `detect.rules[]`.
+///
+/// Intentionally keeps path fields as raw `String` during `serde::Deserialize` so Phase 2
+/// validation maps traversal and absolute paths to [`ErrorClass::Safety`] (exit `5`) instead of
+/// collapsing them into exit `4`.
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RawDetectRuleDto {
+    /// Wire form of [`DetectRule::File`].
+    File {
+        /// Raw relative path validated into [`SafeRelPath`] in Phase 2.
+        #[garde(skip)]
+        path: String,
+    },
+    /// Wire form of [`DetectRule::AnyFile`].
+    AnyFile {
+        /// Candidate relative paths (must be non-empty).
+        #[garde(length(min = 1))]
+        paths: Vec<String>,
+    },
+    /// Wire form of [`DetectRule::AllFiles`].
+    AllFiles {
+        /// Required relative paths (must be non-empty).
+        #[garde(length(min = 1))]
+        paths: Vec<String>,
+        /// Optional extra relative paths.
+        #[serde(default)]
+        #[serde_as(as = "DefaultOnNull")]
+        #[garde(skip)]
+        any_extra: Vec<String>,
+    },
+    /// Wire form of [`DetectRule::Glob`].
+    Glob {
+        /// Filename glob pattern.
+        #[garde(length(min = 1))]
+        pattern: String,
+        /// Relative search directory (defaults to `"."`).
+        #[serde(default = "default_dot")]
+        #[garde(skip)]
+        dir: String,
+        /// Maximum recursion depth (defaults to `3`).
+        #[serde(default = "default_glob_depth")]
+        #[garde(skip)]
+        max_depth: usize,
+    },
+    /// Wire form of [`DetectRule::FileAndAbsent`].
+    FileAndAbsent {
+        /// Relative path that must exist.
+        #[garde(skip)]
+        present: String,
+        /// Optional relative path that must be absent.
+        #[serde(default)]
+        #[garde(skip)]
+        absent: Option<String>,
+    },
+    /// Wire form of [`DetectRule::FileAndGrep`].
+    FileAndGrep {
+        /// Candidate manifest paths (must be non-empty).
+        #[garde(length(min = 1))]
+        paths: Vec<String>,
+        /// Relative search directory (defaults to `"."`).
+        #[serde(default = "default_dot")]
+        #[garde(skip)]
+        search_dir: String,
+        /// Filename glob pattern (defaults to `"*"`).
+        #[serde(default = "default_star")]
+        #[garde(length(min = 1))]
+        glob: String,
+        /// Non-empty literal substring to search.
+        #[garde(length(min = 1))]
+        pattern: String,
+    },
+}
+
+/// Strict Phase 1 wire DTO for `detect` inside `packs/*.jsonc` or `module.json`.
+#[serde_as]
+#[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RawDetectSpecDto {
+    /// Ascending priority order.
     #[serde(default = "default_detect_priority")]
+    #[garde(skip)]
     pub priority: u32,
     /// Whether this detector only activates if no primary detector matched.
     #[serde(default)]
+    #[garde(skip)]
     pub fallback: bool,
     /// Rule aggregation mode (`any` or `all`).
     #[serde(rename = "match", default)]
+    #[garde(skip)]
     pub match_mode: DetectMatchMode,
     /// Module IDs superseded when this detector matches.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
     pub supersedes: Vec<String>,
-    /// Rules evaluated against a target workspace directory.
+    /// Raw rules validated in Phase 2 into [`DetectRule`].
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub rules: Vec<RawDetectRuleDto>,
+}
+
+/// Validated auto-detection specification inside a pack or `module.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DetectSpec {
+    /// Ascending priority order (lower values evaluate and sort earlier).
+    pub priority: u32,
+    /// Whether this detector only activates if no primary detector matched.
+    pub fallback: bool,
+    /// Rule aggregation mode (`any` or `all`).
+    #[serde(rename = "match")]
+    pub match_mode: DetectMatchMode,
+    /// Module IDs superseded when this detector matches.
+    pub supersedes: Vec<String>,
+    /// Validated rules evaluated against a target workspace directory.
     pub rules: Vec<DetectRule>,
 }
 
-/// Raw JSON schema of `modules/<kind>/<id>/module.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl RawDetectSpecDto {
+    /// Validates and converts this raw wire DTO into a domain [`DetectSpec`], recording any
+    /// structural (`exit 4`) or unsafe-path (`exit 5`) issues into `acc`.
+    #[must_use]
+    pub fn into_domain(
+        self,
+        base_path: &FieldPath,
+        acc: &mut ValidationAccumulator,
+    ) -> Option<DetectSpec> {
+        let initial_len = acc.len();
+        if let Err(report) = self.validate() {
+            acc.extend_garde_at(
+                base_path,
+                report,
+                ValidationCode::ValueConstraint,
+                ErrorClass::Config,
+            );
+        }
+
+        let rules_path = base_path.with_key("rules");
+        let mut rules = Vec::with_capacity(self.rules.len());
+        for (idx, raw_rule) in self.rules.into_iter().enumerate() {
+            let rule_path = rules_path.with_index(idx);
+            if let Some(rule) = convert_raw_detect_rule(raw_rule, &rule_path, acc) {
+                rules.push(rule);
+            }
+        }
+
+        if acc.len() > initial_len {
+            None
+        } else {
+            Some(DetectSpec {
+                priority: self.priority,
+                fallback: self.fallback,
+                match_mode: self.match_mode,
+                supersedes: self.supersedes,
+                rules,
+            })
+        }
+    }
+}
+
+fn convert_safe_rel_list(
+    raw_paths: Vec<String>,
+    field_path: &FieldPath,
+    require_non_empty: bool,
+    acc: &mut ValidationAccumulator,
+) -> Option<Vec<SafeRelPath>> {
+    let before = acc.len();
+    if require_non_empty && raw_paths.is_empty() {
+        acc.push(
+            field_path.clone(),
+            ValidationCode::ValueConstraint,
+            ErrorClass::Config,
+            "detect rule paths must not be empty",
+        );
+    }
+    let mut out = Vec::with_capacity(raw_paths.len());
+    for (i, raw) in raw_paths.into_iter().enumerate() {
+        match SafeRelPath::try_new(raw) {
+            Ok(p) => out.push(p),
+            Err(err) => acc.push_type_error(field_path.with_index(i), err),
+        }
+    }
+    (acc.len() == before).then_some(out)
+}
+
+fn convert_raw_detect_rule(
+    raw: RawDetectRuleDto,
+    rule_path: &FieldPath,
+    acc: &mut ValidationAccumulator,
+) -> Option<DetectRule> {
+    match raw {
+        RawDetectRuleDto::File { path } => match SafeRelPath::try_new(path) {
+            Ok(p) => Some(DetectRule::File { path: p }),
+            Err(err) => {
+                acc.push_type_error(rule_path.with_key("path"), err);
+                None
+            }
+        },
+        RawDetectRuleDto::AnyFile { paths } => {
+            let paths = convert_safe_rel_list(paths, &rule_path.with_key("paths"), true, acc)?;
+            Some(DetectRule::AnyFile { paths })
+        }
+        RawDetectRuleDto::AllFiles { paths, any_extra } => {
+            let req = convert_safe_rel_list(paths, &rule_path.with_key("paths"), true, acc);
+            let extra =
+                convert_safe_rel_list(any_extra, &rule_path.with_key("any_extra"), false, acc);
+            Some(DetectRule::AllFiles {
+                paths: req?,
+                any_extra: extra?,
+            })
+        }
+        RawDetectRuleDto::Glob {
+            pattern,
+            dir,
+            max_depth,
+        } => {
+            let dir = match DetectSearchDir::parse(&dir) {
+                Ok(d) => d,
+                Err(err) => {
+                    acc.push_type_error(rule_path.with_key("dir"), err);
+                    return None;
+                }
+            };
+            Some(DetectRule::Glob {
+                pattern,
+                dir,
+                max_depth,
+            })
+        }
+        RawDetectRuleDto::FileAndAbsent { present, absent } => {
+            let present_res = SafeRelPath::try_new(present);
+            let absent_res = match absent {
+                None => Ok(None),
+                Some(raw_abs) => SafeRelPath::try_new(raw_abs).map(Some),
+            };
+            let present_ok = match present_res {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    acc.push_type_error(rule_path.with_key("present"), err);
+                    None
+                }
+            };
+            let absent_ok = match absent_res {
+                Ok(a) => Some(a),
+                Err(err) => {
+                    acc.push_type_error(rule_path.with_key("absent"), err);
+                    None
+                }
+            };
+            Some(DetectRule::FileAndAbsent {
+                present: present_ok?,
+                absent: absent_ok?,
+            })
+        }
+        RawDetectRuleDto::FileAndGrep {
+            paths,
+            search_dir,
+            glob,
+            pattern,
+        } => {
+            let paths_ok = convert_safe_rel_list(paths, &rule_path.with_key("paths"), true, acc);
+            let dir_ok = match DetectSearchDir::parse(&search_dir) {
+                Ok(d) => Some(d),
+                Err(err) => {
+                    acc.push_type_error(rule_path.with_key("search_dir"), err);
+                    None
+                }
+            };
+            Some(DetectRule::FileAndGrep {
+                paths: paths_ok?,
+                search_dir: dir_ok?,
+                glob,
+                pattern,
+            })
+        }
+    }
+}
+
+/// Validated module manifest (`packs/*.jsonc` or `modules/<kind>/<id>/module.json`).
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleManifest {
     /// Manifest format version.
-    #[serde(default = "default_version")]
     pub version: u32,
-    /// Unique module identifier (must equal directory basename).
+    /// Unique module identifier (must equal directory/file basename).
     pub id: String,
     /// Module kind (`capability`, `toolchain`, or `ux`).
     pub kind: ModuleKind,
     /// Human-readable summary of the module.
-    #[serde(default)]
     pub description: String,
     /// Hard transitive dependencies.
-    #[serde(default)]
     pub requires: Vec<String>,
     /// Conditional default companions suppressed if excluded or conflicting.
-    #[serde(default)]
     pub default_with: Vec<String>,
     /// Mutually exclusive module IDs (must be declared symmetrically).
-    #[serde(default)]
     pub conflicts: Vec<String>,
     /// Declared workspace, profile, and unwanted extensions.
-    #[serde(default)]
     pub extensions: ModuleExtensions,
     /// Relative paths to JSONC settings fragments.
-    #[serde(default)]
     pub settings: ModuleSettingsRefs,
     /// Optional relative path to a VS Code `tasks.json` fragment.
-    #[serde(default)]
     pub tasks: Option<String>,
     /// Optional data-driven workspace detection specification.
-    #[serde(default)]
     pub detect: Option<DetectSpec>,
 }
 
 /// Loaded module manifest together with its resolved directory and parsed fragments.
 #[derive(Debug, Clone)]
 pub struct ModuleDefinition {
-    /// Parsed `module.json` manifest.
+    /// Parsed manifest.
     pub manifest: ModuleManifest,
-    /// Physical directory containing `module.json` and sibling fragments.
+    /// Physical directory containing the manifest and sibling fragments.
     pub dir: PathBuf,
     /// Parsed workspace settings fragment with `$schema`/`@extends` stripped, if declared.
     pub workspace_settings: Option<Map<String, Value>>,
@@ -926,67 +1693,106 @@ pub struct ModuleDefinition {
     pub tasks_doc: Option<Value>,
 }
 
-/// Parsed `profiles/<name>/profile.json` recipe.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Typed scoped overrides (`workspace` and `profile` setting maps) for a [`ProfileRecipe`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedOverrides {
+    /// Workspace-scoped setting overrides.
+    pub workspace: Map<String, Value>,
+    /// Profile-scoped setting overrides.
+    pub profile: Map<String, Value>,
+}
+
+impl ScopedOverrides {
+    /// Returns `true` when both `workspace` and `profile` override maps are empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.workspace.is_empty() && self.profile.is_empty()
+    }
+
+    /// Parses a raw `overrides` JSON value supporting `{ "workspace": {...}, "profile": {...} }`,
+    /// flat profile-override objects `{ "key": val }`, empty objects `{}`, and `null`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable schema error when `overrides`, `overrides.workspace`, or
+    /// `overrides.profile` is not a JSON object or `null`.
+    pub fn from_raw_value(overrides: Value, context_label: &str) -> Result<Self, String> {
+        match overrides {
+            Value::Null => Ok(Self::default()),
+            Value::Object(mut map) => {
+                if map.is_empty() {
+                    Ok(Self::default())
+                } else if map.contains_key("workspace") || map.contains_key("profile") {
+                    let ws = match map.remove("workspace") {
+                        None | Some(Value::Null) => Map::new(),
+                        Some(Value::Object(m)) => m,
+                        Some(_) => {
+                            return Err(format!(
+                                "{context_label} overrides.workspace must be an object"
+                            ));
+                        }
+                    };
+                    let prof = match map.remove("profile") {
+                        None | Some(Value::Null) => Map::new(),
+                        Some(Value::Object(m)) => m,
+                        Some(_) => {
+                            return Err(format!(
+                                "{context_label} overrides.profile must be an object"
+                            ));
+                        }
+                    };
+                    if let Some(extra_key) = map.keys().next() {
+                        return Err(format!(
+                            "{context_label} overrides has unknown scoped key '{extra_key}' (expected only 'workspace' and 'profile')"
+                        ));
+                    }
+                    Ok(Self {
+                        workspace: ws,
+                        profile: prof,
+                    })
+                } else {
+                    Ok(Self {
+                        workspace: Map::new(),
+                        profile: map,
+                    })
+                }
+            }
+            _ => Err(format!("{context_label} overrides must be an object")),
+        }
+    }
+}
+
+/// Parsed canonical or user-extended profile recipe (`presets.jsonc` or `profiles/<name>/profile.json`).
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileRecipe {
     /// Recipe format version.
-    #[serde(default = "default_version")]
     pub version: u32,
-    /// Canonical profile name (matches directory basename).
+    /// Canonical profile name (matches directory basename or preset key).
     pub name: String,
     /// Human-readable description.
-    #[serde(default)]
     pub description: String,
-    /// Whether `catalog/defaults.json` capabilities are prepended to root modules.
-    #[serde(default = "default_true")]
+    /// Whether default capabilities are prepended to root modules.
     pub use_defaults: bool,
     /// Explicitly requested module IDs.
-    #[serde(default)]
     pub modules: Vec<String>,
     /// Excluded module IDs (can be overridden by CLI `--with`).
-    #[serde(default)]
     pub exclude_modules: Vec<String>,
     /// Recipe default UX preset (`default`, `crisp`, or `retina`).
-    #[serde(default = "default_recipe_ux")]
-    pub ux: String,
-    /// Raw overrides JSON value supporting both `{workspace, profile}` and flat object shapes.
-    #[serde(default)]
-    pub overrides: Value,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_recipe_ux() -> String {
-    "default".to_string()
+    pub ux: UxPreset,
+    /// Scoped setting overrides (`workspace` and `profile`).
+    pub overrides: ScopedOverrides,
 }
 
 impl ProfileRecipe {
     /// Extracts `(workspace_overrides, profile_overrides)` matching `scripts/lib/compiler.sh`.
     #[must_use]
     pub fn split_overrides(&self) -> (Map<String, Value>, Map<String, Value>) {
-        match &self.overrides {
-            Value::Object(map) => {
-                if map.contains_key("workspace") || map.contains_key("profile") {
-                    let ws = map
-                        .get("workspace")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    let prof = map
-                        .get("profile")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    (ws, prof)
-                } else {
-                    (Map::new(), map.clone())
-                }
-            }
-            _ => (Map::new(), Map::new()),
-        }
+        (
+            self.overrides.workspace.clone(),
+            self.overrides.profile.clone(),
+        )
     }
 }
 
@@ -1123,6 +1929,14 @@ mod tests {
 
     #[test]
     fn profile_recipe_split_overrides_handles_nested_and_flat_forms() {
+        let nested_ov = ScopedOverrides::from_raw_value(
+            json!({
+                "workspace": { "a": 1 },
+                "profile": { "b": 2 }
+            }),
+            "test",
+        )
+        .expect("nested");
         let nested = ProfileRecipe {
             version: 1,
             name: "test".to_string(),
@@ -1130,18 +1944,18 @@ mod tests {
             use_defaults: true,
             modules: Vec::new(),
             exclude_modules: Vec::new(),
-            ux: "default".to_string(),
-            overrides: json!({
-                "workspace": { "a": 1 },
-                "profile": { "b": 2 }
-            }),
+            ux: UxPreset::Default,
+            overrides: nested_ov,
         };
         let (ws, prof) = nested.split_overrides();
         assert_eq!(ws.get("a"), Some(&json!(1)));
         assert_eq!(prof.get("b"), Some(&json!(2)));
 
+        let flat_ov =
+            ScopedOverrides::from_raw_value(json!({ "chat.editor.fontSize": 14 }), "test")
+                .expect("flat");
         let flat = ProfileRecipe {
-            overrides: json!({ "chat.editor.fontSize": 14 }),
+            overrides: flat_ov,
             ..nested
         };
         let (ws2, prof2) = flat.split_overrides();

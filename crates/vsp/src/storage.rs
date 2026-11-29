@@ -5,7 +5,6 @@
 //! writing `storage.json` completely so everyday profile syncs succeed safely even while
 //! VS Code is open.
 
-use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,15 +13,16 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fs4::fs_std::FileExt;
-use serde_json::{json, Map, Value};
 
 use crate::exit_codes::{VspError, VspResult};
-use crate::jsonc::read_strict_json_value;
 use crate::provenance::{
     backup_file_bounded, check_path_contained, write_file_atomic, DEFAULT_BACKUP_RETENTION,
 };
 use crate::resolver::{sha256_hex, to_canonical_json_string};
-use crate::vscode::{find_storage_profile_location, validate_profile_name};
+use crate::settings::RuntimeSettings;
+use crate::types::{ProfileLocationId, ProfileName};
+use crate::vscode::find_storage_profile_location;
+pub use crate::vscode::{StorageJsonDto, StorageProfileEntryDto};
 
 /// Default lock acquisition timeout (`10s`; overridable via `VSP_LOCK_TIMEOUT_MS` for tests).
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,12 +55,7 @@ impl Drop for AdvisoryLock {
 /// Resolves the effective lock acquisition timeout, honoring `VSP_LOCK_TIMEOUT_MS` when set.
 #[must_use]
 pub fn effective_lock_timeout() -> Duration {
-    if let Ok(raw) = env::var("VSP_LOCK_TIMEOUT_MS") {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms);
-        }
-    }
-    DEFAULT_LOCK_TIMEOUT
+    RuntimeSettings::from_env().lock_timeout
 }
 
 /// Acquires an OS-level exclusive advisory lock (`fs4`) at `lock_path` within `timeout`.
@@ -139,13 +134,16 @@ pub fn acquire_advisory_lock(lock_path: &Path, timeout: Duration) -> VspResult<A
 /// `ps` fails to execute.
 #[must_use]
 pub fn is_vscode_running() -> bool {
-    if let Ok(hook) = env::var("ARTAGON_VSCODE_TEST_RUNNING") {
-        if hook == "1" {
-            return true;
-        }
-        if hook == "0" {
-            return false;
-        }
+    is_vscode_running_with_settings(&RuntimeSettings::from_env())
+}
+
+/// Detects whether the VS Code desktop application is currently running, checking the
+/// `ARTAGON_VSCODE_TEST_RUNNING` test hook from `settings` before falling back to an OS
+/// process scan.
+#[must_use]
+pub fn is_vscode_running_with_settings(settings: &RuntimeSettings) -> bool {
+    if let Some(running) = settings.test_vscode_running_hook {
+        return running;
     }
 
     let is_macos = cfg!(target_os = "macos");
@@ -318,7 +316,7 @@ pub fn ensure_storage_profile_with_cas_hook(
     pre_cas_hook: Option<&dyn Fn(&Path)>,
 ) -> VspResult<EnsureProfileOutcome> {
     // The name is written to storage.json and later passed to `code`: validate it first.
-    validate_profile_name(profile_name)?;
+    let valid_name = ProfileName::try_new(profile_name)?;
 
     let storage_dir = user_dir.join("globalStorage");
     let storage_path = storage_dir.join("storage.json");
@@ -330,7 +328,7 @@ pub fn ensure_storage_profile_with_cas_hook(
     check_path_contained(user_dir, &profiles_dir)?;
 
     // Critical optimization: if profile already exists in storage.json, skip touching storage.json!
-    if let Some(existing_loc) = find_storage_profile_location(user_dir, profile_name)? {
+    if let Some(existing_loc) = find_storage_profile_location(user_dir, valid_name.as_str())? {
         let profile_dir = profiles_dir.join(&existing_loc);
         check_path_contained(user_dir, &profile_dir)?;
         ensure_private_dir(&profile_dir)?;
@@ -363,7 +361,7 @@ pub fn ensure_storage_profile_with_cas_hook(
     }
 
     // Re-check storage.json under lock in case another process registered it concurrently.
-    if let Some(existing_loc) = find_storage_profile_location(user_dir, profile_name)? {
+    if let Some(existing_loc) = find_storage_profile_location(user_dir, valid_name.as_str())? {
         let profile_dir = profiles_dir.join(&existing_loc);
         check_path_contained(user_dir, &profile_dir)?;
         ensure_private_dir(&profile_dir)?;
@@ -377,47 +375,21 @@ pub fn ensure_storage_profile_with_cas_hook(
     // Pre-write SHA-256 snapshot for CAS check.
     let pre_hash = file_sha256_opt(&storage_path)?;
 
-    let mut root_map = if storage_path.is_file() {
-        match read_strict_json_value(&storage_path, false)? {
-            Value::Object(m) => m,
-            _ => {
-                return Err(VspError::Operational(format!(
-                    "malformed storage.json (expected object): {}",
-                    storage_path.display()
-                )));
-            }
-        }
+    let mut doc = if storage_path.is_file() {
+        StorageJsonDto::from_file(&storage_path)?
     } else {
-        Map::new()
+        StorageJsonDto::default()
     };
 
-    let existing_locs: Vec<String> = root_map
-        .get("userDataProfiles")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|e| e.get("location").and_then(Value::as_str))
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let existing_locs = doc.existing_locations();
     let new_id = reserve_unused_profile_id(&profiles_dir, &existing_locs)?;
-    let profile_dir = profiles_dir.join(&new_id);
+    let profile_dir = profiles_dir.join(new_id.as_str());
     check_path_contained(user_dir, &profile_dir)?;
 
-    let mut profiles_arr = root_map
-        .get("userDataProfiles")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    profiles_arr.push(json!({
-        "name": profile_name,
-        "location": new_id,
-    }));
-    root_map.insert("userDataProfiles".to_string(), Value::Array(profiles_arr));
+    doc.user_data_profiles
+        .push(StorageProfileEntryDto::new(&valid_name, &new_id));
 
-    let serialized = to_canonical_json_string(&root_map)?;
+    let serialized = to_canonical_json_string(&doc)?;
 
     // Backup existing storage.json (bounded 0600, last 5).
     if storage_path.is_file() {
@@ -442,7 +414,7 @@ pub fn ensure_storage_profile_with_cas_hook(
     write_file_atomic(&storage_path, serialized.as_bytes(), 0o600, true)?;
 
     Ok(EnsureProfileOutcome {
-        location: new_id,
+        location: new_id.into_inner(),
         created: true,
         profile_dir,
     })
@@ -476,16 +448,21 @@ fn file_sha256_opt(path: &Path) -> VspResult<Option<String>> {
     Ok(Some(sha256_hex(&bytes)))
 }
 
-fn reserve_unused_profile_id(profiles_dir: &Path, existing_locs: &[String]) -> VspResult<String> {
+fn reserve_unused_profile_id(
+    profiles_dir: &Path,
+    existing_locs: &[&str],
+) -> VspResult<ProfileLocationId> {
     for attempt in 0..32u32 {
         let cand = generate_hex_8(attempt);
         if profiles_dir.join(&cand).exists() {
             continue;
         }
-        if existing_locs.iter().any(|loc| loc == &cand) {
+        if existing_locs.iter().any(|loc| *loc == cand) {
             continue;
         }
-        return Ok(cand);
+        if let Ok(valid) = ProfileLocationId::try_new(cand) {
+            return Ok(valid);
+        }
     }
     Err(VspError::Operational(
         "unable to reserve unused 8-hex profile location ID".to_string(),

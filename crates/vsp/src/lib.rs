@@ -6,6 +6,10 @@
 //! # Architecture
 //!
 //! - [`exit_codes`]: Canonical exit codes (`0..=7`) and structured [`VspError`](exit_codes::VspError).
+//! - [`types`]: Validated domain newtypes (`nutype` + thin wrappers), [`SecretString`](types::SecretString) + URL userinfo redaction, RFC 3339 timestamps, and Draft 2020-12 JSON Schema support.
+//! - [`validation`]: Path-indexed multi-error validation diagnostics bridging `serde_path_to_error` and `garde::Report` with `Safety(5) > Config(4) > Operational(1)` precedence.
+//! - [`settings`]: Typed `envconfig`-backed [`RuntimeSettings`](settings::RuntimeSettings) consolidating all 21 runtime environment variables.
+//! - [`marketplace`]: Typed forward-compatible Visual Studio Marketplace Gallery API request/response DTOs.
 //! - [`jsonc`]: Neutral strict JSONC and JSON parsing helpers shared across loaders, CST merging, and validators.
 //! - [`model`]: Typed catalog, module, profile recipe, extension, and bundle structs.
 //! - [`legacy_loader`]: Offline reader for `catalog/`, `modules/`, and `profiles/` using strict JSONC parsing.
@@ -39,6 +43,7 @@ pub mod doctor;
 pub mod exit_codes;
 pub mod jsonc;
 pub mod legacy_loader;
+pub mod marketplace;
 pub mod model;
 pub mod open;
 pub mod plan;
@@ -47,8 +52,11 @@ pub mod provenance;
 pub mod resolver;
 pub mod schema_loader;
 pub mod self_ops;
+pub mod settings;
 pub mod storage;
 pub mod sync;
+pub mod types;
 pub mod user_config;
+pub mod validation;
 pub mod vscode;
 pub mod vsix;

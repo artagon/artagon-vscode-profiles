@@ -20,7 +20,7 @@ use vsp::resolver::{
 use vsp::schema_loader::{
     embedded_rtk_scripts, embedded_snapshot_files, load_embedded, load_embedded_schema,
     load_from_dir, load_from_snapshot, load_schema_from_dir, resolve_preset_or_toolchain,
-    tier0_blocked_ids, LockEntryStatus,
+    tier0_blocked_ids, LockEntry, Tier1Lock, Tier2Lock,
 };
 
 fn repo_root() -> PathBuf {
@@ -378,24 +378,24 @@ fn four_tier_lockfile_covers_all_103_active_and_preserves_8_universal_pins_verba
             .extensions
             .get(id)
             .unwrap_or_else(|| panic!("active extension '{id}' missing from vsp.lock.json"));
-        match entry.tier {
-            1 => {
+        match entry {
+            LockEntry::Tier1(lock) => {
                 t1 += 1;
-                match entry.status {
-                    Some(LockEntryStatus::Verified) => t1_verified += 1,
-                    Some(LockEntryStatus::PendingRefresh) => t1_pending += 1,
-                    None => panic!("Tier 1 entry '{id}' must specify status"),
+                match lock {
+                    Tier1Lock::VerifiedUniversal { .. } | Tier1Lock::VerifiedPlatform { .. } => {
+                        t1_verified += 1;
+                    }
+                    Tier1Lock::PendingRefresh { .. } => t1_pending += 1,
                 }
             }
-            2 => {
+            LockEntry::Tier2(lock) => {
                 t2 += 1;
-                match entry.status {
-                    Some(LockEntryStatus::Verified) if entry.version.is_some() => t2_verified += 1,
-                    _ => t2_pending += 1,
+                match lock {
+                    Tier2Lock::Verified { .. } => t2_verified += 1,
+                    Tier2Lock::PendingRefresh { .. } => t2_pending += 1,
                 }
             }
-            3 => t3 += 1,
-            other => panic!("unexpected lock tier {other} for '{id}'"),
+            LockEntry::Tier3 => t3 += 1,
         }
     }
 
@@ -437,12 +437,15 @@ fn four_tier_lockfile_covers_all_103_active_and_preserves_8_universal_pins_verba
             .pins
             .get(id)
             .unwrap_or_else(|| panic!("missing mapped pin '{id}'"));
-        assert!(!new_pin.version.is_empty(), "empty version for {id}");
-        assert_eq!(new_pin.sha256.len(), 64, "invalid sha256 for {id}");
         assert!(
-            new_pin.vsix_url.starts_with("https://"),
+            !new_pin.version.as_str().is_empty(),
+            "empty version for {id}"
+        );
+        assert_eq!(new_pin.sha256_str().len(), 64, "invalid sha256 for {id}");
+        assert!(
+            new_pin.vsix_url_str().starts_with("https://"),
             "invalid vsix_url for {id}: {}",
-            new_pin.vsix_url
+            new_pin.vsix_url_str()
         );
         assert!(
             new_pin.verified_at.is_some(),
@@ -450,18 +453,19 @@ fn four_tier_lockfile_covers_all_103_active_and_preserves_8_universal_pins_verba
         );
 
         let lock_entry = schema.lockfile.extensions.get(id).expect("lock entry");
-        assert_eq!(lock_entry.universal, Some(true));
-        assert_eq!(lock_entry.status, Some(LockEntryStatus::Verified));
-        assert_eq!(
-            lock_entry.version.as_deref(),
-            Some(new_pin.version.as_str())
-        );
-        assert_eq!(lock_entry.sha256.as_deref(), Some(new_pin.sha256.as_str()));
-        assert_eq!(
-            lock_entry.vsix_url.as_deref(),
-            Some(new_pin.vsix_url.as_str())
-        );
-        assert_eq!(lock_entry.verified_at, new_pin.verified_at);
+        let LockEntry::Tier1(Tier1Lock::VerifiedUniversal {
+            version,
+            digest,
+            verified_at,
+            ..
+        }) = lock_entry
+        else {
+            panic!("expected verified universal Tier 1 entry for {id}, got {lock_entry:?}");
+        };
+        assert_eq!(version, &new_pin.version);
+        assert_eq!(digest.sha256.as_str(), new_pin.sha256_str());
+        assert_eq!(digest.vsix_url.as_str(), new_pin.vsix_url_str());
+        assert_eq!(*verified_at, new_pin.verified_at);
     }
 }
 
@@ -579,14 +583,14 @@ fn implicit_toolchain_presets_resolve_as_general_plus_toolchain() {
     assert!(!schema.catalog.profiles.contains_key("biome"));
     let biome_preset =
         resolve_preset_or_toolchain(&schema, "biome").expect("implicit biome preset");
-    assert!(biome_preset.is_implicit_toolchain);
+    assert!(biome_preset.is_implicit_toolchain());
     assert_eq!(biome_preset.recipe.name, "biome");
     assert!(biome_preset.recipe.use_defaults);
     assert_eq!(biome_preset.recipe.modules, vec!["biome".to_string()]);
 
     let py_ty_preset =
         resolve_preset_or_toolchain(&schema, "python-ty").expect("implicit python-ty preset");
-    assert!(py_ty_preset.is_implicit_toolchain);
+    assert!(py_ty_preset.is_implicit_toolchain());
     assert_eq!(py_ty_preset.recipe.modules, vec!["python-ty".to_string()]);
 
     // Non-toolchain capability packs (like `dx-pro`) do NOT become implicit presets.

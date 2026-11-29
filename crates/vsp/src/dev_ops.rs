@@ -2,34 +2,41 @@
 //! `vsp dev hooks`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_with::skip_serializing_none;
 
 use crate::exit_codes::{ExitCode, VspError, VspResult};
-use crate::model::{ExtensionPinsManifest, PinsLoadState, UxPreset, WorkspaceCatalog};
-use crate::policy::{is_valid_marketplace_vsix_url, is_valid_sha256_hex};
-use crate::provenance::{now_rfc3339_utc, write_file_atomic};
+use crate::marketplace::{
+    post_extension_query, ExtensionQueryRequest, MarketplaceExtension, FLAGS_COMPAT_ALL_VERSIONS,
+    FLAGS_COMPAT_LATEST,
+};
+use crate::model::{ExtensionPinsManifest, PinVsixUrl, PinsLoadState, UxPreset, WorkspaceCatalog};
+use crate::provenance::write_file_atomic;
 use crate::resolver::{
     compile_profile_extensions, resolve_profile_recipe, to_canonical_json_string,
 };
-use crate::schema_loader::LockEntryStatus;
+use crate::schema_loader::{
+    parse_lockfile_manifest_bytes, LockEntry, LockEntryStatus, LockTargetDigest, LockfileManifest,
+    RawLockEntryDto, RawLockTargetDigestDto, RawLockfileDto, Tier1Lock, Tier2Lock,
+};
+use crate::settings::RuntimeSettings;
+use crate::types::{
+    redact_url_userinfo, CleanSemver, HostPlatform, MarketplaceVsixUrl, Rfc3339Timestamp,
+    SemverVersion, Sha256Hex, VsixDownloadUrl,
+};
 use crate::vscode::{find_binary, find_code_binary, run_code_command};
 use crate::vsix::{
-    allow_test_pin_urls, build_marketplace_http_agent, build_vsix_http_agent, catalog_is_embedded,
-    download_and_cache_vsix_with_agent, load_lockfile_strict, pins_file_override_path,
-    query_marketplace_extension_versions, query_marketplace_universal_pin_with_agent,
-    resolve_vsix_cache_dir, validate_vsix_url,
+    build_marketplace_http_agent, build_vsix_http_agent, catalog_is_embedded,
+    download_and_cache_vsix_with_agent, load_lockfile_strict, query_marketplace_extension_versions,
+    query_marketplace_universal_pin_with_agent,
 };
 
-/// Default VS Code Marketplace extension query endpoint.
-pub const DEFAULT_MARKETPLACE_API_URL: &str =
-    "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery";
+pub use crate::marketplace::DEFAULT_MARKETPLACE_API_URL;
 
 const RUST_POLICY_BEGIN: &str = "<!-- BEGIN RUST-DOCS-POLICY -->";
 const RUST_POLICY_END: &str = "<!-- END RUST-DOCS-POLICY -->";
@@ -66,6 +73,61 @@ pub struct DevPinsOptions {
     pub quiet: bool,
 }
 
+impl DevPinsOptions {
+    /// Validates raw CLI/library flags into a mutually exclusive [`PinsAction`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::UsageOrConfig`] (exit `4`) if both `check` and `refresh` are `true`.
+    pub fn action(&self) -> VspResult<PinsAction> {
+        PinsAction::try_from(*self)
+    }
+}
+
+/// Validated mutually exclusive action for `vsp dev pins`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinsAction {
+    /// Validate `vsp.lock.json` or legacy `catalog/extension-pins.json` (`--check`, default).
+    Check {
+        /// Reject any `pending_refresh` Tier 1 or Tier 2 entry (`--strict` / `--release-gate`).
+        strict_release_gate: bool,
+    },
+    /// Refresh lockfile or legacy pins manifest from Visual Studio Marketplace (`--refresh`).
+    Refresh {
+        /// Preview planned changes with zero file or VSIX cache writes (`--dry-run`).
+        dry_run: bool,
+    },
+}
+
+impl TryFrom<DevPinsOptions> for PinsAction {
+    type Error = VspError;
+
+    fn try_from(opts: DevPinsOptions) -> Result<Self, Self::Error> {
+        if opts.check && opts.refresh {
+            return Err(VspError::UsageOrConfig(
+                "vsp dev pins: cannot combine --check and --refresh".to_string(),
+            ));
+        }
+        if opts.refresh {
+            Ok(Self::Refresh {
+                dry_run: opts.dry_run,
+            })
+        } else {
+            Ok(Self::Check {
+                strict_release_gate: opts.strict_release_gate,
+            })
+        }
+    }
+}
+
+impl TryFrom<&DevPinsOptions> for PinsAction {
+    type Error = VspError;
+
+    fn try_from(opts: &DevPinsOptions) -> Result<Self, Self::Error> {
+        Self::try_from(*opts)
+    }
+}
+
 /// Options controlling [`run_dev_docs_with_options`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DevDocsOptions {
@@ -81,6 +143,56 @@ pub struct DevDocsOptions {
     pub quiet: bool,
 }
 
+impl DevDocsOptions {
+    /// Validates raw CLI/library flags into a mutually exclusive [`DocsAction`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::UsageOrConfig`] (exit `4`) if both `check` and `write` are `true`.
+    pub fn action(&self) -> VspResult<DocsAction> {
+        DocsAction::try_from(*self)
+    }
+}
+
+/// Validated mutually exclusive action for `vsp dev docs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocsAction {
+    /// Check documentation sentinel blocks for drift without mutating files (`--check`, default).
+    Check,
+    /// Rewrite out-of-sync documentation sentinel blocks (`--write`).
+    Write {
+        /// Preview planned updates with zero file writes (`--dry-run`).
+        dry_run: bool,
+    },
+}
+
+impl TryFrom<DevDocsOptions> for DocsAction {
+    type Error = VspError;
+
+    fn try_from(opts: DevDocsOptions) -> Result<Self, Self::Error> {
+        if opts.check && opts.write {
+            return Err(VspError::UsageOrConfig(
+                "vsp dev docs: cannot combine --check and --write".to_string(),
+            ));
+        }
+        if opts.write {
+            Ok(Self::Write {
+                dry_run: opts.dry_run,
+            })
+        } else {
+            Ok(Self::Check)
+        }
+    }
+}
+
+impl TryFrom<&DevDocsOptions> for DocsAction {
+    type Error = VspError;
+
+    fn try_from(opts: &DevDocsOptions) -> Result<Self, Self::Error> {
+        Self::try_from(*opts)
+    }
+}
+
 /// Options controlling [`run_dev_hooks_with_options`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DevHooksOptions {
@@ -92,201 +204,442 @@ pub struct DevHooksOptions {
     pub quiet: bool,
 }
 
+/// Typed `--json` wire report emitted by `vsp dev pins` across `--check` and `--refresh`
+/// (both v2.2 `vsp.lock.json` and legacy `catalog/extension-pins.json`).
+///
+/// Field declaration order is alphabetical by wire key to preserve byte-identical canonical JSON
+/// output, and mode-specific optional fields are omitted via [`skip_serializing_none`].
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevPinsReportDto {
+    /// Total number of lockfile/pin entries checked or refreshed.
+    pub count: usize,
+    /// Whether `--dry-run` prevented file and VSIX cache writes (`--refresh` only).
+    pub dry_run: Option<bool>,
+    /// Validation failure diagnostics (`--check` only).
+    pub errors: Option<Vec<String>>,
+    /// Filesystem path of the refreshed lockfile or legacy pins manifest (`--refresh` only).
+    pub path: Option<String>,
+    /// Count of Tier 1 entries still in `pending_refresh` (v2.2 `--check` only).
+    pub pending_tier1: Option<usize>,
+    /// Count of Tier 2 entries still in `pending_refresh` (v2.2 `--check` only).
+    pub pending_tier2: Option<usize>,
+    /// Whether `pinRequired` is enabled on the checked manifest (`--check` only).
+    pub pin_required: Option<bool>,
+    /// All refreshed extension IDs across tiers (v2.2 `--refresh` only).
+    pub refreshed: Option<Vec<String>>,
+    /// Refreshed Tier 1 platform-specific (`universal: false`) extension IDs (v2.2 `--refresh` only).
+    pub refreshed_tier1_platform_specific: Option<Vec<String>>,
+    /// Refreshed Tier 1 universal (`universal: true`) extension IDs (v2.2 `--refresh` only).
+    pub refreshed_tier1_universal: Option<Vec<String>>,
+    /// Refreshed Tier 2 version-locked extension IDs (v2.2 `--refresh` only).
+    pub refreshed_tier2: Option<Vec<String>>,
+    /// Platform-specific Tier 1 IDs left unchanged because no platform artifact matched (v2.2 `--refresh` only).
+    pub skipped_platform_specific: Option<Vec<String>>,
+    /// Checked manifest source label (`"vsp.lock.json"` or legacy path; `--check` only).
+    pub source: Option<String>,
+    /// Outcome status (`"ok"`, `"failed"`, `"refreshed"`, or `"dry_run"`).
+    pub status: String,
+    /// Whether `--strict` / `--release-gate` was active (v2.2 `--check` only).
+    pub strict_release_gate: Option<bool>,
+    /// Count of verified lockfile entries across Tiers 1 and 2 (v2.2 `--check` only).
+    pub verified: Option<usize>,
+}
+
+/// Typed `--json` wire report emitted by `vsp dev docs`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevDocsReportDto {
+    /// Drift diagnostics detected during `--check` (empty when in sync).
+    pub drifts: Vec<String>,
+    /// Whether `--dry-run` suppressed file writes.
+    pub dry_run: bool,
+    /// `true` when zero drift diagnostics were detected.
+    pub in_sync: bool,
+    /// Execution mode label (`"check"`, `"write"`, or `"dry_run"`).
+    pub mode: String,
+    /// Files rewritten (or planned for rewrite under `--dry-run`) during `--write`.
+    pub updated: Vec<String>,
+}
+
+/// Typed `--json` wire report emitted by `vsp dev hooks`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevHooksReportDto {
+    /// Present and `true` only when `--dry-run` skipped `git config`.
+    pub dry_run: Option<bool>,
+    /// Configured `core.hooksPath` value (`"scripts/git-hooks"`).
+    pub hooks_path: String,
+    /// Outcome status (`"dry_run"`, `"installed"`, or `"already_installed"`).
+    pub status: String,
+}
+
+/// Validated VSIX URL produced during lockfile refresh: strict [`MarketplaceVsixUrl`] in
+/// production, or [`VsixDownloadUrl`] when `ARTAGON_VSCODE_ALLOW_TEST_PIN_URL=1` enables
+/// loopback/file test fixtures.
+enum RefreshVsixUrl {
+    Marketplace(MarketplaceVsixUrl),
+    TestFixture(VsixDownloadUrl),
+}
+
+impl RefreshVsixUrl {
+    fn parse(raw: &str, allow_test: bool) -> VspResult<Self> {
+        match MarketplaceVsixUrl::parse(raw) {
+            Ok(url) => Ok(Self::Marketplace(url)),
+            Err(err) => {
+                if allow_test {
+                    Ok(Self::TestFixture(VsixDownloadUrl::parse(raw, true)?))
+                } else {
+                    Err(err.into())
+                }
+            }
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Marketplace(url) => url.as_str(),
+            Self::TestFixture(url) => url.as_str(),
+        }
+    }
+}
+
+/// Typed result of refreshing a single lockfile entry: domain [`LockEntry`] for production
+/// Marketplace HTTPS URLs, or an Astra-A16-compliant [`RawLockEntryDto`] when test-fixture
+/// loopback URLs are explicitly enabled via `ARTAGON_VSCODE_ALLOW_TEST_PIN_URL=1`.
+enum RefreshedLockEntry {
+    Domain(LockEntry),
+    TestFixtureRaw(RawLockEntryDto),
+}
+
+/// Shared runtime context for per-entry lockfile refresh helpers.
+struct LockfileRefreshContext<'a> {
+    mp_agent: &'a ureq::Agent,
+    vsix_agent: &'a ureq::Agent,
+    api_url: &'a str,
+    effective_cache: Option<&'a Path>,
+    allow_test: bool,
+    now: Rfc3339Timestamp,
+    emit_stdout: bool,
+}
+
+/// Parameters for refreshing a v2.2 `vsp.lock.json` against an explicit Marketplace endpoint.
+struct RefreshLockfileRequest<'a> {
+    catalog_root: &'a Path,
+    lock_path: &'a Path,
+    dry_run: bool,
+    json: bool,
+    quiet: bool,
+    api_url: &'a str,
+    allow_test: bool,
+    cache_dir: Option<&'a Path>,
+}
+
 /// Refreshes Tier 1 universal, Tier 1 per-platform (`universal: false`), and Tier 2 version
 /// lock entries of a v2.2 `vsp.lock.json` in place using shared HTTP agents and warming the
-/// XDG VSIX cache (or performing zero writes when `opts.dry_run` is `true`).
+/// XDG VSIX cache (or performing zero writes when `dry_run` is `true`).
 fn refresh_lockfile(
     catalog_root: &Path,
     lock_path: &Path,
-    opts: DevPinsOptions,
+    dry_run: bool,
+    json: bool,
+    quiet: bool,
+    settings: &RuntimeSettings,
 ) -> VspResult<ExitCode> {
-    let api_url = marketplace_api_url();
-    let allow_test = allow_test_pin_urls();
-    let cache_dir = (!opts.dry_run).then(|| resolve_vsix_cache_dir(None));
-    refresh_lockfile_with_endpoint(
+    let api_url = settings.effective_marketplace_api_url();
+    let allow_test = settings.allow_test_pin_urls;
+    let cache_dir = (!dry_run).then(|| settings.effective_vsix_cache_dir(None));
+    refresh_lockfile_with_request(&RefreshLockfileRequest {
         catalog_root,
         lock_path,
-        opts,
-        &api_url,
+        dry_run,
+        json,
+        quiet,
+        api_url,
         allow_test,
-        cache_dir.as_deref(),
-    )
+        cache_dir: cache_dir.as_deref(),
+    })
 }
 
-fn refresh_lockfile_with_endpoint(
-    catalog_root: &Path,
-    lock_path: &Path,
-    opts: DevPinsOptions,
-    api_url: &str,
-    allow_test: bool,
-    cache_dir: Option<&Path>,
-) -> VspResult<ExitCode> {
-    let original = fs::read(lock_path).map_err(|err| {
-        VspError::Operational(format!("failed to read {}: {err}", lock_path.display()))
-    })?;
-    let mut doc: Value = serde_json::from_slice(&original).map_err(|err| {
-        VspError::Operational(format!("malformed {}: {err}", lock_path.display()))
-    })?;
-
-    let lock_platforms: Vec<String> = doc
-        .get("platforms")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter(|p| !p.eq_ignore_ascii_case("universal"))
-                .map(ToString::to_string)
-                .collect()
+fn refresh_tier1_universal(
+    ctx: &LockfileRefreshContext<'_>,
+    ext_id: &str,
+) -> VspResult<RefreshedLockEntry> {
+    let versions = query_marketplace_extension_versions(ctx.mp_agent, ext_id, ctx.api_url)?;
+    let (chosen_ver, vsix_url_raw) = versions
+        .into_iter()
+        .find_map(|v| {
+            let is_universal = v
+                .target_platform
+                .as_deref()
+                .is_none_or(|tp| tp.eq_ignore_ascii_case("universal"));
+            if !v.is_prerelease && is_universal {
+                v.vsix_url.map(|url| (v.version, url))
+            } else {
+                None
+            }
         })
-        .unwrap_or_default();
-
-    let entries = doc
-        .get_mut("extensions")
-        .and_then(Value::as_object_mut)
         .ok_or_else(|| {
-            VspError::Operational(format!(
-                "{} has no 'extensions' object",
-                lock_path.display()
+            VspError::IncompleteObservation(format!(
+                "no stable universal VSIX version found on Marketplace for '{ext_id}'"
             ))
         })?;
+    let version = SemverVersion::parse(&chosen_ver).map_err(|err| {
+        VspError::IncompleteObservation(format!(
+            "Marketplace returned invalid semver for '{ext_id}': {err}"
+        ))
+    })?;
+    let validated_url = RefreshVsixUrl::parse(&vsix_url_raw, ctx.allow_test)?;
+    let sha_raw = download_and_cache_vsix_with_agent(
+        ctx.vsix_agent,
+        validated_url.as_str(),
+        ext_id,
+        ctx.effective_cache,
+        ctx.allow_test,
+    )?;
+    let sha256 = Sha256Hex::try_new(sha_raw)?;
+    if ctx.emit_stdout {
+        println!("pinned {ext_id}@{version} ({sha256})");
+    }
+    match validated_url {
+        RefreshVsixUrl::Marketplace(vsix_url) => Ok(RefreshedLockEntry::Domain(LockEntry::Tier1(
+            Tier1Lock::VerifiedUniversal {
+                version,
+                digest: LockTargetDigest { sha256, vsix_url },
+                verified_at: Some(ctx.now),
+                include_universal_target: true,
+                explicit_universal: true,
+            },
+        ))),
+        RefreshVsixUrl::TestFixture(test_url) => {
+            let sha_str = sha256.into_inner();
+            let url_str = test_url.into_inner();
+            let targets = BTreeMap::from([(
+                "universal".to_string(),
+                RawLockTargetDigestDto {
+                    sha256: sha_str.clone(),
+                    vsix_url: url_str.clone(),
+                },
+            )]);
+            Ok(RefreshedLockEntry::TestFixtureRaw(RawLockEntryDto {
+                sha256: Some(sha_str),
+                status: Some(LockEntryStatus::Verified),
+                targets: Some(targets),
+                tier: 1,
+                universal: Some(true),
+                verified_at: Some(ctx.now.to_rfc3339_utc_secs()),
+                version: Some(version.into_inner()),
+                vsix_url: Some(url_str),
+            }))
+        }
+    }
+}
+
+fn refresh_tier1_platform(
+    ctx: &LockfileRefreshContext<'_>,
+    ext_id: &str,
+    lock_platforms: &[HostPlatform],
+) -> VspResult<Option<RefreshedLockEntry>> {
+    let versions = query_marketplace_extension_versions(ctx.mp_agent, ext_id, ctx.api_url)?;
+    let mut matched_targets: Vec<(HostPlatform, Sha256Hex, RefreshVsixUrl)> = Vec::new();
+    let mut selected_version: Option<SemverVersion> = None;
+
+    for &plat in lock_platforms {
+        let matched = versions.iter().find_map(|v| {
+            let plat_match = v
+                .target_platform
+                .as_deref()
+                .is_some_and(|tp| tp.eq_ignore_ascii_case(plat.as_str()));
+            if !v.is_prerelease && plat_match {
+                v.vsix_url.as_deref().map(|url| (&v.version, url))
+            } else {
+                None
+            }
+        });
+        if let Some((ver_raw, vsix_url_raw)) = matched {
+            let validated_url = RefreshVsixUrl::parse(vsix_url_raw, ctx.allow_test)?;
+            let sha_raw = download_and_cache_vsix_with_agent(
+                ctx.vsix_agent,
+                validated_url.as_str(),
+                ext_id,
+                ctx.effective_cache,
+                ctx.allow_test,
+            )?;
+            let sha256 = Sha256Hex::try_new(sha_raw)?;
+            if selected_version.is_none() {
+                selected_version = Some(SemverVersion::parse(ver_raw).map_err(|err| {
+                    VspError::IncompleteObservation(format!(
+                        "Marketplace returned invalid semver for '{ext_id}': {err}"
+                    ))
+                })?);
+            }
+            matched_targets.push((plat, sha256, validated_url));
+        }
+    }
+
+    let Some(version) = selected_version else {
+        return Ok(None);
+    };
+    if ctx.emit_stdout {
+        println!("pinned native {ext_id}@{version}");
+    }
+
+    let all_marketplace = matched_targets
+        .iter()
+        .all(|(_, _, url)| matches!(url, RefreshVsixUrl::Marketplace(_)));
+    if all_marketplace {
+        let mut domain_targets = BTreeMap::new();
+        for (plat, sha256, url) in matched_targets {
+            if let RefreshVsixUrl::Marketplace(vsix_url) = url {
+                domain_targets.insert(plat, LockTargetDigest { sha256, vsix_url });
+            }
+        }
+        Ok(Some(RefreshedLockEntry::Domain(LockEntry::Tier1(
+            Tier1Lock::VerifiedPlatform {
+                version,
+                verified_at: Some(ctx.now),
+                targets: domain_targets,
+            },
+        ))))
+    } else {
+        // Astra A16 invariant: non-universal entries never declare flat top-level `sha256` or
+        // `vsixUrl`, and `targets` keys are strictly concrete `HostPlatform` values.
+        let mut raw_targets = BTreeMap::new();
+        for (plat, sha256, url) in matched_targets {
+            raw_targets.insert(
+                plat.as_str().to_string(),
+                RawLockTargetDigestDto {
+                    sha256: sha256.into_inner(),
+                    vsix_url: url.as_str().to_string(),
+                },
+            );
+        }
+        Ok(Some(RefreshedLockEntry::TestFixtureRaw(RawLockEntryDto {
+            sha256: None,
+            status: Some(LockEntryStatus::Verified),
+            targets: Some(raw_targets),
+            tier: 1,
+            universal: Some(false),
+            verified_at: Some(ctx.now.to_rfc3339_utc_secs()),
+            version: Some(version.into_inner()),
+            vsix_url: None,
+        })))
+    }
+}
+
+fn refresh_lockfile_with_request(req: &RefreshLockfileRequest<'_>) -> VspResult<ExitCode> {
+    let original = fs::read(req.lock_path).map_err(|err| {
+        VspError::Operational(format!("failed to read {}: {err}", req.lock_path.display()))
+    })?;
+    let lock_label = req.lock_path.display().to_string();
+    let manifest = parse_lockfile_manifest_bytes(&original, &lock_label)?;
+
+    let lock_platforms: Vec<HostPlatform> = manifest
+        .platforms
+        .iter()
+        .copied()
+        .filter_map(|p| HostPlatform::try_from(p).ok())
+        .collect();
 
     let mp_agent = build_marketplace_http_agent();
-    let vsix_agent = build_vsix_http_agent(allow_test);
-    let effective_cache = if opts.dry_run { None } else { cache_dir };
-    let now = now_rfc3339_utc();
+    let vsix_agent = build_vsix_http_agent(req.allow_test);
+    let ctx = LockfileRefreshContext {
+        mp_agent: &mp_agent,
+        vsix_agent: &vsix_agent,
+        api_url: req.api_url,
+        effective_cache: if req.dry_run { None } else { req.cache_dir },
+        allow_test: req.allow_test,
+        now: Rfc3339Timestamp::now_utc(),
+        emit_stdout: !req.quiet && !req.json,
+    };
 
     let mut refreshed_t1_universal: Vec<String> = Vec::new();
     let mut refreshed_t1_native: Vec<String> = Vec::new();
     let mut refreshed_t2: Vec<String> = Vec::new();
     let mut skipped_native: Vec<String> = Vec::new();
 
-    for (ext_id, entry) in entries.iter_mut() {
-        let Some(obj) = entry.as_object_mut() else {
-            continue;
-        };
-        let tier = obj.get("tier").and_then(Value::as_u64);
-        match tier {
-            Some(1) => {
-                let is_universal = obj.get("universal").and_then(Value::as_bool) == Some(true);
-                if is_universal {
-                    let versions =
-                        query_marketplace_extension_versions(&mp_agent, ext_id, api_url)?;
-                    let chosen = versions
-                        .into_iter()
-                        .find(|v| {
-                            !v.is_prerelease
-                                && v.target_platform
-                                    .as_deref()
-                                    .is_none_or(|tp| tp.eq_ignore_ascii_case("universal"))
-                                && v.vsix_url.is_some()
-                        })
-                        .ok_or_else(|| {
-                            VspError::IncompleteObservation(format!(
-                                "no stable universal VSIX version found on Marketplace for '{ext_id}'"
-                            ))
-                        })?;
-                    let vsix_url = chosen.vsix_url.unwrap_or_default();
-                    validate_vsix_url(&vsix_url, allow_test)?;
-                    let sha256 = download_and_cache_vsix_with_agent(
-                        &vsix_agent,
-                        &vsix_url,
-                        ext_id,
-                        effective_cache,
-                        allow_test,
-                    )?;
-                    if !opts.quiet && !opts.json {
-                        println!("pinned {}@{} ({})", ext_id, chosen.version, sha256);
-                    }
-                    obj.insert("status".to_string(), Value::String("verified".to_string()));
-                    obj.insert("version".to_string(), Value::String(chosen.version));
-                    obj.insert("sha256".to_string(), Value::String(sha256.clone()));
-                    obj.insert("vsixUrl".to_string(), Value::String(vsix_url.clone()));
-                    obj.insert("verifiedAt".to_string(), Value::String(now.clone()));
-                    let mut targets = obj
-                        .get("targets")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    targets.insert(
-                        "universal".to_string(),
-                        serde_json::json!({ "sha256": sha256, "vsixUrl": vsix_url }),
-                    );
-                    obj.insert("targets".to_string(), Value::Object(targets));
-                    refreshed_t1_universal.push(ext_id.clone());
-                } else {
-                    // Platform-specific Tier 1 (`universal: false`): query per-platform targets.
-                    let versions =
-                        query_marketplace_extension_versions(&mp_agent, ext_id, api_url)?;
-                    let mut new_targets = serde_json::Map::new();
-                    let mut selected_version: Option<String> = None;
+    let mut domain_extensions: BTreeMap<String, LockEntry> = BTreeMap::new();
+    let mut raw_extensions: BTreeMap<String, RawLockEntryDto> = BTreeMap::new();
+    let mut used_test_fixture_url = false;
 
-                    for plat in &lock_platforms {
-                        let matched = versions.iter().find(|v| {
-                            !v.is_prerelease
-                                && v.target_platform
-                                    .as_deref()
-                                    .is_some_and(|tp| tp.eq_ignore_ascii_case(plat))
-                                && v.vsix_url.is_some()
-                        });
-                        if let Some(ver_info) = matched {
-                            if let Some(vsix_url) = ver_info.vsix_url.as_deref() {
-                                validate_vsix_url(vsix_url, allow_test)?;
-                                let sha = download_and_cache_vsix_with_agent(
-                                    &vsix_agent,
-                                    vsix_url,
-                                    ext_id,
-                                    effective_cache,
-                                    allow_test,
-                                )?;
-                                if selected_version.is_none() {
-                                    selected_version = Some(ver_info.version.clone());
-                                }
-                                new_targets.insert(
-                                    plat.clone(),
-                                    serde_json::json!({ "sha256": sha, "vsixUrl": vsix_url }),
-                                );
-                            }
-                        }
+    for (ext_id, entry) in &manifest.extensions {
+        match entry {
+            LockEntry::Tier1(
+                Tier1Lock::VerifiedUniversal { .. }
+                | Tier1Lock::PendingRefresh {
+                    universal: Some(true),
+                    ..
+                },
+            ) => {
+                match refresh_tier1_universal(&ctx, ext_id)? {
+                    RefreshedLockEntry::Domain(updated) => {
+                        raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(&updated));
+                        domain_extensions.insert(ext_id.clone(), updated);
                     }
-
-                    if let Some(ver) = selected_version {
-                        // Astra A16 invariant: non-universal entries must never declare flat
-                        // top-level `sha256` or `vsixUrl`.
-                        obj.remove("sha256");
-                        obj.remove("vsixUrl");
-                        obj.insert("status".to_string(), Value::String("verified".to_string()));
-                        obj.insert("version".to_string(), Value::String(ver.clone()));
-                        obj.insert("verifiedAt".to_string(), Value::String(now.clone()));
-                        obj.insert("targets".to_string(), Value::Object(new_targets));
-                        if !opts.quiet && !opts.json {
-                            println!("pinned native {ext_id}@{ver}");
-                        }
-                        refreshed_t1_native.push(ext_id.clone());
-                    } else {
-                        skipped_native.push(ext_id.clone());
+                    RefreshedLockEntry::TestFixtureRaw(raw) => {
+                        used_test_fixture_url = true;
+                        raw_extensions.insert(ext_id.clone(), raw);
                     }
                 }
+                refreshed_t1_universal.push(ext_id.clone());
             }
-            Some(2) => {
-                // Tier 2 version locking: find the latest stable semver version from Marketplace.
-                let versions = query_marketplace_extension_versions(&mp_agent, ext_id, api_url)?;
-                if let Some(ver_info) = versions
+            LockEntry::Tier1(
+                Tier1Lock::VerifiedPlatform { .. }
+                | Tier1Lock::PendingRefresh {
+                    universal: Some(false) | None,
+                    ..
+                },
+            ) => match refresh_tier1_platform(&ctx, ext_id, &lock_platforms)? {
+                Some(RefreshedLockEntry::Domain(updated)) => {
+                    raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(&updated));
+                    domain_extensions.insert(ext_id.clone(), updated);
+                    refreshed_t1_native.push(ext_id.clone());
+                }
+                Some(RefreshedLockEntry::TestFixtureRaw(raw)) => {
+                    used_test_fixture_url = true;
+                    raw_extensions.insert(ext_id.clone(), raw);
+                    refreshed_t1_native.push(ext_id.clone());
+                }
+                None => {
+                    raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(entry));
+                    domain_extensions.insert(ext_id.clone(), entry.clone());
+                    skipped_native.push(ext_id.clone());
+                }
+            },
+            LockEntry::Tier2(t2) => {
+                let universal = match t2 {
+                    Tier2Lock::Verified { universal, .. }
+                    | Tier2Lock::PendingRefresh { universal } => *universal,
+                };
+                let versions =
+                    query_marketplace_extension_versions(ctx.mp_agent, ext_id, ctx.api_url)?;
+                let updated = if let Some(parsed_ver) = versions
                     .iter()
-                    .find(|v| !v.is_prerelease && semver::Version::parse(&v.version).is_ok())
+                    .filter(|v| !v.is_prerelease)
+                    .find_map(|v| SemverVersion::parse(&v.version).ok())
                 {
-                    obj.insert("status".to_string(), Value::String("verified".to_string()));
-                    obj.insert(
-                        "version".to_string(),
-                        Value::String(ver_info.version.clone()),
-                    );
-                    obj.insert("verifiedAt".to_string(), Value::String(now.clone()));
-                    if !opts.quiet && !opts.json {
-                        println!("locked Tier 2 {}@{}", ext_id, ver_info.version);
+                    if ctx.emit_stdout {
+                        println!("locked Tier 2 {ext_id}@{parsed_ver}");
                     }
                     refreshed_t2.push(ext_id.clone());
-                }
+                    LockEntry::Tier2(Tier2Lock::Verified {
+                        universal,
+                        version: parsed_ver,
+                        verified_at: Some(ctx.now),
+                    })
+                } else {
+                    entry.clone()
+                };
+                raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(&updated));
+                domain_extensions.insert(ext_id.clone(), updated);
             }
-            _ => {}
+            LockEntry::Tier3 => {
+                raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(entry));
+                domain_extensions.insert(ext_id.clone(), LockEntry::Tier3);
+            }
         }
     }
 
@@ -295,40 +648,69 @@ fn refresh_lockfile_with_endpoint(
     all_refreshed.extend(refreshed_t1_native.iter().cloned());
     all_refreshed.extend(refreshed_t2.iter().cloned());
 
-    if !opts.dry_run {
-        let content = to_canonical_json_string(&doc)?;
-        write_file_atomic(lock_path, content.as_bytes(), 0o644, true)?;
+    if !req.dry_run {
+        let content = if used_test_fixture_url {
+            let raw_out = RawLockfileDto {
+                extensions: raw_extensions,
+                note: manifest.note.clone(),
+                pin_required: manifest.pin_required,
+                platforms: manifest
+                    .platforms
+                    .iter()
+                    .map(|p| p.as_str().to_string())
+                    .collect(),
+                version: manifest.version,
+            };
+            to_canonical_json_string(&raw_out)?
+        } else {
+            let updated_manifest = LockfileManifest {
+                version: manifest.version,
+                note: manifest.note.clone(),
+                pin_required: manifest.pin_required,
+                platforms: manifest.platforms.clone(),
+                extensions: domain_extensions,
+            };
+            to_canonical_json_string(&updated_manifest)?
+        };
+        write_file_atomic(req.lock_path, content.as_bytes(), 0o644, true)?;
 
         // Reload through the real loader. A lock that the loader rejects must not stay on disk.
-        if !allow_test {
-            if let Err(err) = crate::schema_loader::load_schema_from_dir(catalog_root) {
-                write_file_atomic(lock_path, &original, 0o644, true)?;
+        if !req.allow_test {
+            if let Err(err) = crate::schema_loader::load_schema_from_dir(req.catalog_root) {
+                write_file_atomic(req.lock_path, &original, 0o644, true)?;
                 return Err(VspError::Operational(format!(
                     "refreshed {} failed verification and was restored: {err}",
-                    lock_path.display()
+                    req.lock_path.display()
                 )));
             }
         }
     }
 
-    if opts.json {
-        let payload = serde_json::json!({
-            "status": if opts.dry_run { "dry_run" } else { "refreshed" },
-            "dryRun": opts.dry_run,
-            "path": lock_path.display().to_string(),
-            "count": all_refreshed.len(),
-            "refreshed": all_refreshed,
-            "refreshedTier1Universal": refreshed_t1_universal,
-            "refreshedTier1PlatformSpecific": refreshed_t1_native,
-            "refreshedTier2": refreshed_t2,
-            "skippedPlatformSpecific": skipped_native,
-        });
+    if req.json {
+        let payload = DevPinsReportDto {
+            count: all_refreshed.len(),
+            dry_run: Some(req.dry_run),
+            errors: None,
+            path: Some(req.lock_path.display().to_string()),
+            pending_tier1: None,
+            pending_tier2: None,
+            pin_required: None,
+            refreshed: Some(all_refreshed),
+            refreshed_tier1_platform_specific: Some(refreshed_t1_native),
+            refreshed_tier1_universal: Some(refreshed_t1_universal),
+            refreshed_tier2: Some(refreshed_t2),
+            skipped_platform_specific: Some(skipped_native),
+            source: None,
+            status: if req.dry_run { "dry_run" } else { "refreshed" }.to_string(),
+            strict_release_gate: None,
+            verified: None,
+        };
         print!("{}", to_canonical_json_string(&payload)?);
-    } else if !opts.quiet {
-        let verb = if opts.dry_run { "Would write" } else { "Wrote" };
+    } else if !req.quiet {
+        let verb = if req.dry_run { "Would write" } else { "Wrote" };
         println!(
             "{verb} {} ({} Tier 1 universal, {} Tier 1 platform-specific, {} Tier 2 refreshed; {} platform-specific unchanged)",
-            lock_path.display(),
+            req.lock_path.display(),
             refreshed_t1_universal.len(),
             refreshed_t1_native.len(),
             refreshed_t2.len(),
@@ -336,13 +718,6 @@ fn refresh_lockfile_with_endpoint(
         );
     }
     Ok(ExitCode::Ok)
-}
-
-fn marketplace_api_url() -> String {
-    env::var("VSP_MARKETPLACE_API_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MARKETPLACE_API_URL.to_string())
 }
 
 /// Validates (`--check`) or refreshes (`--refresh`) `vsp.lock.json` (v2.2 layout) or
@@ -389,170 +764,227 @@ pub fn run_dev_pins_with_options(
     catalog: &WorkspaceCatalog,
     opts: DevPinsOptions,
 ) -> VspResult<ExitCode> {
-    if opts.check && opts.refresh {
-        return Err(VspError::UsageOrConfig(
-            "vsp dev pins: cannot combine --check and --refresh".to_string(),
-        ));
-    }
+    let action = opts.action()?;
+    run_dev_pins_with_action(catalog, action, opts.json, opts.quiet)
+}
 
-    if opts.refresh {
-        let env_pins = pins_file_override_path();
-        let pins_path = if let Some(path) = env_pins {
-            path
-        } else {
-            if catalog_is_embedded(catalog) {
-                return Err(VspError::UsageOrConfig(
-                    "vsp dev pins --refresh requires --catalog <REPO_DIR> when using embedded defaults"
-                        .to_string(),
-                ));
-            }
-            // A v2.2 catalog is locked by `vsp.lock.json`. Refresh that file: the
-            // loader never reads `catalog/extension-pins.json` in this layout.
-            let lock_path = catalog.root.join("vsp.lock.json");
-            if lock_path.is_file() {
-                return refresh_lockfile(&catalog.root, &lock_path, opts);
-            }
-            catalog.root.join("catalog/extension-pins.json")
-        };
+/// Executes a pre-validated [`PinsAction`] against `vsp.lock.json` or
+/// `catalog/extension-pins.json`.
+///
+/// # Errors
+///
+/// Returns [`VspError::UsageOrConfig`] when refreshing embedded defaults without `--catalog`,
+/// [`VspError::Operational`] on manifest format errors, [`VspError::SafetyRefusal`] on unsafe
+/// VSIX URLs, or [`VspError::IncompleteObservation`] (exit `7`) if Marketplace fails.
+pub fn run_dev_pins_with_action(
+    catalog: &WorkspaceCatalog,
+    action: PinsAction,
+    json: bool,
+    quiet: bool,
+) -> VspResult<ExitCode> {
+    let settings = RuntimeSettings::from_env();
 
-        let mut target_ids: BTreeSet<String> =
-            DEFAULT_PIN_IDS.iter().map(|id| (*id).to_string()).collect();
-        if let PinsLoadState::Loaded(existing) = &catalog.pins {
-            for k in existing.pins.keys() {
-                target_ids.insert(k.to_ascii_lowercase());
-            }
-        }
-
-        let api_url = marketplace_api_url();
-        let allow_test = allow_test_pin_urls();
-        let mp_agent = build_marketplace_http_agent();
-        let vsix_agent = build_vsix_http_agent(allow_test);
-        let cache_dir = (!opts.dry_run).then(|| resolve_vsix_cache_dir(None));
-        let now = now_rfc3339_utc();
-        let mut pins = BTreeMap::new();
-        for ext_id in &target_ids {
-            let mut pin = query_marketplace_universal_pin_with_agent(&mp_agent, ext_id, &api_url)?;
-            let digest = download_and_cache_vsix_with_agent(
-                &vsix_agent,
-                &pin.vsix_url,
-                ext_id,
-                cache_dir.as_deref(),
-                allow_test,
-            )?;
-            pin.sha256 = digest;
-            pin.verified_at = Some(now.clone());
-            if !opts.quiet && !opts.json {
-                println!("pinned {}@{} ({})", ext_id, pin.version, pin.sha256);
-            }
-            pins.insert(ext_id.clone(), pin);
-        }
-
-        let loaded_pin_required = match &catalog.pins {
-            PinsLoadState::Loaded(existing) => existing.pin_required,
-            _ => false,
-        };
-        let manifest = ExtensionPinsManifest {
-            version: 1,
-            note: Some(
-                "Install-time verified SHA-256 VSIX pins for universal core/UX extensions. Refresh via vsp dev pins --refresh."
-                    .to_string(),
-            ),
-            pin_required: loaded_pin_required,
-            pins,
-        };
-
-        if !opts.dry_run {
-            let content = to_canonical_json_string(&manifest)?;
-            write_file_atomic(&pins_path, content.as_bytes(), 0o644, true)?;
-        }
-
-        if opts.json {
-            let payload = serde_json::json!({
-                "status": if opts.dry_run { "dry_run" } else { "refreshed" },
-                "dryRun": opts.dry_run,
-                "path": pins_path.display().to_string(),
-                "count": manifest.pins.len(),
-            });
-            print!("{}", to_canonical_json_string(&payload)?);
-        } else if !opts.quiet {
-            let verb = if opts.dry_run { "Would write" } else { "Wrote" };
-            println!("{verb} {}", pins_path.display());
-        }
-        return Ok(ExitCode::Ok);
-    }
-
-    // Default or `--check`: validate v2.2 `vsp.lock.json` when using v2.2 layout without an
-    // explicit `ARTAGON_VSCODE_PINS_FILE` override; otherwise validate flat pins manifest.
-    if catalog.is_v2_layout() && pins_file_override_path().is_none() {
-        return check_v2_lockfile(catalog, opts);
-    }
-
-    match &catalog.pins {
-        PinsLoadState::Loaded(manifest) => {
-            let mut errors = Vec::new();
-            for (k, pin) in &manifest.pins {
-                if k != &k.to_ascii_lowercase() {
-                    errors.push(format!("non-lowercase pin key: {k}"));
-                }
-                if !is_valid_sha256_hex(&pin.sha256) {
-                    errors.push(format!("invalid sha256 for pin {k}"));
-                }
-                if !is_valid_marketplace_vsix_url(&pin.vsix_url) {
-                    errors.push(format!("invalid vsix_url for pin {k}: {}", pin.vsix_url));
-                }
-                if pin.version.is_empty() || semver::Version::parse(&pin.version).is_err() {
-                    errors.push(format!(
-                        "invalid semver version for pin {k}: {}",
-                        pin.version
+    match action {
+        PinsAction::Refresh { dry_run } => {
+            let pins_path = if let Some(path) = settings.pins_file_override.clone() {
+                path
+            } else {
+                if catalog_is_embedded(catalog) {
+                    return Err(VspError::UsageOrConfig(
+                        "vsp dev pins --refresh requires --catalog <REPO_DIR> when using embedded defaults"
+                            .to_string(),
                     ));
                 }
-            }
-
-            let source_label = pins_file_override_path().map_or_else(
-                || "catalog/extension-pins.json".to_string(),
-                |p| p.display().to_string(),
-            );
-
-            if opts.json {
-                let payload = serde_json::json!({
-                    "source": source_label,
-                    "status": if errors.is_empty() { "ok" } else { "failed" },
-                    "count": manifest.pins.len(),
-                    "pinRequired": manifest.pin_required,
-                    "errors": errors,
-                });
-                print!("{}", to_canonical_json_string(&payload)?);
-            } else if errors.is_empty() {
-                if !opts.quiet {
-                    println!(
-                        "{source_label}: {} valid pinned extension(s)",
-                        manifest.pins.len()
+                // A v2.2 catalog is locked by `vsp.lock.json`. Refresh that file: the
+                // loader never reads `catalog/extension-pins.json` in this layout.
+                let lock_path = catalog.root.join("vsp.lock.json");
+                if lock_path.is_file() {
+                    return refresh_lockfile(
+                        &catalog.root,
+                        &lock_path,
+                        dry_run,
+                        json,
+                        quiet,
+                        &settings,
                     );
                 }
-            } else {
-                for e in &errors {
-                    eprintln!("FAILED: {e}");
+                catalog.root.join("catalog/extension-pins.json")
+            };
+
+            let mut target_ids: BTreeSet<String> =
+                DEFAULT_PIN_IDS.iter().map(|id| (*id).to_string()).collect();
+            if let PinsLoadState::Loaded(existing) = &catalog.pins {
+                for k in existing.pins.keys() {
+                    target_ids.insert(k.to_ascii_lowercase());
                 }
             }
 
-            if errors.is_empty() {
-                Ok(ExitCode::Ok)
-            } else {
-                Ok(ExitCode::Operational)
+            let api_url = settings.effective_marketplace_api_url();
+            let allow_test = settings.allow_test_pin_urls;
+            let mp_agent = build_marketplace_http_agent();
+            let vsix_agent = build_vsix_http_agent(allow_test);
+            let cache_dir = (!dry_run).then(|| settings.effective_vsix_cache_dir(None));
+            let now = Rfc3339Timestamp::now_utc();
+            let mut pins = BTreeMap::new();
+            for ext_id in &target_ids {
+                let mut pin =
+                    query_marketplace_universal_pin_with_agent(&mp_agent, ext_id, api_url)?;
+                let digest = download_and_cache_vsix_with_agent(
+                    &vsix_agent,
+                    pin.vsix_url_str(),
+                    ext_id,
+                    cache_dir.as_deref(),
+                    allow_test,
+                )?;
+                let sha = Sha256Hex::try_new(digest)?;
+                pin.sha256 = Some(sha);
+                pin.verified_at = Some(now);
+                if !quiet && !json {
+                    println!("pinned {}@{} ({})", ext_id, pin.version, pin.sha256_str());
+                }
+                pins.insert(ext_id.clone(), pin);
+            }
+
+            let loaded_pin_required = match &catalog.pins {
+                PinsLoadState::Loaded(existing) => existing.pin_required,
+                _ => false,
+            };
+            let manifest = ExtensionPinsManifest {
+                version: 1,
+                note: Some(
+                    "Install-time verified SHA-256 VSIX pins for universal core/UX extensions. Refresh via vsp dev pins --refresh."
+                        .to_string(),
+                ),
+                pin_required: loaded_pin_required,
+                pins,
+            };
+
+            if !dry_run {
+                let content = to_canonical_json_string(&manifest)?;
+                write_file_atomic(&pins_path, content.as_bytes(), 0o644, true)?;
+            }
+
+            if json {
+                let payload = DevPinsReportDto {
+                    count: manifest.pins.len(),
+                    dry_run: Some(dry_run),
+                    errors: None,
+                    path: Some(pins_path.display().to_string()),
+                    pending_tier1: None,
+                    pending_tier2: None,
+                    pin_required: None,
+                    refreshed: None,
+                    refreshed_tier1_platform_specific: None,
+                    refreshed_tier1_universal: None,
+                    refreshed_tier2: None,
+                    skipped_platform_specific: None,
+                    source: None,
+                    status: if dry_run { "dry_run" } else { "refreshed" }.to_string(),
+                    strict_release_gate: None,
+                    verified: None,
+                };
+                print!("{}", to_canonical_json_string(&payload)?);
+            } else if !quiet {
+                let verb = if dry_run { "Would write" } else { "Wrote" };
+                println!("{verb} {}", pins_path.display());
+            }
+            Ok(ExitCode::Ok)
+        }
+        PinsAction::Check {
+            strict_release_gate,
+        } => {
+            // Default or `--check`: validate v2.2 `vsp.lock.json` when using v2.2 layout without an
+            // explicit `ARTAGON_VSCODE_PINS_FILE` override; otherwise validate flat pins manifest.
+            if catalog.is_v2_layout() && settings.pins_file_override.is_none() {
+                return check_v2_lockfile(catalog, strict_release_gate, json, quiet);
+            }
+
+            match &catalog.pins {
+                PinsLoadState::Loaded(manifest) => {
+                    let mut errors = Vec::new();
+                    for (k, pin) in &manifest.pins {
+                        if k != &k.to_ascii_lowercase() {
+                            errors.push(format!("non-lowercase pin key: {k}"));
+                        }
+                        if pin.sha256.is_none() {
+                            errors.push(format!("invalid sha256 for pin {k}"));
+                        }
+                        if !pin
+                            .vsix_url
+                            .as_ref()
+                            .is_some_and(PinVsixUrl::is_marketplace)
+                        {
+                            errors.push(format!(
+                                "invalid vsix_url for pin {k}: {}",
+                                redact_url_userinfo(pin.vsix_url_str())
+                            ));
+                        }
+                    }
+
+                    let source_label = settings.pins_file_override.as_ref().map_or_else(
+                        || "catalog/extension-pins.json".to_string(),
+                        |p| p.display().to_string(),
+                    );
+                    let passed = errors.is_empty();
+
+                    if json {
+                        let payload = DevPinsReportDto {
+                            count: manifest.pins.len(),
+                            dry_run: None,
+                            errors: Some(errors),
+                            path: None,
+                            pending_tier1: None,
+                            pending_tier2: None,
+                            pin_required: Some(manifest.pin_required),
+                            refreshed: None,
+                            refreshed_tier1_platform_specific: None,
+                            refreshed_tier1_universal: None,
+                            refreshed_tier2: None,
+                            skipped_platform_specific: None,
+                            source: Some(source_label),
+                            status: if passed { "ok" } else { "failed" }.to_string(),
+                            strict_release_gate: None,
+                            verified: None,
+                        };
+                        print!("{}", to_canonical_json_string(&payload)?);
+                    } else if passed {
+                        if !quiet {
+                            println!(
+                                "{source_label}: {} valid pinned extension(s)",
+                                manifest.pins.len()
+                            );
+                        }
+                    } else {
+                        for e in &errors {
+                            eprintln!("FAILED: {e}");
+                        }
+                    }
+
+                    if passed {
+                        Ok(ExitCode::Ok)
+                    } else {
+                        Ok(ExitCode::Operational)
+                    }
+                }
+                PinsLoadState::Missing(path) => Err(VspError::Operational(format!(
+                    "missing extension pins manifest: {}",
+                    path.display()
+                ))),
+                PinsLoadState::Invalid { path, error } => Err(VspError::Operational(format!(
+                    "invalid extension pins manifest {}: {error}",
+                    path.display()
+                ))),
             }
         }
-        PinsLoadState::Missing(path) => Err(VspError::Operational(format!(
-            "missing extension pins manifest: {}",
-            path.display()
-        ))),
-        PinsLoadState::Invalid { path, error } => Err(VspError::Operational(format!(
-            "invalid extension pins manifest {}: {error}",
-            path.display()
-        ))),
     }
 }
 
-fn check_v2_lockfile(catalog: &WorkspaceCatalog, opts: DevPinsOptions) -> VspResult<ExitCode> {
+fn check_v2_lockfile(
+    catalog: &WorkspaceCatalog,
+    strict_release_gate: bool,
+    json: bool,
+    quiet: bool,
+) -> VspResult<ExitCode> {
     let lockfile = load_lockfile_strict(catalog)?.ok_or_else(|| {
         VspError::Operational("missing vsp.lock.json in v2.2 catalog".to_string())
     })?;
@@ -566,114 +998,58 @@ fn check_v2_lockfile(catalog: &WorkspaceCatalog, opts: DevPinsOptions) -> VspRes
         if k != &k.to_ascii_lowercase() {
             errors.push(format!("vsp.lock.json: non-lowercase key: {k}"));
         }
-        match entry.tier {
-            1 => {
-                if entry.status == Some(LockEntryStatus::PendingRefresh) {
-                    pending_t1 += 1;
-                    if opts.strict_release_gate {
-                        errors.push(format!(
-                            "vsp.lock.json: Tier 1 entry '{k}' is pending_refresh (blocked by release gate)"
-                        ));
-                    }
-                    continue;
-                }
-                if entry.status != Some(LockEntryStatus::Verified) {
+        match entry {
+            LockEntry::Tier1(Tier1Lock::PendingRefresh { .. }) => {
+                pending_t1 += 1;
+                if strict_release_gate {
                     errors.push(format!(
-                        "vsp.lock.json: Tier 1 entry '{k}' missing verified/pending_refresh status"
-                    ));
-                    continue;
-                }
-                verified_count += 1;
-                if entry
-                    .version
-                    .as_deref()
-                    .is_none_or(|v| semver::Version::parse(v).is_err())
-                {
-                    errors.push(format!(
-                        "vsp.lock.json: invalid semver version for Tier 1 '{k}': {:?}",
-                        entry.version
+                        "vsp.lock.json: Tier 1 entry '{k}' is pending_refresh (blocked by release gate)"
                     ));
                 }
-                if entry.universal == Some(false) {
-                    if entry.sha256.is_some() || entry.vsix_url.is_some() {
-                        errors.push(format!(
-                            "vsp.lock.json: non-universal Tier 1 '{k}' must not declare top-level sha256/vsixUrl"
-                        ));
-                    }
-                    if entry.targets.is_empty() {
-                        errors.push(format!(
-                            "vsp.lock.json: verified non-universal Tier 1 '{k}' has no platform targets"
-                        ));
-                    }
-                } else {
-                    let sha = entry.sha256.as_deref().unwrap_or("");
-                    let url = entry.vsix_url.as_deref().unwrap_or("");
-                    if !is_valid_sha256_hex(sha) {
-                        errors.push(format!("vsp.lock.json: invalid sha256 for Tier 1 '{k}'"));
-                    }
-                    if !is_valid_marketplace_vsix_url(url) {
-                        errors.push(format!(
-                            "vsp.lock.json: invalid vsixUrl for Tier 1 '{k}': {url}"
-                        ));
-                    }
-                }
-                for (plat, tgt) in &entry.targets {
-                    if !is_valid_sha256_hex(&tgt.sha256) {
-                        errors.push(format!(
-                            "vsp.lock.json: invalid sha256 for Tier 1 '{k}' target '{plat}'"
-                        ));
-                    }
-                    if !is_valid_marketplace_vsix_url(&tgt.vsix_url) {
-                        errors.push(format!(
-                            "vsp.lock.json: invalid vsixUrl for Tier 1 '{k}' target '{plat}': {}",
-                            tgt.vsix_url
-                        ));
-                    }
-                }
             }
-            2 => {
-                if entry.status == Some(LockEntryStatus::PendingRefresh)
-                    || entry.version.as_deref().is_none_or(str::is_empty)
-                {
-                    pending_t2 += 1;
-                    if opts.strict_release_gate {
-                        errors.push(format!(
-                            "vsp.lock.json: Tier 2 entry '{k}' is pending_refresh / unpinned (blocked by release gate)"
-                        ));
-                    }
-                    continue;
-                }
+            LockEntry::Tier1(
+                Tier1Lock::VerifiedUniversal { .. } | Tier1Lock::VerifiedPlatform { .. },
+            ) => {
                 verified_count += 1;
-                if let Some(ver) = entry.version.as_deref() {
-                    if semver::Version::parse(ver).is_err() {
-                        errors.push(format!(
-                            "vsp.lock.json: invalid semver version for Tier 2 '{k}': {ver}"
-                        ));
-                    }
+            }
+            LockEntry::Tier2(Tier2Lock::PendingRefresh { .. }) => {
+                pending_t2 += 1;
+                if strict_release_gate {
+                    errors.push(format!(
+                        "vsp.lock.json: Tier 2 entry '{k}' is pending_refresh / unpinned (blocked by release gate)"
+                    ));
                 }
             }
-            3 => {}
-            other => {
-                errors.push(format!("vsp.lock.json: unexpected tier {other} for '{k}'"));
+            LockEntry::Tier2(Tier2Lock::Verified { .. }) => {
+                verified_count += 1;
             }
+            LockEntry::Tier3 => {}
         }
     }
 
-    if opts.json {
-        let payload = serde_json::json!({
-            "source": "vsp.lock.json",
-            "status": if errors.is_empty() { "ok" } else { "failed" },
-            "count": lockfile.extensions.len(),
-            "verified": verified_count,
-            "pendingTier1": pending_t1,
-            "pendingTier2": pending_t2,
-            "pinRequired": lockfile.pin_required,
-            "strictReleaseGate": opts.strict_release_gate,
-            "errors": errors,
-        });
+    let passed = errors.is_empty();
+    if json {
+        let payload = DevPinsReportDto {
+            count: lockfile.extensions.len(),
+            dry_run: None,
+            errors: Some(errors),
+            path: None,
+            pending_tier1: Some(pending_t1),
+            pending_tier2: Some(pending_t2),
+            pin_required: Some(lockfile.pin_required),
+            refreshed: None,
+            refreshed_tier1_platform_specific: None,
+            refreshed_tier1_universal: None,
+            refreshed_tier2: None,
+            skipped_platform_specific: None,
+            source: Some("vsp.lock.json".to_string()),
+            status: if passed { "ok" } else { "failed" }.to_string(),
+            strict_release_gate: Some(strict_release_gate),
+            verified: Some(verified_count),
+        };
         print!("{}", to_canonical_json_string(&payload)?);
-    } else if errors.is_empty() {
-        if !opts.quiet {
+    } else if passed {
+        if !quiet {
             println!(
                 "vsp.lock.json: {} valid lock entry(ies) ({verified_count} verified, {pending_t1} pending Tier 1, {pending_t2} pending Tier 2)",
                 lockfile.extensions.len()
@@ -685,7 +1061,7 @@ fn check_v2_lockfile(catalog: &WorkspaceCatalog, opts: DevPinsOptions) -> VspRes
         }
     }
 
-    if errors.is_empty() {
+    if passed {
         Ok(ExitCode::Ok)
     } else {
         Ok(ExitCode::Operational)
@@ -705,13 +1081,111 @@ pub struct CompatOptions {
     pub profiles: Vec<String>,
 }
 
+/// Alias for [`CompatOptions`] matching [`DevPinsOptions`], [`DevDocsOptions`], and
+/// [`DevHooksOptions`].
+pub type DevCompatOptions = CompatOptions;
+
+/// Per-extension compatibility verdict emitted by `vsp dev compat --json`.
+///
+/// Serializes strictly to `"compatible"`, `"incompatible"`, or `"NOT_FOUND"` (matching
+/// `compat-check.bats` jq assertions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum CompatStatus {
+    /// Extension `engines.vscode` range matches the target VS Code version (`"compatible"`).
+    #[serde(rename = "compatible")]
+    Compatible,
+    /// Extension `engines.vscode` range rejects the target VS Code version (`"incompatible"`).
+    #[serde(rename = "incompatible")]
+    Incompatible,
+    /// Extension was missing from Marketplace or had no published versions (`"NOT_FOUND"`).
+    #[serde(rename = "NOT_FOUND")]
+    NotFound,
+}
+
+impl CompatStatus {
+    /// Returns the exact wire string representation (`"compatible"`, `"incompatible"`, or
+    /// `"NOT_FOUND"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compatible => "compatible",
+            Self::Incompatible => "incompatible",
+            Self::NotFound => "NOT_FOUND",
+        }
+    }
+}
+
+impl fmt::Display for CompatStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for CompatStatus {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<&str> for CompatStatus {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for CompatStatus {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<CompatStatus> for &str {
+    fn eq(&self, other: &CompatStatus) -> bool {
+        *self == other.as_str()
+    }
+}
+
+/// Nested `{ "id": "..." }` identifier sub-object inside VS Code `extensions.json` entries.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ExtensionIdentifierRef {
+    /// Extension identifier (`publisher.name`).
+    pub id: String,
+}
+
+/// Single element inside a JSON-array extensions file accepted by `vsp dev compat --extensions-file`.
+///
+/// Supports both plain string IDs (`"rust-lang.rust-analyzer"`) and VS Code `extensions.json`
+/// objects (`{ "identifier": { "id": "rust-lang.rust-analyzer" } }`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum ExtensionsFileItem {
+    /// Plain string extension identifier (`"publisher.name"`).
+    Id(String),
+    /// VS Code `extensions.json` object carrying `identifier.id`.
+    Record {
+        /// Identifier sub-object carrying `id`.
+        identifier: ExtensionIdentifierRef,
+    },
+}
+
+impl ExtensionsFileItem {
+    /// Returns the extension identifier string carried by this item.
+    #[must_use]
+    pub fn extension_id(&self) -> &str {
+        match self {
+            Self::Id(id) => id.as_str(),
+            Self::Record { identifier } => identifier.id.as_str(),
+        }
+    }
+}
+
 /// Single audited extension entry emitted by `vsp dev compat --json`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompatEntry {
     /// Extension identifier (`publisher.name`).
     pub id: String,
     /// Audit status (`compatible`, `incompatible`, or `NOT_FOUND`).
-    pub status: String,
+    pub status: CompatStatus,
     /// Selected Marketplace version, if found.
     pub version: Option<String>,
     /// Declared `engines.vscode` range, if found.
@@ -721,7 +1195,7 @@ pub struct CompatEntry {
 }
 
 /// Summary counts for `vsp dev compat`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompatSummary {
     /// Total unique extension IDs audited.
     pub total: usize,
@@ -734,7 +1208,7 @@ pub struct CompatSummary {
 }
 
 /// Complete structured report emitted by `vsp dev compat`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompatReport {
     /// Target VS Code semver evaluated against.
     pub vscode_version: String,
@@ -760,22 +1234,16 @@ pub fn run_dev_compat(
     let vscode_ver = resolve_target_vscode_version(catalog, opts.vscode_version.as_deref())?;
     let audit_ids = collect_compat_extension_ids(catalog, opts)?;
 
-    let api_url = marketplace_api_url();
+    let settings = RuntimeSettings::from_env();
+    let api_url = settings.effective_marketplace_api_url();
     let agent = build_marketplace_http_agent();
 
-    let mut mp_extensions: Vec<Value> = Vec::new();
+    let mut mp_extensions: Vec<MarketplaceExtension> = Vec::new();
     for chunk in audit_ids.chunks(40) {
-        let resp = query_marketplace_compat_batch(&agent, &api_url, chunk, 529)?;
-        let arr = resp
-            .pointer("/results/0/extensions")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                VspError::IncompleteObservation(
-                    "compat: Marketplace API response has no results[0].extensions array (verification incomplete)"
-                        .to_string(),
-                )
-            })?;
-        mp_extensions.extend(arr.iter().cloned());
+        let request = ExtensionQueryRequest::for_compat_batch(chunk, FLAGS_COMPAT_LATEST);
+        let resp = post_extension_query(&agent, api_url, &request, "compat batch")?;
+        let arr = resp.first_result_extensions()?;
+        mp_extensions.extend_from_slice(arr);
     }
 
     let mut entries = Vec::with_capacity(audit_ids.len());
@@ -784,24 +1252,11 @@ pub fn run_dev_compat(
     let mut not_found = 0usize;
 
     for id in &audit_ids {
-        let id_lc = id.to_ascii_lowercase();
-        let found = mp_extensions.iter().find(|ext| {
-            let p = ext
-                .pointer("/publisher/publisherName")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let n = ext
-                .get("extensionName")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            format!("{p}.{n}").eq_ignore_ascii_case(&id_lc)
-        });
-
-        let Some(ext_obj) = found else {
+        let Some(ext_obj) = mp_extensions.iter().find(|ext| ext.matches_id(id)) else {
             not_found += 1;
             entries.push(CompatEntry {
                 id: id.clone(),
-                status: "NOT_FOUND".to_string(),
+                status: CompatStatus::NotFound,
                 version: None,
                 engine: None,
                 prerelease: false,
@@ -809,13 +1264,11 @@ pub fn run_dev_compat(
             continue;
         };
 
-        let Some((mut ver, mut eng, mut pre)) =
-            pick_extension_version(ext_obj).map_err(|why| incomplete_engine_evidence(id, &why))?
-        else {
+        let Some(mut selected) = ext_obj.pick_compat_version(id)? else {
             not_found += 1;
             entries.push(CompatEntry {
                 id: id.clone(),
-                status: "NOT_FOUND".to_string(),
+                status: CompatStatus::NotFound,
                 version: None,
                 engine: None,
                 prerelease: false,
@@ -823,50 +1276,39 @@ pub fn run_dev_compat(
             continue;
         };
 
-        if pre {
+        if selected.prerelease {
+            let fb_req = ExtensionQueryRequest::for_compat_batch(
+                std::slice::from_ref(id),
+                FLAGS_COMPAT_ALL_VERSIONS,
+            );
             let fb_resp =
-                query_marketplace_compat_batch(&agent, &api_url, std::slice::from_ref(id), 17)?;
-            let fb_ext = fb_resp
-                .pointer("/results/0/extensions")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().find(|e| {
-                        let p = e
-                            .pointer("/publisher/publisherName")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let n = e.get("extensionName").and_then(Value::as_str).unwrap_or("");
-                        format!("{p}.{n}").eq_ignore_ascii_case(&id_lc)
-                    })
-                })
-                .ok_or_else(|| {
-                    VspError::IncompleteObservation(format!(
-                        "compat: verification unavailable for '{id}' (missing stable history)"
-                    ))
-                })?;
-            if let Some((fb_ver, fb_eng, false)) = pick_extension_version(fb_ext)
-                .map_err(|why| incomplete_engine_evidence(id, &why))?
-            {
-                ver = fb_ver;
-                eng = fb_eng;
-                pre = false;
+                post_extension_query(&agent, api_url, &fb_req, &format!("compat '{id}'"))?;
+            let fb_ext = fb_resp.find_extension(id)?.ok_or_else(|| {
+                VspError::IncompleteObservation(format!(
+                    "compat: verification unavailable for '{id}' (missing stable history)"
+                ))
+            })?;
+            if let Some(fb_selected) = fb_ext.pick_compat_version(id)? {
+                if !fb_selected.prerelease {
+                    selected = fb_selected;
+                }
             }
         }
 
-        let is_compat = semver_satisfies(&vscode_ver, &eng);
+        let is_compat = semver_satisfies(&vscode_ver, &selected.engine);
         let status = if is_compat {
             compatible += 1;
-            "compatible"
+            CompatStatus::Compatible
         } else {
             incompatible += 1;
-            "incompatible"
+            CompatStatus::Incompatible
         };
         entries.push(CompatEntry {
             id: id.clone(),
-            status: status.to_string(),
-            version: Some(ver),
-            engine: Some(eng),
-            prerelease: pre,
+            status,
+            version: Some(selected.version),
+            engine: Some(selected.engine),
+            prerelease: selected.prerelease,
         });
     }
 
@@ -893,7 +1335,7 @@ pub fn run_dev_compat(
             report.summary.not_found
         );
         for item in &report.extensions {
-            if item.status != "compatible" {
+            if item.status != CompatStatus::Compatible {
                 eprintln!(
                     "  {}: {} (version={}, engine={})",
                     item.status,
@@ -933,10 +1375,8 @@ fn resolve_target_vscode_version(
         }
     }
     if let Some(scopes) = &catalog.setting_scopes {
-        if !scopes.vscode_version.is_empty() {
-            if let Ok(clean) = parse_clean_semver(&scopes.vscode_version) {
-                return Ok(clean);
-            }
+        if let Ok(clean) = parse_clean_semver(scopes.vscode_version.as_str()) {
+            return Ok(clean);
         }
     }
     Err(VspError::IncompleteObservation(
@@ -946,18 +1386,9 @@ fn resolve_target_vscode_version(
 }
 
 fn parse_clean_semver(raw: &str) -> VspResult<String> {
-    let base = raw
-        .trim()
-        .trim_start_matches('v')
-        .split('-')
-        .next()
-        .unwrap_or("");
-    let parsed = semver::Version::parse(base)
-        .map_err(|_| VspError::UsageOrConfig(format!("invalid VS Code semver version: '{raw}'")))?;
-    Ok(format!(
-        "{}.{}.{}",
-        parsed.major, parsed.minor, parsed.patch
-    ))
+    CleanSemver::parse(raw)
+        .map(|ver| ver.to_string())
+        .map_err(VspError::from)
 }
 
 fn collect_compat_extension_ids(
@@ -986,13 +1417,9 @@ fn collect_compat_extension_ids(
         let raw = fs::read_to_string(file).map_err(|err| {
             VspError::Operational(format!("failed to read {}: {err}", file.display()))
         })?;
-        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    push_ci(s);
-                } else if let Some(s) = item.pointer("/identifier/id").and_then(Value::as_str) {
-                    push_ci(s);
-                }
+        if let Ok(items) = serde_json::from_str::<Vec<ExtensionsFileItem>>(&raw) {
+            for item in items {
+                push_ci(item.extension_id());
             }
         } else {
             for line in raw.lines() {
@@ -1022,101 +1449,6 @@ fn collect_compat_extension_ids(
     }
 
     Ok(ids)
-}
-
-fn query_marketplace_compat_batch(
-    agent: &ureq::Agent,
-    api_url: &str,
-    ids: &[String],
-    flags: u32,
-) -> VspResult<Value> {
-    let criteria: Vec<Value> = ids
-        .iter()
-        .map(|id| serde_json::json!({ "filterType": 7, "value": id }))
-        .collect();
-    let payload = serde_json::json!({
-        "filters": [{
-            "criteria": criteria,
-            "pageNumber": 1,
-            "pageSize": 100
-        }],
-        "assetTypes": [],
-        "flags": flags
-    });
-    let mut resp = agent
-        .post(api_url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json;api-version=3.0-preview.1")
-        .send_json(&payload)
-        .map_err(|err| {
-            VspError::IncompleteObservation(format!(
-                "compat: Marketplace API request failed: {err}"
-            ))
-        })?;
-    let val: Value = resp
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024 * 1024)
-        .read_json()
-        .map_err(|err| {
-            VspError::IncompleteObservation(format!(
-                "compat: Marketplace API returned malformed JSON: {err}"
-            ))
-        })?;
-    if !val.get("results").is_some_and(Value::is_array) {
-        return Err(VspError::IncompleteObservation(
-            "compat: Marketplace API response missing results array".to_string(),
-        ));
-    }
-    Ok(val)
-}
-
-fn incomplete_engine_evidence(ext_id: &str, why: &str) -> VspError {
-    VspError::IncompleteObservation(format!(
-        "compat: verification unavailable for '{ext_id}' ({why})"
-    ))
-}
-
-fn pick_extension_version(ext_obj: &Value) -> Result<Option<(String, String, bool)>, String> {
-    let Some(versions) = ext_obj.get("versions").and_then(Value::as_array) else {
-        return Ok(None);
-    };
-    if versions.is_empty() {
-        return Ok(None);
-    }
-    let is_pre = |v: &Value| {
-        v.get("properties")
-            .and_then(Value::as_array)
-            .is_some_and(|props| {
-                props.iter().any(|p| {
-                    p.get("key").and_then(Value::as_str)
-                        == Some("Microsoft.VisualStudio.Code.PreRelease")
-                        && p.get("value").and_then(Value::as_str) == Some("true")
-                })
-            })
-    };
-    let (chosen, pre) = match versions.iter().find(|v| !is_pre(v)) {
-        Some(stable) => (stable, false),
-        None => (&versions[0], true),
-    };
-    let ver = chosen
-        .get("version")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "version entry has no version string".to_string())?
-        .to_string();
-    let engine = chosen
-        .get("properties")
-        .and_then(Value::as_array)
-        .and_then(|props| {
-            props.iter().find(|p| {
-                p.get("key").and_then(Value::as_str) == Some("Microsoft.VisualStudio.Code.Engine")
-            })
-        })
-        .and_then(|p| p.get("value").and_then(Value::as_str))
-        .filter(|range| !range.trim().is_empty())
-        .ok_or_else(|| format!("version {ver} has no Microsoft.VisualStudio.Code.Engine property"))?
-        .to_string();
-    Ok(Some((ver, engine, pre)))
 }
 
 /// Evaluates whether `vscode_ver` (`major.minor.patch`) satisfies a VS Code `engines.vscode`
@@ -1245,13 +1577,26 @@ pub fn run_dev_docs_with_options(
     catalog: &WorkspaceCatalog,
     opts: DevDocsOptions,
 ) -> VspResult<ExitCode> {
-    if opts.check && opts.write {
-        return Err(VspError::UsageOrConfig(
-            "vsp dev docs: cannot combine --check and --write".to_string(),
-        ));
-    }
-    let write_mode = opts.write;
-    let should_write = write_mode && !opts.dry_run;
+    let action = opts.action()?;
+    run_dev_docs_with_action(catalog, action, opts.json, opts.quiet)
+}
+
+/// Executes a pre-validated [`DocsAction`] against repository documentation sentinel blocks.
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] on missing source files or malformed marker pairs.
+pub fn run_dev_docs_with_action(
+    catalog: &WorkspaceCatalog,
+    action: DocsAction,
+    json: bool,
+    quiet: bool,
+) -> VspResult<ExitCode> {
+    let (write_mode, dry_run) = match action {
+        DocsAction::Check => (false, false),
+        DocsAction::Write { dry_run } => (true, dry_run),
+    };
+    let should_write = write_mode && !dry_run;
     let mut drifts = Vec::new();
     let mut updated = Vec::new();
     let docs_root = if catalog_is_embedded(catalog) {
@@ -1394,33 +1739,32 @@ pub fn run_dev_docs_with_options(
         }
     }
 
-    let mode_label = if opts.dry_run {
-        "dry_run"
-    } else if write_mode {
-        "write"
-    } else {
-        "check"
+    let mode_label = match action {
+        DocsAction::Check => "check",
+        DocsAction::Write { dry_run: false } => "write",
+        DocsAction::Write { dry_run: true } => "dry_run",
     };
+    let in_sync = drifts.is_empty();
 
-    if opts.json {
-        let payload = serde_json::json!({
-            "mode": mode_label,
-            "dryRun": opts.dry_run,
-            "inSync": drifts.is_empty(),
-            "updated": updated,
-            "drifts": drifts,
-        });
+    if json {
+        let payload = DevDocsReportDto {
+            drifts,
+            dry_run,
+            in_sync,
+            mode: mode_label.to_string(),
+            updated,
+        };
         print!("{}", to_canonical_json_string(&payload)?);
-    } else if !opts.quiet {
+    } else if !quiet {
         if write_mode {
             if updated.is_empty() {
                 println!("ok: all docs already in sync");
-            } else if opts.dry_run {
+            } else if dry_run {
                 println!("would update: {}", updated.join(", "));
             } else {
                 println!("updated: {}", updated.join(", "));
             }
-        } else if drifts.is_empty() {
+        } else if in_sync {
             println!("ok: RUST-DOCS-POLICY and README.md matrix blocks are in sync");
         } else {
             for d in &drifts {
@@ -1429,7 +1773,7 @@ pub fn run_dev_docs_with_options(
         }
     }
 
-    if drifts.is_empty() {
+    if in_sync {
         Ok(ExitCode::Ok)
     } else {
         Ok(ExitCode::Operational)
@@ -1699,14 +2043,12 @@ pub fn run_dev_hooks_with_options(repo_root: &Path, opts: DevHooksOptions) -> Vs
 
     if opts.dry_run {
         if opts.json {
-            print!(
-                "{}",
-                to_canonical_json_string(&serde_json::json!({
-                    "status": "dry_run",
-                    "dryRun": true,
-                    "hooksPath": target,
-                }))?
-            );
+            let payload = DevHooksReportDto {
+                dry_run: Some(true),
+                hooks_path: target.to_string(),
+                status: "dry_run".to_string(),
+            };
+            print!("{}", to_canonical_json_string(&payload)?);
         } else if !opts.quiet {
             println!("vsp dev hooks (dry-run): would set core.hooksPath = {target}");
         }
@@ -1742,13 +2084,12 @@ pub fn run_dev_hooks_with_options(repo_root: &Path, opts: DevHooksOptions) -> Vs
             )));
         }
         if opts.json {
-            print!(
-                "{}",
-                to_canonical_json_string(&serde_json::json!({
-                    "status": "installed",
-                    "hooksPath": target,
-                }))?
-            );
+            let payload = DevHooksReportDto {
+                dry_run: None,
+                hooks_path: target.to_string(),
+                status: "installed".to_string(),
+            };
+            print!("{}", to_canonical_json_string(&payload)?);
         } else if !opts.quiet {
             println!("vsp dev hooks: set core.hooksPath = {target}");
         }
@@ -1757,13 +2098,12 @@ pub fn run_dev_hooks_with_options(repo_root: &Path, opts: DevHooksOptions) -> Vs
 
     if current == target {
         if opts.json {
-            print!(
-                "{}",
-                to_canonical_json_string(&serde_json::json!({
-                    "status": "already_installed",
-                    "hooksPath": target,
-                }))?
-            );
+            let payload = DevHooksReportDto {
+                dry_run: None,
+                hooks_path: target.to_string(),
+                status: "already_installed".to_string(),
+            };
+            print!("{}", to_canonical_json_string(&payload)?);
         } else if !opts.quiet {
             println!("vsp dev hooks: already installed (core.hooksPath = {target})");
         }
@@ -1892,16 +2232,32 @@ mod tests {
     /// Astra A03: missing engine metadata is missing evidence, not `*`.
     #[test]
     fn missing_engine_metadata_is_not_treated_as_compatible() {
-        let with_engine = serde_json::json!({"versions": [{"version": "1.2.3", "properties": [
-            {"key": "Microsoft.VisualStudio.Code.Engine", "value": "^1.80.0"}]}]});
-        assert_eq!(
-            pick_extension_version(&with_engine),
-            Ok(Some(("1.2.3".to_string(), "^1.80.0".to_string(), false)))
+        use crate::marketplace::SelectedCompatVersion;
+
+        let parse_ext = |val: serde_json::Value| -> MarketplaceExtension {
+            serde_json::from_value(val).expect("parse marketplace ext")
+        };
+
+        let with_engine = parse_ext(
+            serde_json::json!({"versions": [{"version": "1.2.3", "properties": [
+            {"key": "Microsoft.VisualStudio.Code.Engine", "value": "^1.80.0"}]}]}),
         );
-        let explicit_star = serde_json::json!({"versions": [{"version": "1.0.0", "properties": [
-            {"key": "Microsoft.VisualStudio.Code.Engine", "value": "*"}]}]});
+        assert_eq!(
+            with_engine
+                .pick_compat_version("a.b")
+                .expect("valid engine"),
+            Some(SelectedCompatVersion {
+                version: "1.2.3".to_string(),
+                engine: "^1.80.0".to_string(),
+                prerelease: false,
+            })
+        );
+        let explicit_star = parse_ext(
+            serde_json::json!({"versions": [{"version": "1.0.0", "properties": [
+            {"key": "Microsoft.VisualStudio.Code.Engine", "value": "*"}]}]}),
+        );
         assert!(matches!(
-            pick_extension_version(&explicit_star),
+            explicit_star.pick_compat_version("a.b"),
             Ok(Some(_))
         ));
 
@@ -1912,15 +2268,17 @@ mod tests {
                 {"key": "Microsoft.VisualStudio.Code.Engine", "value": " "}]}]}),
             serde_json::json!({"versions": [{"properties": []}]}),
         ] {
-            assert!(pick_extension_version(&missing).is_err(), "{missing}");
+            let ext = parse_ext(missing.clone());
+            let err = ext
+                .pick_compat_version("a.b")
+                .expect_err(&format!("expected err for {missing}"));
+            assert_eq!(err.exit_code(), ExitCode::IncompleteObservation);
         }
         assert_eq!(
-            pick_extension_version(&serde_json::json!({"versions": []})),
-            Ok(None)
-        );
-        assert_eq!(
-            incomplete_engine_evidence("a.b", "x").exit_code(),
-            ExitCode::IncompleteObservation
+            parse_ext(serde_json::json!({"versions": []}))
+                .pick_compat_version("a.b")
+                .expect("empty versions"),
+            None
         );
     }
 
@@ -2143,21 +2501,17 @@ mod tests {
             }
         });
 
-        let code = refresh_lockfile_with_endpoint(
-            tmp.path(),
-            &lock_path,
-            DevPinsOptions {
-                check: false,
-                refresh: true,
-                strict_release_gate: false,
-                dry_run: true,
-                json: false,
-                quiet: true,
-            },
-            &format!("http://{addr}/query"),
-            true,
-            Some(&cache_dir),
-        )
+        let api_url = format!("http://{addr}/query");
+        let code = refresh_lockfile_with_request(&RefreshLockfileRequest {
+            catalog_root: tmp.path(),
+            lock_path: &lock_path,
+            dry_run: true,
+            json: false,
+            quiet: true,
+            api_url: &api_url,
+            allow_test: true,
+            cache_dir: Some(&cache_dir),
+        })
         .expect("dry-run refresh");
         assert_eq!(code, ExitCode::Ok);
         assert_eq!(

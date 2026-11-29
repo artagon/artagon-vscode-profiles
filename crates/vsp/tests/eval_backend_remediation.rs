@@ -36,11 +36,13 @@ use vsp::dev_ops::{
 use vsp::doctor::{run_doctor, run_doctor_with_options, CheckSeverity};
 use vsp::exit_codes::ExitCode;
 use vsp::jsonc::parse_jsonc_value;
+use vsp::model::TypedJsonValue;
 use vsp::provenance::{now_rfc3339_utc, ProfileProvenance};
 use vsp::resolver::sha256_hex;
 use vsp::schema_loader::{
-    load_embedded, load_from_dir, DefaultProfileExpectation, LockEntry, LockEntryStatus,
+    load_embedded, load_from_dir, DefaultProfileExpectation, LockEntry, Tier2Lock,
 };
+use vsp::types::{Rfc3339Timestamp, SemverVersion};
 use vsp::user_config::parse_user_config;
 
 fn vsp_bin() -> PathBuf {
@@ -1288,8 +1290,7 @@ exit 0
         pol.default_profile_expectations.insert(
             "custom.auditPolicyKey".to_string(),
             DefaultProfileExpectation {
-                expected: json!(true),
-                value_type: "boolean".to_string(),
+                expected: TypedJsonValue::Boolean(true),
                 reason: "custom org security floor".to_string(),
             },
         );
@@ -1551,16 +1552,11 @@ fn dev_ops_platform_tier1_tier2_refresh_cache_warm_strict_gate_and_dry_run() {
     let mut clean_lock = verified_cat.lockfile.clone().expect("lockfile");
     clean_lock.extensions = BTreeMap::from([(
         "aaron-bond.better-comments".to_string(),
-        LockEntry {
-            tier: 2,
+        LockEntry::Tier2(Tier2Lock::Verified {
             universal: Some(true),
-            status: Some(LockEntryStatus::Verified),
-            version: Some("3.20.0".to_string()),
-            sha256: None,
-            vsix_url: None,
-            verified_at: Some("2026-11-25T00:00:00Z".to_string()),
-            targets: BTreeMap::new(),
-        },
+            version: SemverVersion::parse("3.20.0").expect("semver"),
+            verified_at: Some(Rfc3339Timestamp::parse("2026-11-25T00:00:00Z").expect("ts")),
+        }),
     )]);
     verified_cat.lockfile = Some(clean_lock);
     verified_cat.root = PathBuf::from("<embedded>");

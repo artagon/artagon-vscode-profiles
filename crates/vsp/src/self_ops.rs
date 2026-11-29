@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::exit_codes::{VspError, VspResult};
-use crate::vscode::home_dir;
+use crate::settings::RuntimeSettings;
 
 /// Name of the primary command link created by `vsp self install`.
 pub const VSP_LINK_NAME: &str = "vsp";
@@ -132,13 +132,7 @@ pub fn current_executable() -> VspResult<PathBuf> {
 /// A relative `XDG_BIN_HOME` value is ignored.
 #[must_use]
 pub fn default_bin_dir() -> PathBuf {
-    if let Ok(val) = env::var("XDG_BIN_HOME") {
-        let trimmed = val.trim_end_matches('/');
-        if trimmed.starts_with('/') {
-            return PathBuf::from(trimmed);
-        }
-    }
-    home_dir().join(".local/bin")
+    RuntimeSettings::from_env().effective_xdg_bin_home()
 }
 
 /// Returns the stable path of the executable `canonical_exe`, for use as a link target.

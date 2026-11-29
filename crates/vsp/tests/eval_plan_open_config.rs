@@ -19,6 +19,7 @@
 
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -35,9 +36,10 @@ use vsp::plan::{
     compute_plan, compute_plan_with_extras, ExtensionChangeKind, PlanExtras, PlanOptions,
     SettingChangeKind,
 };
-use vsp::schema_loader::{load_embedded, LockEntryStatus};
+use vsp::schema_loader::{load_embedded, LockEntry, LockTargetDigest, Tier1Lock, Tier2Lock};
 use vsp::self_ops::{self, LinkAction};
 use vsp::sync::PruneMode;
+use vsp::types::{HostPlatform, MarketplaceVsixUrl, SemverVersion, Sha256Hex};
 use vsp::user_config::{
     apply_user_config, load_user_config_scoped, parse_user_config, UserConfigScope,
 };
@@ -355,34 +357,43 @@ fn opus06_plan_populates_lock_status_and_would_refuse_and_honors_allow_unlocked(
     // verified Tier 1, pending Tier 1, version Tier 2, unlocked Tier 3, and user-unlocked extras.
     if let Some(lockfile) = catalog.lockfile.as_mut() {
         if let Some(entry) = lockfile.extensions.get_mut("anthropic.claude-code") {
-            entry.tier = 1;
-            entry.universal = Some(false);
-            entry.status = Some(LockEntryStatus::PendingRefresh);
-            entry.version = None;
-            entry.sha256 = None;
-            entry.vsix_url = None;
-            entry.targets.clear();
+            *entry = LockEntry::Tier1(Tier1Lock::PendingRefresh {
+                universal: Some(false),
+                include_empty_targets: true,
+            });
         }
         if let Some(entry) = lockfile.extensions.get_mut("tamasfe.even-better-toml") {
-            entry.tier = 2;
-            entry.status = Some(LockEntryStatus::Verified);
-            entry.version = Some("0.21.2".to_string());
+            *entry = LockEntry::Tier2(Tier2Lock::Verified {
+                universal: Some(true),
+                version: SemverVersion::parse("0.21.2").expect("semver"),
+                verified_at: None,
+            });
         }
         // Verify host-platform lookup on a native Tier 1 entry vs universal verified entry.
         if let Some(entry) = lockfile.extensions.get_mut("rust-lang.rust-analyzer") {
-            entry.tier = 1;
-            entry.universal = Some(false);
-            entry.status = Some(LockEntryStatus::Verified);
-            entry.targets.clear();
-            entry.targets.insert(
-                host_platform.to_string(),
-                vsp::schema_loader::LockTargetDigest {
-                    sha256: "a".repeat(64),
-                    vsix_url:
-                        "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/rust-lang/vsextensions/rust-analyzer/0.3.2000/vspackage"
-                            .to_string(),
-                },
-            );
+            let digest = LockTargetDigest {
+                sha256: Sha256Hex::try_new("a".repeat(64)).expect("sha256"),
+                vsix_url: MarketplaceVsixUrl::parse(
+                    "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/rust-lang/vsextensions/rust-analyzer/0.3.2000/vspackage",
+                )
+                .expect("vsix url"),
+            };
+            let version = SemverVersion::parse("0.3.2000").expect("semver");
+            *entry = if let Ok(hp) = HostPlatform::parse(host_platform) {
+                LockEntry::Tier1(Tier1Lock::VerifiedPlatform {
+                    version,
+                    verified_at: None,
+                    targets: BTreeMap::from([(hp, digest)]),
+                })
+            } else {
+                LockEntry::Tier1(Tier1Lock::VerifiedUniversal {
+                    version,
+                    digest,
+                    verified_at: None,
+                    include_universal_target: false,
+                    explicit_universal: true,
+                })
+            };
         }
     }
 

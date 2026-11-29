@@ -45,21 +45,28 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use garde::Validate;
+use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use serde_with::{serde_as, DefaultOnNull};
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::jsonc::parse_jsonc_value;
 use crate::model::{
-    is_valid_module_id, AiMode, ExtensionStatus, ProfileRecipe, UxPreset, WorkspaceCatalog,
+    AiMode, ExtensionStatus, ProfileRecipe, ScopedOverrides, UxPreset, WorkspaceCatalog,
 };
 use crate::policy::check_autonomy_denylist;
 use crate::provenance::{ensure_no_symlink_components, write_file_atomic};
 use crate::resolver::{
     merge_json_object_into, recursive_object_multiply, resolve_profile_recipe, BundleAdditions,
 };
+use crate::types::{ExactExtensionId, PackId, SettingOverrideKey, UserProfileId};
+use crate::validation::{
+    deserialize_with_path, ErrorClass, FieldPath, PathSegment, ValidationAccumulator,
+    ValidationCode, ValidationError, ValidationIssue,
+};
 use crate::vscode::{resolve_xdg_config_home, trusted_xdg_config_home};
-use crate::vsix::is_valid_extension_id_syntax;
 
 /// Supported user configuration schema version (`"version": 1`).
 pub const USER_CONFIG_VERSION: u64 = 1;
@@ -72,6 +79,27 @@ const MAX_USER_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Key names that would grant publisher-wide trust (compared after normalization).
 const TRUST_KEYS: &[&str] = &["trust", "publishers", "trustedpublishers"];
+
+/// Allowed keys on the root user configuration object (`$schema` is explicitly allowed).
+const ROOT_ALLOWED_KEYS: &[&str] = &["$schema", "version", "defaults", "profiles"];
+
+/// Allowed keys on the `defaults` object.
+const DEFAULTS_ALLOWED_KEYS: &[&str] = &["ux", "ai", "rtkTerminal"];
+
+/// Allowed keys on each `profiles.<name>` object.
+const PROFILE_ALLOWED_KEYS: &[&str] = &[
+    "description",
+    "extends",
+    "with",
+    "without",
+    "overrides",
+    "extraExtensions",
+];
+
+/// Canonical rejection message for wildcard or publisher-wide trust keys.
+const TRUST_KEY_REJECT_MSG: &str = "publisher trust is not configurable; wildcard or \
+    publisher-wide trust is rejected and catalog-external extensions are allowed by exact ID \
+    only (use profiles.<name>.extraExtensions)";
 
 /// Personal defaults from the `defaults` object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -243,16 +271,12 @@ impl UserOverlay {
         let mut out = Vec::new();
         for extra in self.extras_for(name) {
             let context = format!("user profile '{name}'");
-            if !is_exact_extension_id(&extra.id) {
-                return Err(VspError::SafetyRefusal(format!(
-                    "{context}: '{}' is not an exact extension ID",
-                    extra.id
-                )));
+            let exact = ExactExtensionId::try_new(&extra.id)
+                .map_err(|err| VspError::SafetyRefusal(format!("{context}: {err}")))?;
+            if catalog.is_blocked_publisher(exact.as_str()) {
+                return Err(blocked_publisher_error(exact.as_str(), &context));
             }
-            if catalog.is_blocked_publisher(&extra.id) {
-                return Err(blocked_publisher_error(&extra.id, &context));
-            }
-            let record = catalog.extension_record(&extra.id);
+            let record = catalog.extension_record(exact.as_str());
             let tier_still_valid = match extra.tier {
                 ExtensionTrustTier::UserUnlocked => record.is_none(),
                 ExtensionTrustTier::Catalog => {
@@ -502,6 +526,392 @@ fn check_user_config_permissions(_path: &Path, _meta: &fs::Metadata) -> VspResul
     Ok(())
 }
 
+/// Raw wire DTO for the `defaults` object in personal user configuration (`config.jsonc`).
+///
+/// Captures unrecognized keys in [`Self::unknown`] (never bare `deny_unknown_fields`) so
+/// Stage 1 validation rejects publisher-trust keys (`trust`, `publishers`, `trustedPublishers`)
+/// with the canonical `"exact ID only"` diagnostic.
+#[serde_as]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
+pub struct RawUserDefaultsDto {
+    /// Optional default UX preset (`"crisp"`, `"retina"`, or `"default"`).
+    #[serde(default)]
+    #[garde(custom(validate_optional_ux))]
+    #[schemars(schema_with = "ux_preset_option_schema")]
+    pub ux: Option<String>,
+
+    /// Optional default AI mode (`"full"`, `"copilot"`, or `"off"`).
+    #[serde(default)]
+    #[garde(custom(validate_optional_ai))]
+    #[schemars(schema_with = "ai_mode_option_schema")]
+    pub ai: Option<String>,
+
+    /// Optional RTK terminal toggle (`rtkTerminal`).
+    #[serde(default)]
+    #[garde(skip)]
+    pub rtk_terminal: Option<bool>,
+
+    /// Unrecognized keys captured for Stage 1 trust-key and unknown-key validation.
+    #[serde(flatten)]
+    #[garde(custom(validate_defaults_unknown_keys))]
+    #[schemars(skip)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+/// Raw wire DTO for one custom profile entry under `profiles.<name>` in `config.jsonc`.
+///
+/// Every nullable optional collection and string field pairs `#[serde(default)]` with
+/// `#[serde_as(as = "DefaultOnNull")]` so both omitted keys and explicit JSON `null` normalize
+/// cleanly to empty defaults.
+#[serde_as]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
+pub struct RawUserProfileDto {
+    /// Optional human-readable description (`description`), treating omitted or `null` as empty.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub description: String,
+
+    /// Optional catalog preset or pack ID to extend (`extends`).
+    #[serde(default)]
+    #[garde(custom(validate_optional_pack_id))]
+    #[schemars(schema_with = "pack_id_option_schema")]
+    pub extends: Option<String>,
+
+    /// Optional pack IDs to add (`with`), treating omitted or `null` as empty.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(inner(custom(validate_pack_id_elem)))]
+    pub with: Vec<String>,
+
+    /// Optional pack IDs to exclude (`without`), treating omitted or `null` as empty.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(inner(custom(validate_pack_id_elem)))]
+    pub without: Vec<String>,
+
+    /// Optional profile-scope setting overrides (`overrides`), treating omitted or `null` as empty.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(custom(validate_overrides_keys))]
+    pub overrides: Map<String, Value>,
+
+    /// Optional exact `publisher.name` extension IDs (`extraExtensions`), treating omitted or
+    /// `null` as empty.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(
+        rename("extraExtensions"),
+        inner(custom(validate_exact_extension_id_elem))
+    )]
+    pub extra_extensions: Vec<String>,
+
+    /// Unrecognized keys captured for Stage 1 trust-key and unknown-key validation.
+    #[serde(flatten)]
+    #[garde(custom(validate_profile_unknown_keys))]
+    #[schemars(skip)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+/// Raw wire DTO for the root personal user configuration document (`config.jsonc`).
+///
+/// Accepts optional root `"$schema"` and captures unrecognized keys in [`Self::unknown`]
+/// instead of using bare `deny_unknown_fields` so publisher-trust keys (`trust`, `publishers`,
+/// `trustedPublishers`) emit the canonical `"exact ID only"` diagnostic.
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
+pub struct RawUserConfigDto {
+    /// Optional JSON Schema URI (`"$schema"`), accepted and ignored at runtime.
+    #[serde(rename = "$schema", default)]
+    #[garde(skip)]
+    pub schema: Option<String>,
+
+    /// Required user configuration schema version (must equal [`USER_CONFIG_VERSION`], `1`).
+    #[garde(custom(validate_config_version))]
+    #[schemars(range(min = 1, max = 1))]
+    pub version: u64,
+
+    /// Optional personal defaults (`defaults`), treating omitted or explicit `null` as empty.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub defaults: RawUserDefaultsDto,
+
+    /// Optional custom profile definitions (`profiles`), treating omitted or explicit `null` as
+    /// empty.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive, custom(validate_profile_keys))]
+    pub profiles: BTreeMap<String, RawUserProfileDto>,
+
+    /// Unrecognized root keys captured for Stage 1 trust-key and unknown-key validation.
+    #[serde(flatten)]
+    #[garde(custom(validate_root_unknown_keys))]
+    #[schemars(skip)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+/// Mirror of [`RawUserConfigDto`] without `#[serde(flatten)]` used only when Phase 1
+/// deserialization fails so `serde_path_to_error` streams without `Content` buffering and
+/// reports the exact nested [`FieldPath`] of any schema or type mismatch.
+#[serde_as]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserConfigPathProbe {
+    #[serde(rename = "$schema", default)]
+    _schema: Option<String>,
+    #[serde(rename = "version")]
+    _version: u64,
+    #[serde(default, rename = "defaults")]
+    #[serde_as(as = "DefaultOnNull")]
+    _defaults: UserDefaultsPathProbe,
+    #[serde(default, rename = "profiles")]
+    #[serde_as(as = "DefaultOnNull")]
+    _profiles: BTreeMap<String, UserProfilePathProbe>,
+}
+
+/// Mirror of [`RawUserDefaultsDto`] without `#[serde(flatten)]` for exact Phase 1 field paths.
+#[serde_as]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserDefaultsPathProbe {
+    #[serde(default, rename = "ux")]
+    _ux: Option<String>,
+    #[serde(default, rename = "ai")]
+    _ai: Option<String>,
+    #[serde(default, rename = "rtkTerminal")]
+    _rtk_terminal: Option<bool>,
+}
+
+/// Mirror of [`RawUserProfileDto`] without `#[serde(flatten)]` for exact Phase 1 field paths.
+#[serde_as]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserProfilePathProbe {
+    #[serde(default, rename = "description")]
+    #[serde_as(as = "DefaultOnNull")]
+    _description: String,
+    #[serde(default, rename = "extends")]
+    _extends: Option<String>,
+    #[serde(default, rename = "with")]
+    #[serde_as(as = "DefaultOnNull")]
+    _with: Vec<String>,
+    #[serde(default, rename = "without")]
+    #[serde_as(as = "DefaultOnNull")]
+    _without: Vec<String>,
+    #[serde(default, rename = "overrides")]
+    #[serde_as(as = "DefaultOnNull")]
+    _overrides: Map<String, Value>,
+    #[serde(default, rename = "extraExtensions")]
+    #[serde_as(as = "DefaultOnNull")]
+    _extra_extensions: Vec<String>,
+}
+
+fn ux_preset_option_schema(_gen: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": ["string", "null"],
+        "enum": ["crisp", "retina", "default", null]
+    })
+}
+
+fn ai_mode_option_schema(_gen: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": ["string", "null"],
+        "enum": ["full", "copilot", "off", null]
+    })
+}
+
+fn pack_id_option_schema(_gen: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": ["string", "null"],
+        "pattern": "^[a-z0-9][a-z0-9-]*$"
+    })
+}
+
+impl TryFrom<(RawUserConfigDto, PathBuf)> for UserConfig {
+    type Error = ValidationError;
+
+    fn try_from((raw, path): (RawUserConfigDto, PathBuf)) -> Result<Self, Self::Error> {
+        let label = path.display().to_string();
+        let source = format!("invalid user config {label}");
+        let mut acc = ValidationAccumulator::new(source);
+
+        // Stage 1: unknown/trust keys, schema version, defaults enums, and newtype syntax
+        // (all exit 4). Must finish/checkpoint cleanly BEFORE Stage 2 deny-list checks (exit 5).
+        collect_unknown_key_issues(
+            &raw.unknown,
+            ROOT_ALLOWED_KEYS,
+            &FieldPath::root(),
+            &mut acc,
+        );
+
+        if let Err(err) = validate_config_version(&raw.version, &()) {
+            acc.push(
+                FieldPath::from_key("version"),
+                ValidationCode::UnsupportedVersion,
+                ErrorClass::Config,
+                err.message().to_string(),
+            );
+        }
+
+        let defaults_path = FieldPath::from_key("defaults");
+        collect_unknown_key_issues(
+            &raw.defaults.unknown,
+            DEFAULTS_ALLOWED_KEYS,
+            &defaults_path,
+            &mut acc,
+        );
+        if let Err(report) = raw.defaults.validate() {
+            absorb_defaults_garde_report(&defaults_path, report, &mut acc);
+        }
+
+        let defaults = UserDefaults {
+            ux: raw.defaults.ux.as_deref().and_then(parse_ux_preset),
+            ai: raw.defaults.ai.as_deref().and_then(parse_ai_mode),
+            rtk_terminal: raw.defaults.rtk_terminal,
+        };
+
+        let mut profiles = BTreeMap::new();
+        for (name, raw_profile) in raw.profiles {
+            let profile_path = FieldPath::from_key("profiles").with_key(&name);
+
+            let valid_name = match UserProfileId::try_new(name.clone()) {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    acc.push_type_error(profile_path.clone(), err);
+                    None
+                }
+            };
+
+            collect_unknown_key_issues(
+                &raw_profile.unknown,
+                PROFILE_ALLOWED_KEYS,
+                &profile_path,
+                &mut acc,
+            );
+
+            if let Err(report) = raw_profile.validate() {
+                absorb_profile_garde_report(&profile_path, report, &mut acc);
+            }
+
+            let extends = raw_profile
+                .extends
+                .as_deref()
+                .and_then(|s| PackId::try_new(s).ok())
+                .map(PackId::into_inner);
+            let with = dedup_valid_pack_ids(&raw_profile.with);
+            let without = dedup_valid_pack_ids(&raw_profile.without);
+            for both in with.iter().filter(|id| without.contains(id)) {
+                acc.push(
+                    profile_path.clone(),
+                    ValidationCode::CrossFieldConflict,
+                    ErrorClass::Config,
+                    format!("'{both}' is in both \"with\" and \"without\""),
+                );
+            }
+
+            let overrides_path = profile_path.with_key("overrides");
+            validate_override_map_into(&raw_profile.overrides, &overrides_path, true, &mut acc);
+
+            let extra_extensions = dedup_valid_exact_extensions(&raw_profile.extra_extensions);
+
+            if let Some(id) = valid_name {
+                let key = id.into_inner();
+                profiles.insert(
+                    key.clone(),
+                    UserProfile {
+                        name: key,
+                        description: raw_profile.description,
+                        extends,
+                        with,
+                        without,
+                        overrides: raw_profile.overrides,
+                        extra_extensions,
+                    },
+                );
+            }
+        }
+
+        // Stage 1 checkpoint: return all Stage 1 errors (exit 4) BEFORE running Stage 2
+        // autonomy deny-list checks (exit 5).
+        acc.checkpoint()?;
+
+        // Stage 2: policy / autonomy deny-list checks (exit 5). Runs ONLY when Stage 1 is empty.
+        for profile in profiles.values() {
+            let where_ = format!("{label}: profiles.{}.overrides", profile.name);
+            let hits = check_autonomy_denylist(&Value::Object(profile.overrides.clone()), &where_);
+            if !hits.is_empty() {
+                let summary: Vec<String> = hits.into_iter().map(|v| v.message).collect();
+                acc.push(
+                    FieldPath::from_key("profiles")
+                        .with_key(&profile.name)
+                        .with_key("overrides"),
+                    ValidationCode::AutonomyPolicy,
+                    ErrorClass::Safety,
+                    format!(
+                        "autonomy/exec-override deny-list violation: {}",
+                        summary.join("; ")
+                    ),
+                );
+            }
+        }
+        acc.finish()?;
+
+        Ok(UserConfig {
+            path,
+            defaults,
+            profiles,
+        })
+    }
+}
+
+/// Parses and schema-validates user configuration text, returning structured multi-issue
+/// [`ValidationError`] diagnostics on failure.
+///
+/// `path` is recorded in [`UserConfig::path`] and used as the source label in diagnostics.
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] carrying exact [`FieldPath`]s, [`ValidationCode`]s, and
+/// [`ErrorClass`] severity (`Config` exit `4` for Phase 0/1/Stage 1 failures; `Safety` exit
+/// `5` for Stage 2 autonomy deny-list violations).
+pub fn parse_user_config_validated(text: &str, path: &Path) -> Result<UserConfig, ValidationError> {
+    let label = path.display().to_string();
+    let value = parse_jsonc_value(text, &label).map_err(|err| {
+        ValidationError::single(ValidationIssue {
+            source: "invalid user config".to_string(),
+            path: FieldPath::root(),
+            code: ValidationCode::SyntaxError,
+            class: ErrorClass::Config,
+            message: err.to_string(),
+        })
+    })?;
+
+    let source = format!("invalid user config {label}");
+    let raw =
+        match deserialize_with_path::<RawUserConfigDto, _>(&value, &source, ErrorClass::Config) {
+            Ok(dto) => dto,
+            Err(err) => {
+                if err.issues().first().is_some_and(|i| i.path.is_empty()) {
+                    let _ = deserialize_with_path::<UserConfigPathProbe, _>(
+                        &value,
+                        &source,
+                        ErrorClass::Config,
+                    )?;
+                }
+                return Err(err);
+            }
+        };
+
+    UserConfig::try_from((raw, path.to_path_buf()))
+}
+
 /// Parses and schema-validates user configuration text.
 ///
 /// `path` is recorded in [`UserConfig::path`] and used as the label in error messages. This
@@ -513,68 +923,7 @@ fn check_user_config_permissions(_path: &Path, _meta: &fs::Metadata) -> VspResul
 ///   key, wildcard trust key, invalid name or ID syntax, or a bare `overrides` key.
 /// - [`VspError::SafetyRefusal`] (exit `5`): an override matches the autonomy deny-list.
 pub fn parse_user_config(text: &str, path: &Path) -> VspResult<UserConfig> {
-    let label = path.display().to_string();
-    let value = parse_jsonc_value(text, &label)
-        .map_err(|err| VspError::UsageOrConfig(format!("invalid user config: {err}")))?;
-    let Value::Object(root) = value else {
-        return Err(config_error(&label, "", "expected a JSON object"));
-    };
-
-    reject_trust_keys(&root, &label, "")?;
-    reject_unknown_keys(
-        &root,
-        &["$schema", "version", "defaults", "profiles"],
-        &label,
-        "",
-    )?;
-
-    match root.get("version").and_then(Value::as_u64) {
-        Some(USER_CONFIG_VERSION) => {}
-        _ => {
-            return Err(config_error(
-                &label,
-                "version",
-                &format!("must be the integer {USER_CONFIG_VERSION}"),
-            ));
-        }
-    }
-
-    let defaults = match root.get("defaults") {
-        None | Some(Value::Null) => UserDefaults::default(),
-        Some(Value::Object(obj)) => parse_defaults(obj, &label)?,
-        Some(_) => return Err(config_error(&label, "defaults", "must be an object")),
-    };
-
-    let mut profiles = BTreeMap::new();
-    match root.get("profiles") {
-        None | Some(Value::Null) => {}
-        Some(Value::Object(obj)) => {
-            for (name, raw) in obj {
-                let profile = parse_profile(name, raw, &label)?;
-                profiles.insert(name.clone(), profile);
-            }
-        }
-        Some(_) => return Err(config_error(&label, "profiles", "must be an object")),
-    }
-
-    // Structural validation (exit 4) is complete. Now run the deny-list (exit 5).
-    for profile in profiles.values() {
-        let where_ = format!("{label}: profiles.{}.overrides", profile.name);
-        let hits = check_autonomy_denylist(&Value::Object(profile.overrides.clone()), &where_);
-        if !hits.is_empty() {
-            let summary: Vec<String> = hits.into_iter().map(|v| v.message).collect();
-            return Err(VspError::SafetyRefusal(format!(
-                "{where_}: autonomy/exec-override deny-list violation: {}",
-                summary.join("; ")
-            )));
-        }
-    }
-
-    Ok(UserConfig {
-        path: path.to_path_buf(),
-        defaults,
-        profiles,
-    })
+    parse_user_config_validated(text, path).map_err(ValidationError::into_vsp_error)
 }
 
 /// Adds each user profile to `catalog.profiles` as a [`ProfileRecipe`] and resolves its
@@ -591,41 +940,48 @@ pub fn parse_user_config(text: &str, path: &Path) -> VspResult<UserConfig> {
 ///   module; the module selection does not resolve; or an extra extension is superseded
 ///   or retired.
 /// - [`VspError::SafetyRefusal`] (exit `5`): an extra extension is compromised, removed, or
-///   has an unrecognized catalog status.
+///   has an unrecognized catalog status, or its publisher is blocked.
 pub fn apply_user_config(
     catalog: &mut WorkspaceCatalog,
     config: &UserConfig,
 ) -> VspResult<UserOverlay> {
     let label = config.path.display().to_string();
+    let mut acc = ValidationAccumulator::new(format!("invalid user config {label}"));
     let mut overlay = UserOverlay::default();
     let mut recipes: Vec<ProfileRecipe> = Vec::new();
 
     for (name, profile) in &config.profiles {
-        let field = format!("profiles.{name}");
+        let profile_path = FieldPath::from_key("profiles").with_key(name);
         if name == "default"
             || catalog.profiles.contains_key(name)
             || catalog.modules.contains_key(name)
             || catalog.resolve_alias(name).is_some()
         {
-            return Err(config_error(
-                &label,
-                &field,
+            acc.push(
+                profile_path.clone(),
+                ValidationCode::CrossFieldConflict,
+                ErrorClass::Config,
                 "name collides with a catalog preset, pack, legacy alias, or 'default'",
-            ));
+            );
+            continue;
         }
 
-        let recipe = build_recipe(catalog, profile, &label)?;
-        let extras = resolve_extra_extensions(catalog, profile, &label)?;
-        overlay.profiles.insert(
-            name.clone(),
-            UserProfileOverlay {
-                extends: profile.extends.clone(),
-                overrides: profile.overrides.clone(),
-                extra_extensions: extras,
-            },
-        );
-        recipes.push(recipe);
+        let recipe = build_recipe(catalog, profile, &profile_path, &mut acc);
+        let extras = resolve_extra_extensions(catalog, profile, &profile_path, &label, &mut acc);
+        if let Some(recipe) = recipe {
+            overlay.profiles.insert(
+                name.clone(),
+                UserProfileOverlay {
+                    extends: profile.extends.clone(),
+                    overrides: profile.overrides.clone(),
+                    extra_extensions: extras,
+                },
+            );
+            recipes.push(recipe);
+        }
     }
+
+    acc.finish_vsp()?;
 
     for recipe in recipes {
         let name = recipe.name.clone();
@@ -920,14 +1276,6 @@ fn string_array(items: &[String]) -> String {
     Value::Array(items.iter().cloned().map(Value::String).collect()).to_string()
 }
 
-fn config_error(label: &str, field: &str, message: &str) -> VspError {
-    if field.is_empty() {
-        VspError::UsageOrConfig(format!("invalid user config {label}: {message}"))
-    } else {
-        VspError::UsageOrConfig(format!("invalid user config {label}: {field}: {message}"))
-    }
-}
-
 fn normalize_key(key: &str) -> String {
     key.chars()
         .filter(|c| *c != '_' && *c != '-')
@@ -935,310 +1283,299 @@ fn normalize_key(key: &str) -> String {
         .collect()
 }
 
-fn reject_trust_keys(obj: &Map<String, Value>, label: &str, field: &str) -> VspResult<()> {
-    for key in obj.keys() {
-        if TRUST_KEYS.contains(&normalize_key(key).as_str()) {
-            let at = if field.is_empty() {
-                key.clone()
-            } else {
-                format!("{field}.{key}")
-            };
-            return Err(config_error(
-                label,
-                &at,
-                "publisher trust is not configurable; wildcard or publisher-wide trust is \
-                 rejected and catalog-external extensions are allowed by exact ID only \
-                 (use profiles.<name>.extraExtensions)",
-            ));
-        }
-    }
-    Ok(())
+fn is_trust_key(key: &str) -> bool {
+    TRUST_KEYS.contains(&normalize_key(key).as_str())
 }
 
-fn reject_unknown_keys(
-    obj: &Map<String, Value>,
+fn validate_config_version(version: &u64, _ctx: &()) -> garde::Result {
+    if *version == USER_CONFIG_VERSION {
+        Ok(())
+    } else {
+        Err(garde::Error::new(format!(
+            "must be the integer {USER_CONFIG_VERSION}"
+        )))
+    }
+}
+
+fn validate_unknown_map(unknown: &BTreeMap<String, Value>, allowed: &[&str]) -> garde::Result {
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let mut messages = Vec::new();
+    for key in unknown.keys().filter(|k| is_trust_key(k)) {
+        messages.push(format!("{key}: {TRUST_KEY_REJECT_MSG}"));
+    }
+    for key in unknown.keys().filter(|k| !is_trust_key(k)) {
+        messages.push(format!(
+            "{key}: unknown key (allowed: {})",
+            allowed.join(", ")
+        ));
+    }
+    Err(garde::Error::new(messages.join("; ")))
+}
+
+fn validate_root_unknown_keys(unknown: &BTreeMap<String, Value>, _ctx: &()) -> garde::Result {
+    validate_unknown_map(unknown, ROOT_ALLOWED_KEYS)
+}
+
+fn validate_defaults_unknown_keys(unknown: &BTreeMap<String, Value>, _ctx: &()) -> garde::Result {
+    validate_unknown_map(unknown, DEFAULTS_ALLOWED_KEYS)
+}
+
+fn validate_profile_unknown_keys(unknown: &BTreeMap<String, Value>, _ctx: &()) -> garde::Result {
+    validate_unknown_map(unknown, PROFILE_ALLOWED_KEYS)
+}
+
+fn collect_unknown_key_issues(
+    unknown: &BTreeMap<String, Value>,
     allowed: &[&str],
-    label: &str,
-    field: &str,
-) -> VspResult<()> {
-    for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
-            let at = if field.is_empty() {
-                key.clone()
-            } else {
-                format!("{field}.{key}")
-            };
-            return Err(config_error(
-                label,
-                &at,
-                &format!("unknown key (allowed: {})", allowed.join(", ")),
-            ));
-        }
+    parent: &FieldPath,
+    acc: &mut ValidationAccumulator,
+) {
+    // Check publisher-trust keys first so they always emit the canonical "exact ID only"
+    // diagnostic ahead of any generic unknown-key entries.
+    for key in unknown.keys().filter(|k| is_trust_key(k)) {
+        acc.push(
+            parent.with_key(key),
+            ValidationCode::ForbiddenTrustKey,
+            ErrorClass::Config,
+            TRUST_KEY_REJECT_MSG,
+        );
     }
-    Ok(())
+    for key in unknown.keys().filter(|k| !is_trust_key(k)) {
+        acc.push(
+            parent.with_key(key),
+            ValidationCode::UnknownField,
+            ErrorClass::Config,
+            format!("unknown key (allowed: {})", allowed.join(", ")),
+        );
+    }
 }
 
-fn parse_defaults(obj: &Map<String, Value>, label: &str) -> VspResult<UserDefaults> {
-    reject_trust_keys(obj, label, "defaults")?;
-    reject_unknown_keys(obj, &["ux", "ai", "rtkTerminal"], label, "defaults")?;
-
-    let ux = match obj.get("ux") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(match s.as_str() {
-            "crisp" => UxPreset::Crisp,
-            "retina" => UxPreset::Retina,
-            "default" => UxPreset::Default,
-            _ => {
-                return Err(config_error(
-                    label,
-                    "defaults.ux",
-                    "must be \"crisp\", \"retina\", or \"default\"",
-                ));
-            }
-        }),
-        Some(_) => return Err(config_error(label, "defaults.ux", "must be a string")),
-    };
-    let ai = match obj.get("ai") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(match s.as_str() {
-            "full" => AiMode::Full,
-            "copilot" => AiMode::Copilot,
-            "off" => AiMode::Off,
-            _ => {
-                return Err(config_error(
-                    label,
-                    "defaults.ai",
-                    "must be \"full\", \"copilot\", or \"off\"",
-                ));
-            }
-        }),
-        Some(_) => return Err(config_error(label, "defaults.ai", "must be a string")),
-    };
-    let rtk_terminal = match obj.get("rtkTerminal") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(b)) => Some(*b),
-        Some(_) => {
-            return Err(config_error(
-                label,
-                "defaults.rtkTerminal",
-                "must be a boolean",
-            ));
-        }
-    };
-
-    Ok(UserDefaults {
-        ux,
-        ai,
-        rtk_terminal,
-    })
-}
-
-fn parse_profile(name: &str, raw: &Value, label: &str) -> VspResult<UserProfile> {
-    let field = format!("profiles.{name}");
-    if !is_valid_module_id(name) || name.len() > 64 {
-        return Err(config_error(
-            label,
-            &field,
-            "profile name must match ^[a-z0-9][a-z0-9-]*$ and have at most 64 characters",
-        ));
-    }
-    let Value::Object(obj) = raw else {
-        return Err(config_error(label, &field, "must be an object"));
-    };
-    reject_trust_keys(obj, label, &field)?;
-    reject_unknown_keys(
-        obj,
-        &[
-            "description",
-            "extends",
-            "with",
-            "without",
-            "overrides",
-            "extraExtensions",
-        ],
-        label,
-        &field,
-    )?;
-
-    let description = match obj.get("description") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(_) => {
-            return Err(config_error(
-                label,
-                &format!("{field}.description"),
-                "must be a string",
-            ));
-        }
-    };
-
-    let extends = match obj.get("extends") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if is_valid_module_id(s) => Some(s.clone()),
-        Some(_) => {
-            return Err(config_error(
-                label,
-                &format!("{field}.extends"),
-                "must be the ID of one catalog preset or pack",
-            ));
-        }
-    };
-
-    let with = parse_module_list(obj.get("with"), label, &format!("{field}.with"))?;
-    let without = parse_module_list(obj.get("without"), label, &format!("{field}.without"))?;
-    if let Some(both) = with.iter().find(|id| without.contains(id)) {
-        return Err(config_error(
-            label,
-            &field,
-            &format!("'{both}' is in both \"with\" and \"without\""),
-        ));
-    }
-
-    let overrides = match obj.get("overrides") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(map)) => {
-            check_override_keys(map, label, &format!("{field}.overrides"), true)?;
-            map.clone()
-        }
-        Some(_) => {
-            return Err(config_error(
-                label,
-                &format!("{field}.overrides"),
-                "must be an object",
-            ));
-        }
-    };
-
-    let extra_field = format!("{field}.extraExtensions");
-    let mut extra_extensions: Vec<String> = Vec::new();
-    match obj.get("extraExtensions") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(items)) => {
-            let mut seen = BTreeSet::new();
-            for item in items {
-                let Some(id) = item.as_str() else {
-                    return Err(config_error(
-                        label,
-                        &extra_field,
-                        "must contain strings only",
-                    ));
-                };
-                if !is_exact_extension_id(id) {
-                    return Err(config_error(
-                        label,
-                        &extra_field,
-                        &format!(
-                            "'{id}' is not an exact extension ID (expected publisher.name; \
-                             wildcards and publisher-wide entries are rejected)"
-                        ),
-                    ));
-                }
-                let lc = id.to_ascii_lowercase();
-                if seen.insert(lc.clone()) {
-                    extra_extensions.push(lc);
-                }
-            }
-        }
-        Some(_) => return Err(config_error(label, &extra_field, "must be an array")),
-    }
-
-    Ok(UserProfile {
-        name: name.to_string(),
-        description,
-        extends,
-        with,
-        without,
-        overrides,
-        extra_extensions,
-    })
-}
-
-fn parse_module_list(raw: Option<&Value>, label: &str, field: &str) -> VspResult<Vec<String>> {
-    let mut out: Vec<String> = Vec::new();
+fn parse_ux_preset(raw: &str) -> Option<UxPreset> {
     match raw {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(items)) => {
-            for item in items {
-                match item.as_str() {
-                    Some(id) if is_valid_module_id(id) => {
-                        if !out.iter().any(|x| x == id) {
-                            out.push(id.to_string());
-                        }
-                    }
-                    _ => {
-                        return Err(config_error(
-                            label,
-                            field,
-                            "must contain pack IDs that match ^[a-z0-9][a-z0-9-]*$",
-                        ));
-                    }
+        "crisp" => Some(UxPreset::Crisp),
+        "retina" => Some(UxPreset::Retina),
+        "default" => Some(UxPreset::Default),
+        _ => None,
+    }
+}
+
+fn parse_ai_mode(raw: &str) -> Option<AiMode> {
+    match raw {
+        "full" => Some(AiMode::Full),
+        "copilot" => Some(AiMode::Copilot),
+        "off" => Some(AiMode::Off),
+        _ => None,
+    }
+}
+
+fn validate_optional_ux(val: &Option<String>, _ctx: &()) -> garde::Result {
+    match val.as_deref() {
+        None => Ok(()),
+        Some(s) if parse_ux_preset(s).is_some() => Ok(()),
+        Some(_) => Err(garde::Error::new(
+            "must be \"crisp\", \"retina\", or \"default\"",
+        )),
+    }
+}
+
+fn validate_optional_ai(val: &Option<String>, _ctx: &()) -> garde::Result {
+    match val.as_deref() {
+        None => Ok(()),
+        Some(s) if parse_ai_mode(s).is_some() => Ok(()),
+        Some(_) => Err(garde::Error::new(
+            "must be \"full\", \"copilot\", or \"off\"",
+        )),
+    }
+}
+
+fn validate_profile_keys(
+    profiles: &BTreeMap<String, RawUserProfileDto>,
+    _ctx: &(),
+) -> garde::Result {
+    let mut errors = Vec::new();
+    for name in profiles.keys() {
+        if let Err(err) = UserProfileId::try_new(name) {
+            errors.push(format!("{name}: {err}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(garde::Error::new(errors.join("; ")))
+    }
+}
+
+fn validate_optional_pack_id(val: &Option<String>, _ctx: &()) -> garde::Result {
+    match val.as_deref() {
+        None => Ok(()),
+        Some(s) if PackId::try_new(s).is_ok() => Ok(()),
+        Some(_) => Err(garde::Error::new(
+            "must be the ID of one catalog preset or pack",
+        )),
+    }
+}
+
+fn validate_pack_id_elem(val: &str, _ctx: &()) -> garde::Result {
+    if PackId::try_new(val).is_ok() {
+        Ok(())
+    } else {
+        Err(garde::Error::new(
+            "must contain pack IDs that match ^[a-z0-9][a-z0-9-]*$",
+        ))
+    }
+}
+
+fn validate_exact_extension_id_elem(val: &str, _ctx: &()) -> garde::Result {
+    ExactExtensionId::try_new(val)
+        .map(|_| ())
+        .map_err(|err| garde::Error::new(err.message().to_string()))
+}
+
+fn validate_overrides_keys(map: &Map<String, Value>, _ctx: &()) -> garde::Result {
+    let mut acc = ValidationAccumulator::new("");
+    validate_override_map_into(map, &FieldPath::root(), true, &mut acc);
+    match acc.finish() {
+        Ok(()) => Ok(()),
+        Err(err) => Err(garde::Error::new(err.to_string())),
+    }
+}
+
+fn validate_override_map_into(
+    map: &Map<String, Value>,
+    parent: &FieldPath,
+    allow_language_blocks: bool,
+    acc: &mut ValidationAccumulator,
+) {
+    for (key, value) in map {
+        let key_path = parent.with_key(key);
+        let parsed = if allow_language_blocks {
+            SettingOverrideKey::parse(key)
+        } else {
+            SettingOverrideKey::parse_dotted_only(key)
+        };
+        match parsed {
+            Ok(SettingOverrideKey::LanguageBlock(_)) => {
+                if let Value::Object(inner) = value {
+                    validate_override_map_into(inner, &key_path, false, acc);
+                } else {
+                    acc.push(
+                        key_path,
+                        ValidationCode::SchemaType,
+                        ErrorClass::Config,
+                        "a [language] block must be an object",
+                    );
                 }
             }
-        }
-        Some(_) => return Err(config_error(label, field, "must be an array")),
-    }
-    Ok(out)
-}
-
-/// Returns `true` for a `[language]` block key such as `[rust]`.
-fn is_language_block_key(key: &str) -> bool {
-    key.len() > 2 && key.starts_with('[') && key.ends_with(']')
-}
-
-/// Returns `true` for a literal dotted VS Code setting ID such as `editor.fontSize`.
-fn is_dotted_setting_key(key: &str) -> bool {
-    key.contains('.')
-        && !key.chars().any(char::is_whitespace)
-        && key.split('.').all(|segment| !segment.is_empty())
-}
-
-fn check_override_keys(
-    map: &Map<String, Value>,
-    label: &str,
-    field: &str,
-    allow_language_blocks: bool,
-) -> VspResult<()> {
-    for (key, value) in map {
-        if allow_language_blocks && is_language_block_key(key) {
-            let Value::Object(inner) = value else {
-                return Err(config_error(
-                    label,
-                    &format!("{field}.{key}"),
-                    "a [language] block must be an object",
-                ));
-            };
-            check_override_keys(inner, label, &format!("{field}.{key}"), false)?;
-        } else if !is_dotted_setting_key(key) {
-            return Err(config_error(
-                label,
-                &format!("{field}.{key}"),
-                "override keys must be literal VS Code setting IDs that contain '.' (for \
-                 example \"editor.fontSize\") or \"[language]\" blocks; bare single-segment \
-                 keys are rejected",
-            ));
+            Ok(SettingOverrideKey::Dotted(_)) => {}
+            Err(err) => acc.push_type_error(key_path, err),
         }
     }
-    Ok(())
 }
 
-/// Returns `true` when `id` is exactly `publisher.name` with valid Marketplace syntax.
-fn is_exact_extension_id(id: &str) -> bool {
-    is_valid_extension_id_syntax(id) && id.matches('.').count() == 1
+fn absorb_defaults_garde_report(
+    prefix: &FieldPath,
+    report: garde::Report,
+    acc: &mut ValidationAccumulator,
+) {
+    for (path, err) in report.iter() {
+        let child = FieldPath::from_garde_path(path);
+        if matches!(child.segments(), [PathSegment::Key(k)] if k == "unknown") {
+            continue;
+        }
+        acc.push(
+            prefix.join(&child),
+            ValidationCode::ValueConstraint,
+            ErrorClass::Config,
+            err.message().to_string(),
+        );
+    }
+}
+
+fn absorb_profile_garde_report(
+    prefix: &FieldPath,
+    report: garde::Report,
+    acc: &mut ValidationAccumulator,
+) {
+    for (path, err) in report.iter() {
+        let raw_child = FieldPath::from_garde_path(path);
+        if matches!(raw_child.segments(), [PathSegment::Key(k)] if k == "unknown" || k == "overrides")
+        {
+            continue;
+        }
+        // Normalize Rust `extra_extensions` field segment to wire key `extraExtensions` so
+        // `garde` paths match `serde_path_to_error` paths identically.
+        let child =
+            FieldPath::from_segments(raw_child.segments().iter().cloned().map(|seg| match seg {
+                PathSegment::Key(ref k) if k == "extra_extensions" => {
+                    PathSegment::Key("extraExtensions".to_string())
+                }
+                other => other,
+            }));
+        let code = match child.segments().first() {
+            Some(PathSegment::Key(k))
+                if matches!(
+                    k.as_str(),
+                    "extends" | "with" | "without" | "extraExtensions"
+                ) =>
+            {
+                ValidationCode::InvalidIdentifier
+            }
+            _ => ValidationCode::ValueConstraint,
+        };
+        acc.push(
+            prefix.join(&child),
+            code,
+            ErrorClass::Config,
+            err.message().to_string(),
+        );
+    }
+}
+
+fn dedup_valid_pack_ids(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if let Ok(pack) = PackId::try_new(item) {
+            let s = pack.into_inner();
+            if !out.iter().any(|existing| existing == &s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn dedup_valid_exact_extensions(items: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if let Ok(exact) = ExactExtensionId::try_new(item) {
+            let lc = exact.into_inner();
+            if seen.insert(lc.clone()) {
+                out.push(lc);
+            }
+        }
+    }
+    out
 }
 
 fn build_recipe(
     catalog: &WorkspaceCatalog,
     profile: &UserProfile,
-    label: &str,
-) -> VspResult<ProfileRecipe> {
-    let field = format!("profiles.{}", profile.name);
+    profile_path: &FieldPath,
+    acc: &mut ValidationAccumulator,
+) -> Option<ProfileRecipe> {
+    let mut ok = true;
     for (list_name, ids) in [("with", &profile.with), ("without", &profile.without)] {
-        if let Some(unknown) = ids.iter().find(|id| !catalog.modules.contains_key(*id)) {
-            return Err(config_error(
-                label,
-                &format!("{field}.{list_name}"),
-                &format!("unknown pack '{unknown}' (run 'vsp list packs')"),
-            ));
+        for unknown in ids.iter().filter(|id| !catalog.modules.contains_key(*id)) {
+            ok = false;
+            acc.push(
+                profile_path.with_key(list_name),
+                ValidationCode::MissingRequired,
+                ErrorClass::Config,
+                format!("unknown pack '{unknown}' (run 'vsp list packs')"),
+            );
         }
     }
 
@@ -1248,7 +1585,7 @@ fn build_recipe(
                 true,
                 Vec::new(),
                 Vec::new(),
-                "default".to_string(),
+                UxPreset::Default,
                 Map::new(),
                 Map::new(),
             ),
@@ -1259,7 +1596,7 @@ fn build_recipe(
                         recipe.use_defaults,
                         recipe.modules.clone(),
                         recipe.exclude_modules.clone(),
-                        recipe.ux.clone(),
+                        recipe.ux,
                         ws,
                         prof,
                     )
@@ -1268,7 +1605,7 @@ fn build_recipe(
                         true,
                         vec![base.to_string()],
                         Vec::new(),
-                        "default".to_string(),
+                        UxPreset::Default,
                         Map::new(),
                         Map::new(),
                     )
@@ -1279,14 +1616,20 @@ fn build_recipe(
                     } else {
                         " (run 'vsp list' and 'vsp list packs')"
                     };
-                    return Err(config_error(
-                        label,
-                        &format!("{field}.extends"),
-                        &format!("unknown catalog preset or pack '{base}'{hint}"),
-                    ));
+                    acc.push(
+                        profile_path.with_key("extends"),
+                        ValidationCode::MissingRequired,
+                        ErrorClass::Config,
+                        format!("unknown catalog preset or pack '{base}'{hint}"),
+                    );
+                    return None;
                 }
             }
         };
+
+    if !ok {
+        return None;
+    }
 
     let mut modules = base_modules;
     for id in &profile.with {
@@ -1305,12 +1648,10 @@ fn build_recipe(
         }
     }
 
-    let mut overrides = Map::new();
-    overrides.insert("workspace".to_string(), Value::Object(base_ws));
-    overrides.insert(
-        "profile".to_string(),
-        Value::Object(recursive_object_multiply(&base_prof, &profile.overrides)),
-    );
+    let overrides = ScopedOverrides {
+        workspace: base_ws,
+        profile: recursive_object_multiply(&base_prof, &profile.overrides),
+    };
 
     let description = if profile.description.is_empty() {
         match &profile.extends {
@@ -1321,7 +1662,7 @@ fn build_recipe(
         profile.description.clone()
     };
 
-    Ok(ProfileRecipe {
+    Some(ProfileRecipe {
         version: 1,
         name: profile.name.clone(),
         description,
@@ -1329,33 +1670,38 @@ fn build_recipe(
         modules,
         exclude_modules,
         ux: base_ux,
-        overrides: Value::Object(overrides),
+        overrides,
     })
 }
 
 fn resolve_extra_extensions(
     catalog: &WorkspaceCatalog,
     profile: &UserProfile,
+    profile_path: &FieldPath,
     label: &str,
-) -> VspResult<Vec<ExtraExtension>> {
+    acc: &mut ValidationAccumulator,
+) -> Vec<ExtraExtension> {
+    let extra_path = profile_path.with_key("extraExtensions");
     let field = format!("profiles.{}.extraExtensions", profile.name);
     let mut out = Vec::with_capacity(profile.extra_extensions.len());
-    for id in &profile.extra_extensions {
-        if !is_exact_extension_id(id) {
-            return Err(config_error(
-                label,
-                &field,
-                &format!("'{id}' is not an exact extension ID (expected publisher.name)"),
-            ));
-        }
-        let entry = match catalog.extension_record(id) {
+    for (idx, id) in profile.extra_extensions.iter().enumerate() {
+        let item_path = extra_path.with_index(idx);
+        let exact = match ExactExtensionId::try_new(id) {
+            Ok(exact) => exact,
+            Err(err) => {
+                acc.push_type_error(item_path, err);
+                continue;
+            }
+        };
+        let normalized = exact.as_str();
+        let entry = match catalog.extension_record(normalized) {
             None => ExtraExtension {
-                id: id.clone(),
+                id: normalized.to_string(),
                 tier: ExtensionTrustTier::UserUnlocked,
             },
             Some(rec) => match &rec.status {
                 ExtensionStatus::Active => ExtraExtension {
-                    id: id.clone(),
+                    id: normalized.to_string(),
                     tier: ExtensionTrustTier::Catalog,
                 },
                 ExtensionStatus::Superseded | ExtensionStatus::Retired => {
@@ -1364,37 +1710,46 @@ fn resolve_extra_extensions(
                         .as_deref()
                         .map(|rep| format!(" (use '{rep}')"))
                         .unwrap_or_default();
-                    return Err(config_error(
-                        label,
-                        &field,
-                        &format!(
-                            "'{id}' is {} in the catalog and cannot be added{hint}",
+                    acc.push(
+                        item_path,
+                        ValidationCode::PolicyViolation,
+                        ErrorClass::Config,
+                        format!(
+                            "'{normalized}' is {} in the catalog and cannot be added{hint}",
                             rec.status.as_str()
                         ),
-                    ));
+                    );
+                    continue;
                 }
-                ExtensionStatus::Compromised
-                | ExtensionStatus::Removed
-                | ExtensionStatus::Unknown(_) => {
-                    return Err(VspError::SafetyRefusal(format!(
-                        "user config {label}: {field}: extension '{id}' has catalog status \
-                         '{}' and cannot be installed",
-                        rec.status.as_str()
-                    )));
+                ExtensionStatus::Compromised | ExtensionStatus::Removed => {
+                    acc.push(
+                        item_path,
+                        ValidationCode::BlockedPublisher,
+                        ErrorClass::Safety,
+                        format!(
+                            "extension '{normalized}' has catalog status '{}' and cannot be installed",
+                            rec.status.as_str()
+                        ),
+                    );
+                    continue;
                 }
             },
         };
         // A blocked publisher is never trusted, also for an ID that the catalog does not
         // list. "Allowed by exact ID" does not override the publisher block.
-        if catalog.is_blocked_publisher(id) {
-            return Err(blocked_publisher_error(
-                id,
-                &format!("user config {label}: {field}"),
-            ));
+        if catalog.is_blocked_publisher(normalized) {
+            let err = blocked_publisher_error(normalized, &format!("user config {label}: {field}"));
+            acc.push(
+                item_path,
+                ValidationCode::BlockedPublisher,
+                ErrorClass::Safety,
+                err.to_string(),
+            );
+            continue;
         }
         out.push(entry);
     }
-    Ok(out)
+    out
 }
 
 /// Builds the exit `5` error for an extra extension from a blocked publisher.
@@ -1668,13 +2023,34 @@ mod tests {
     #[test]
     fn overlay_rejects_collisions_unknown_modules_and_bad_extension_status() {
         let catalog = load_embedded().expect("embedded catalog");
+
+        // Reserved profile name `"default"` is rejected early in Stage 1 (`UserProfileId`)
+        // AND still guarded in `apply_user_config` if a `UserConfig` is built directly.
+        let default_parse_err =
+            parse(r#"{"version": 1, "profiles": {"default": {}}}"#).expect_err("reserved default");
+        assert_eq!(default_parse_err.exit_code(), ExitCode::UsageOrConfig);
+        assert!(default_parse_err.to_string().contains("collides"));
+
+        let mut direct_default = UserConfig {
+            path: PathBuf::from("config.jsonc"),
+            defaults: UserDefaults::default(),
+            profiles: BTreeMap::new(),
+        };
+        direct_default.profiles.insert(
+            "default".to_string(),
+            UserProfile {
+                name: "default".to_string(),
+                ..Default::default()
+            },
+        );
+        let direct_err =
+            apply_user_config(&mut catalog.clone(), &direct_default).expect_err("direct default");
+        assert_eq!(direct_err.exit_code(), ExitCode::UsageOrConfig);
+        assert!(direct_err.to_string().contains("collides"));
+
         for (doc, expected) in [
             (
                 r#"{"version": 1, "profiles": {"rust": {}}}"#,
-                ExitCode::UsageOrConfig,
-            ),
-            (
-                r#"{"version": 1, "profiles": {"default": {}}}"#,
                 ExitCode::UsageOrConfig,
             ),
             (
@@ -1707,7 +2083,7 @@ mod tests {
                 matches!(
                     rec.status,
                     ExtensionStatus::Compromised | ExtensionStatus::Removed
-                ) && is_exact_extension_id(id)
+                ) && ExactExtensionId::try_new(id.as_str()).is_ok()
             })
             .map(|(id, _)| id.clone())
             .collect();

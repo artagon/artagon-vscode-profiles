@@ -4,14 +4,18 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use garde::Validate;
 use serde::Serialize;
 
 use crate::exit_codes::{ExitCode, VspError, VspResult};
 use crate::model::{AiMode, UxPreset, WorkspaceCatalog};
+use crate::plan::validate_non_empty_path;
 use crate::resolver::to_canonical_json_string;
-use crate::sync::{run_sync, SyncOptions};
+use crate::sync::{run_validated_sync, SyncTarget, ValidatedSyncRequest};
+use crate::types::ProfileName;
 use crate::user_config::UserOverlay;
-use crate::vscode::{find_code_binary, resolve_vscode_store, validate_profile_name};
+use crate::validation::{ErrorClass, ValidationAccumulator, ValidationCode};
+use crate::vscode::{find_code_binary, resolve_vscode_store};
 
 /// Input options for [`run_open`], [`run_open_report`], and [`run_use`].
 #[derive(Debug, Clone, Default)]
@@ -20,7 +24,7 @@ pub struct OpenOptions {
     pub path: Option<PathBuf>,
     /// Optional named VS Code profile to activate (`-p/--profile`).
     pub profile: Option<String>,
-    /// Converge target via [`run_sync`] before launching VS Code; aborts launch on failure.
+    /// Converge target via [`crate::sync::run_sync`] before launching VS Code; aborts launch on failure.
     pub sync_first: bool,
     /// Preview actions without mutating files or launching VS Code.
     pub dry_run: bool,
@@ -45,6 +49,183 @@ pub struct OpenOptions {
     pub with_modules: Vec<String>,
     /// Skip RTK wrapper installation (personal `defaults.rtkTerminal = false`).
     pub no_rtk: bool,
+}
+
+/// Validated discriminated target for [`ValidatedOpenRequest`].
+///
+/// Guarantees that at least one of `profile` or `path` is present and that any profile name has
+/// already passed [`ProfileName`] validation (exit `5` on unsafe names).
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub enum OpenTarget {
+    /// Profile-first launch (`vsp use <PROFILE> [PATH]` or `vsp open -p <PROFILE>`).
+    ProfileFirst {
+        /// Validated VS Code profile display name safe for `--profile=<name>`.
+        #[garde(skip)]
+        profile: ProfileName,
+        /// Optional workspace path to open in the same window.
+        #[garde(inner(custom(validate_non_empty_path)))]
+        path: Option<PathBuf>,
+    },
+    /// Workspace-first launch (`vsp open <PATH> [-p <PROFILE>]`).
+    WorkspaceFirst {
+        /// Workspace path to open.
+        #[garde(custom(validate_non_empty_path))]
+        path: PathBuf,
+        /// Optional validated VS Code profile display name.
+        #[garde(skip)]
+        profile: Option<ProfileName>,
+    },
+}
+
+impl OpenTarget {
+    /// Returns the validated [`ProfileName`] if this target selects a named profile.
+    #[must_use]
+    pub const fn profile(&self) -> Option<&ProfileName> {
+        match self {
+            Self::ProfileFirst { profile, .. } => Some(profile),
+            Self::WorkspaceFirst { profile, .. } => profile.as_ref(),
+        }
+    }
+
+    /// Returns the target workspace path if present.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::ProfileFirst { path, .. } => path.as_deref(),
+            Self::WorkspaceFirst { path, .. } => Some(path.as_path()),
+        }
+    }
+}
+
+/// Validated, `garde`-backed request model for [`run_validated_open_report`].
+#[derive(Debug, Clone, Validate)]
+pub struct ValidatedOpenRequest {
+    /// Discriminated launch target (`ProfileFirst` or `WorkspaceFirst`).
+    #[garde(dive)]
+    pub target: OpenTarget,
+    /// Converge target via sync before launching VS Code; aborts launch on failure.
+    #[garde(skip)]
+    pub sync_first: bool,
+    /// Preview actions without mutating files or launching VS Code.
+    #[garde(skip)]
+    pub dry_run: bool,
+    /// Emit machine-readable JSON output.
+    #[garde(skip)]
+    pub json: bool,
+    /// Suppress non-essential stdout output.
+    #[garde(skip)]
+    pub quiet: bool,
+    /// Optional `--vscode-data-dir` override.
+    #[garde(skip)]
+    pub vscode_data_dir: Option<PathBuf>,
+    /// Assume yes for sync confirmations (`-y/--yes`).
+    #[garde(skip)]
+    pub yes: bool,
+    /// Allow storage mutation when VS Code is running during `--sync`.
+    #[garde(skip)]
+    pub force: bool,
+    /// Resolved user-profile overlay forwarded to `--sync`.
+    #[garde(skip)]
+    pub user_overlay: UserOverlay,
+    /// Effective UX preset forwarded to `--sync`.
+    #[garde(skip)]
+    pub ux: Option<UxPreset>,
+    /// Effective AI mode forwarded to `--sync`.
+    #[garde(skip)]
+    pub ai: Option<AiMode>,
+    /// Extra pack IDs forwarded to `--sync`.
+    #[garde(skip)]
+    pub with_modules: Vec<String>,
+    /// Skip RTK wrapper installation during `--sync`.
+    #[garde(skip)]
+    pub no_rtk: bool,
+}
+
+impl ValidatedOpenRequest {
+    /// Constructs a [`ValidatedOpenRequest`] for `vsp use <PROFILE> [PATH]`, always classifying
+    /// the target as [`OpenTarget::ProfileFirst`].
+    ///
+    /// # Errors
+    ///
+    /// - [`VspError::SafetyRefusal`] (exit `5`): `profile` is empty or unsafe for `code`.
+    /// - [`VspError::UsageOrConfig`] (exit `4`): `path` is `Some("")`.
+    pub fn from_use(profile: &str, path: Option<&Path>, opts: &OpenOptions) -> VspResult<Self> {
+        let validated_profile = ProfileName::try_new(profile)?;
+        let req = Self {
+            target: OpenTarget::ProfileFirst {
+                profile: validated_profile,
+                path: path.map(Path::to_path_buf),
+            },
+            sync_first: opts.sync_first,
+            dry_run: opts.dry_run,
+            json: opts.json,
+            quiet: opts.quiet,
+            vscode_data_dir: opts.vscode_data_dir.clone(),
+            yes: opts.yes,
+            force: opts.force,
+            user_overlay: opts.user_overlay.clone(),
+            ux: opts.ux,
+            ai: opts.ai,
+            with_modules: opts.with_modules.clone(),
+            no_rtk: opts.no_rtk,
+        };
+        req.validate_model()?;
+        Ok(req)
+    }
+
+    fn validate_model(&self) -> VspResult<()> {
+        if let Err(report) = self.validate() {
+            let mut acc = ValidationAccumulator::new("open");
+            acc.extend_garde(report, ValidationCode::ValueConstraint, ErrorClass::Config);
+            acc.finish_vsp()?;
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<&OpenOptions> for ValidatedOpenRequest {
+    type Error = VspError;
+
+    fn try_from(opts: &OpenOptions) -> Result<Self, Self::Error> {
+        let target = match (&opts.path, &opts.profile) {
+            (None, None) => {
+                return Err(VspError::UsageOrConfig(
+                    "vsp open requires -p/--profile <NAME> or <PATH>".to_string(),
+                ));
+            }
+            (None, Some(raw_profile)) => OpenTarget::ProfileFirst {
+                profile: ProfileName::try_new(raw_profile)?,
+                path: None,
+            },
+            (Some(path), maybe_profile) => {
+                let profile = maybe_profile
+                    .as_deref()
+                    .map(ProfileName::try_new)
+                    .transpose()?;
+                OpenTarget::WorkspaceFirst {
+                    path: path.clone(),
+                    profile,
+                }
+            }
+        };
+        let req = Self {
+            target,
+            sync_first: opts.sync_first,
+            dry_run: opts.dry_run,
+            json: opts.json,
+            quiet: opts.quiet,
+            vscode_data_dir: opts.vscode_data_dir.clone(),
+            yes: opts.yes,
+            force: opts.force,
+            user_overlay: opts.user_overlay.clone(),
+            ux: opts.ux,
+            ai: opts.ai,
+            with_modules: opts.with_modules.clone(),
+            no_rtk: opts.no_rtk,
+        };
+        req.validate_model()?;
+        Ok(req)
+    }
 }
 
 /// Structured launch (or dry-run preview) report returned by [`run_use`] and
@@ -77,7 +258,7 @@ pub struct OpenReport {
 /// - [`VspError::UsageOrConfig`] (exit `4`): `VSCODE_USER_DIR` cannot be represented as a
 ///   `code --user-data-dir` root.
 /// - [`VspError::SafetyRefusal`] (exit `5`): `profile` is empty or unsafe for `code`.
-/// - Any [`VspError`] from [`run_sync`] when `opts.sync_first` is `true`.
+/// - Any [`VspError`] from [`crate::sync::run_sync`] when `opts.sync_first` is `true`.
 /// - [`VspError::Operational`] (exit `1`): `code` CLI missing or returned non-zero.
 pub fn run_use(
     catalog: &WorkspaceCatalog,
@@ -85,17 +266,15 @@ pub fn run_use(
     path: Option<&Path>,
     opts: &OpenOptions,
 ) -> VspResult<OpenReport> {
-    let mut effective = opts.clone();
-    effective.profile = Some(profile.to_string());
-    effective.path = path.map(Path::to_path_buf);
-    run_open_report(catalog, &effective)
+    let req = ValidatedOpenRequest::from_use(profile, path, opts)?;
+    run_validated_open_report(catalog, &req)
 }
 
 /// Launches VS Code targeting `opts.path` and/or `opts.profile` in a single window while
 /// forwarding `--user-data-dir` whenever a custom store is active.
 ///
-/// When `opts.sync_first` is `true`, runs [`run_sync`] before invoking `code` and aborts
-/// launch immediately if synchronization fails.
+/// When `opts.sync_first` is `true`, runs [`crate::sync::run_sync`] before invoking `code` and
+/// aborts launch immediately if synchronization fails.
 ///
 /// # Errors
 ///
@@ -104,7 +283,7 @@ pub fn run_use(
 /// - [`VspError::UsageOrConfig`] (exit `4`): `VSCODE_USER_DIR` cannot be represented as a
 ///   `code --user-data-dir` root. This is checked before any sync or launch.
 /// - [`VspError::SafetyRefusal`] (exit `5`): unsafe profile name.
-/// - Any [`VspError`] from [`run_sync`] when `--sync` fails (launch is aborted).
+/// - Any [`VspError`] from [`crate::sync::run_sync`] when `--sync` fails (launch is aborted).
 /// - [`VspError::Operational`] (exit `1`): `code` CLI missing or returned non-zero.
 pub fn run_open(catalog: &WorkspaceCatalog, opts: &OpenOptions) -> VspResult<ExitCode> {
     run_open_report(catalog, opts).map(|_| ExitCode::Ok)
@@ -121,20 +300,30 @@ pub fn run_open(catalog: &WorkspaceCatalog, opts: &OpenOptions) -> VspResult<Exi
 ///
 /// See [`run_open`].
 pub fn run_open_report(catalog: &WorkspaceCatalog, opts: &OpenOptions) -> VspResult<OpenReport> {
-    if opts.profile.is_none() && opts.path.is_none() {
-        return Err(VspError::UsageOrConfig(
-            "vsp open requires -p/--profile <NAME> or <PATH>".to_string(),
-        ));
-    }
+    let req = ValidatedOpenRequest::try_from(opts)?;
+    run_validated_open_report(catalog, &req)
+}
 
-    if let Some(ref p) = opts.path {
+/// Executes a pre-validated [`ValidatedOpenRequest`] and returns the structured [`OpenReport`].
+///
+/// # Errors
+///
+/// See [`run_open`].
+pub fn run_validated_open_report(
+    catalog: &WorkspaceCatalog,
+    req: &ValidatedOpenRequest,
+) -> VspResult<OpenReport> {
+    let target_path = req.target.path();
+    let target_profile = req.target.profile();
+
+    if let Some(p) = target_path {
         if !p.exists() {
-            if opts.profile.is_none() {
+            if matches!(req.target, OpenTarget::WorkspaceFirst { profile: None, .. }) {
                 if let Some(candidate) = p.to_str() {
                     let matches_profile = catalog.profiles.contains_key(candidate)
                         || catalog.resolve_alias(candidate).is_some()
                         || catalog.implicit_toolchain_recipe(candidate).is_some()
-                        || opts.user_overlay.is_user_profile(candidate);
+                        || req.user_overlay.is_user_profile(candidate);
                     if matches_profile {
                         return Err(VspError::TargetMissing(format!(
                             "path does not exist: {} (did you mean profile '{candidate}'? Run 'vsp use {candidate}' or 'vsp open -p {candidate}')",
@@ -150,74 +339,95 @@ pub fn run_open_report(catalog: &WorkspaceCatalog, opts: &OpenOptions) -> VspRes
         }
     }
 
-    let (resolved_profile, legacy_ux) = match opts.profile.as_deref() {
-        Some(raw) => match catalog.resolve_alias(raw) {
-            Some((canon, ux)) => (Some(canon), Some(ux)),
-            None => (Some(raw.to_string()), None),
-        },
-        None => (None, None),
-    };
+    let (resolved_profile, legacy_ux): (Option<ProfileName>, Option<UxPreset>) =
+        match target_profile {
+            Some(validated) => match catalog.resolve_alias(validated.as_str()) {
+                Some((canon, ux)) => (Some(ProfileName::try_new(canon)?), Some(ux)),
+                None => (Some(validated.clone()), None),
+            },
+            None => (None, None),
+        };
 
     // Pre-flight, before any sync or launch:
-    // - the profile name must be safe for the `code` command line;
+    // - `resolved_profile` is already a validated `ProfileName` (safe for `code`);
     // - the VS Code store must be representable as `--user-data-dir`. A `VSCODE_USER_DIR`
     //   that does not end in `/User` cannot be passed to `code`, and a silent launch against
     //   the default data root would open (and sync) a different store.
-    if let Some(name) = &resolved_profile {
-        validate_profile_name(name)?;
-    }
-    let store = resolve_vscode_store(opts.vscode_data_dir.as_deref(), true)?;
+    let store = resolve_vscode_store(req.vscode_data_dir.as_deref(), true)?;
     let launch_args = build_code_open_args(
         store.data_root.as_deref(),
-        resolved_profile.as_deref(),
-        opts.path.as_deref(),
+        resolved_profile.as_ref().map(ProfileName::as_str),
+        target_path,
     );
 
-    if opts.dry_run {
+    if req.dry_run {
         let mut full_cmd = vec!["code".to_string()];
         full_cmd.extend(launch_args);
         let report = OpenReport {
             dry_run: true,
-            profile: resolved_profile,
-            path: opts.path.as_ref().map(|p| p.display().to_string()),
-            sync_first: opts.sync_first,
+            profile: resolved_profile.map(ProfileName::into_inner),
+            path: target_path.map(|p| p.display().to_string()),
+            sync_first: req.sync_first,
             command: full_cmd,
         };
-        if opts.json {
+        if req.json {
             print!("{}", to_canonical_json_string(&report)?);
-        } else if !opts.quiet {
+        } else if !req.quiet {
             println!("DRY-RUN: {}", report.command.join(" "));
         }
         return Ok(report);
     }
 
     // Converge target BEFORE launching VS Code when `--sync` is requested.
-    if opts.sync_first {
-        if let Some(ref ws_path) = opts.path {
-            let ws_opts = SyncOptions {
-                workspace_path: Some(ws_path.clone()),
-                yes: opts.yes,
-                force: opts.force,
-                vscode_data_dir: opts.vscode_data_dir.clone(),
-                ..Default::default()
+    if req.sync_first {
+        if let Some(ws_path) = target_path {
+            let ws_req = ValidatedSyncRequest {
+                target: SyncTarget::Workspace {
+                    path: ws_path.to_path_buf(),
+                    preset: None,
+                },
+                with_modules: Vec::new(),
+                without_modules: Vec::new(),
+                ux: None,
+                ai: None,
+                prune: None,
+                repair_pins: false,
+                allow_unlocked: false,
+                allow_unsafe_settings: false,
+                force: req.force,
+                yes: req.yes,
+                no_batch: false,
+                no_rtk: false,
+                vscode_data_dir: req.vscode_data_dir.clone(),
+                user_overlay: UserOverlay::default(),
             };
-            let _ = run_sync(catalog, &ws_opts)?;
+            let _ = run_validated_sync(catalog, &ws_req)?;
         }
         if let Some(ref prof_name) = resolved_profile {
-            let prof_opts = SyncOptions {
-                profile: Some(prof_name.clone()),
+            let prof_req = ValidatedSyncRequest {
+                target: SyncTarget::Profile {
+                    name: prof_name.clone(),
+                    preset: None,
+                    extensions_only: false,
+                    compromised_only: false,
+                },
+                with_modules: req.with_modules.clone(),
+                without_modules: Vec::new(),
                 // A legacy alias name selects its own UX preset; otherwise use the caller's.
-                ux: legacy_ux.or(opts.ux),
-                ai: opts.ai,
-                with_modules: opts.with_modules.clone(),
-                no_rtk: opts.no_rtk,
-                yes: opts.yes,
-                force: opts.force,
-                vscode_data_dir: opts.vscode_data_dir.clone(),
-                user_overlay: opts.user_overlay.clone(),
-                ..Default::default()
+                ux: legacy_ux.or(req.ux),
+                ai: req.ai,
+                prune: None,
+                repair_pins: false,
+                allow_unlocked: false,
+                allow_unsafe_settings: false,
+                force: req.force,
+                yes: req.yes,
+                no_batch: false,
+                no_rtk: req.no_rtk,
+                vscode_data_dir: req.vscode_data_dir.clone(),
+                user_overlay: req.user_overlay.clone(),
             };
-            let _ = run_sync(catalog, &prof_opts)?;
+            let _ = run_validated_sync(catalog, &prof_req)?;
         }
     }
 
@@ -244,12 +454,12 @@ pub fn run_open_report(catalog: &WorkspaceCatalog, opts: &OpenOptions) -> VspRes
     full_cmd.extend(launch_args);
     let report = OpenReport {
         dry_run: false,
-        profile: resolved_profile,
-        path: opts.path.as_ref().map(|p| p.display().to_string()),
-        sync_first: opts.sync_first,
+        profile: resolved_profile.map(ProfileName::into_inner),
+        path: target_path.map(|p| p.display().to_string()),
+        sync_first: req.sync_first,
         command: full_cmd,
     };
-    if opts.json {
+    if req.json {
         print!("{}", to_canonical_json_string(&report)?);
     }
 

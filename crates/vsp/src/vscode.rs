@@ -2,7 +2,6 @@
 //! and bounded `code` CLI subprocess execution.
 
 use std::collections::BTreeSet;
-use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,11 +9,15 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use serde_with::{serde_as, DefaultOnNull};
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::jsonc::read_strict_json_value;
 use crate::provenance::check_path_contained;
+use crate::settings::RuntimeSettings;
+use crate::types::{ProfileLocationId, ProfileName, TypeError};
 
 /// Default maximum wall-clock duration for a single `code` CLI subprocess (`120s`).
 ///
@@ -24,8 +27,153 @@ pub const DEFAULT_CODE_TIMEOUT_SECS: u64 = 120;
 /// Maximum bytes captured from a single `code` subprocess stdout or stderr stream (`16 MiB`).
 const MAX_CODE_CAPTURE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Single profile entry inside VS Code's `globalStorage/storage.json` `userDataProfiles` array.
+///
+/// Intentionally omits `#[serde(deny_unknown_fields)]`: VS Code stores arbitrary profile
+/// metadata (`icon`, `shortName`, `useDefaultFlags`, etc.) that MUST round-trip untouched in
+/// [`Self::extra`].
+///
+/// `name` and `location` stay raw `Option<String>` at the wire layer so callers can surface
+/// hostile profile names to [`validate_profile_name`] (exit `5`) and invalid locations to
+/// [`ProfileLocationId::try_new`] (exit `1`) with exact diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageProfileEntryDto {
+    /// Display name of the VS Code profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Directory identifier under `<user_dir>/profiles/<location>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Arbitrary VS Code-owned per-profile metadata preserved losslessly across round-trips.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl StorageProfileEntryDto {
+    /// Constructs a new `storage.json` profile entry from validated domain newtypes.
+    #[must_use]
+    pub fn new(name: &ProfileName, location: &ProfileLocationId) -> Self {
+        Self {
+            name: Some(name.as_str().to_string()),
+            location: Some(location.as_str().to_string()),
+            extra: Map::new(),
+        }
+    }
+
+    /// Validates this entry's `location` field as a [`ProfileLocationId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError`] if `location` is missing, empty, or contains characters outside
+    /// `[A-Za-z0-9_-]`.
+    pub fn validated_location(&self) -> Result<ProfileLocationId, TypeError> {
+        ProfileLocationId::try_new(self.location.as_deref().unwrap_or(""))
+    }
+}
+
+/// Typed wire DTO for VS Code's `globalStorage/storage.json` registry.
+///
+/// Intentionally omits `#[serde(deny_unknown_fields)]`: VS Code owns `storage.json` and stores
+/// arbitrary keys (`telemetry.machineId`, `windowsState`, `profileAssociations`, `theme`, etc.)
+/// that MUST round-trip untouched in [`Self::extra`].
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageJsonDto {
+    /// Registered VS Code user-data profiles (`userDataProfiles`).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    pub user_data_profiles: Vec<StorageProfileEntryDto>,
+    /// Arbitrary VS Code-owned top-level keys preserved losslessly across reads and writes.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl StorageJsonDto {
+    /// Reads and parses a strict VS Code `storage.json` file into a [`StorageJsonDto`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::Operational`] (exit `1`) if the file cannot be read, is not valid
+    /// strict JSON, does not have a JSON object root, or has a malformed `userDataProfiles`
+    /// structure.
+    pub fn from_file(path: &Path) -> VspResult<Self> {
+        let val = read_strict_json_value(path, false)?;
+        serde_path_to_error::deserialize(val).map_err(|err| {
+            let field_path = err.path().to_string();
+            let inner = err.into_inner();
+            VspError::Operational(format!(
+                "malformed storage.json at `{field_path}` in {}: {inner}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Returns all non-empty profile display names sorted uniquely in `LC_ALL=C` order.
+    #[must_use]
+    pub fn profile_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for entry in &self.user_data_profiles {
+            if let Some(name) = entry.name.as_deref().filter(|n| !n.is_empty()) {
+                names.insert(name.to_string());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Looks up the validated [`ProfileLocationId`] for `profile_name` in `user_data_profiles`.
+    ///
+    /// Returns `Ok(None)` when no entry matches `profile_name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::Operational`] (exit `1`) if multiple entries share `profile_name` or
+    /// if the matched entry's location fails [`ProfileLocationId::try_new`].
+    pub fn find_profile_location(
+        &self,
+        profile_name: &str,
+        source: &Path,
+    ) -> VspResult<Option<ProfileLocationId>> {
+        let mut matches = Vec::new();
+        for entry in &self.user_data_profiles {
+            if entry.name.as_deref() == Some(profile_name) {
+                matches.push(entry);
+            }
+        }
+        if matches.len() > 1 {
+            return Err(VspError::Operational(format!(
+                "duplicate userDataProfiles entries named '{profile_name}' in {}",
+                source.display()
+            )));
+        }
+        let Some(entry) = matches.into_iter().next() else {
+            return Ok(None);
+        };
+        let raw_loc = entry.location.as_deref().unwrap_or("");
+        let valid = entry.validated_location().map_err(|_| {
+            VspError::Operational(format!(
+                "invalid profile location '{raw_loc}' for '{profile_name}' in {}",
+                source.display()
+            ))
+        })?;
+        Ok(Some(valid))
+    }
+
+    /// Returns all non-empty raw profile location strings currently referenced in
+    /// `user_data_profiles` for collision avoidance when reserving a new location ID.
+    #[must_use]
+    pub fn existing_locations(&self) -> Vec<&str> {
+        self.user_data_profiles
+            .iter()
+            .filter_map(|entry| entry.location.as_deref())
+            .filter(|loc| !loc.is_empty())
+            .collect()
+    }
+}
+
 /// Resolved VS Code user-data store paths.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VsCodeStore {
     /// Path to the `User` directory containing `settings.json`, `profiles/`, and `globalStorage/`.
     pub user_dir: PathBuf,
@@ -70,21 +218,7 @@ impl CodeExecOutput {
 /// [`DEFAULT_CODE_TIMEOUT_SECS`] (`120s`).
 #[must_use]
 pub fn effective_code_timeout() -> Duration {
-    if let Ok(raw) = env::var("VSP_CODE_TIMEOUT_SECS") {
-        if let Ok(secs) = raw.trim().parse::<u64>() {
-            if secs > 0 {
-                return Duration::from_secs(secs);
-            }
-        }
-    }
-    if let Ok(raw) = env::var("VSP_CODE_TIMEOUT_MS") {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            if ms > 0 {
-                return Duration::from_millis(ms);
-            }
-        }
-    }
-    Duration::from_secs(DEFAULT_CODE_TIMEOUT_SECS)
+    RuntimeSettings::from_env().code_timeout
 }
 
 /// Executes a VS Code `code` CLI command using [`effective_code_timeout`].
@@ -210,13 +344,7 @@ fn normalize_stderr(raw: &str) -> String {
 /// Resolves XDG config home per the XDG Base Directory Specification (ignoring relative paths).
 #[must_use]
 pub fn resolve_xdg_config_home() -> PathBuf {
-    if let Ok(val) = env::var("XDG_CONFIG_HOME") {
-        let trimmed = val.trim_end_matches('/');
-        if trimmed.starts_with('/') {
-            return PathBuf::from(trimmed);
-        }
-    }
-    home_dir().join(".config")
+    RuntimeSettings::from_env().effective_xdg_config_home()
 }
 
 /// Returns the XDG config home only when it does not depend on the working directory:
@@ -227,34 +355,30 @@ pub fn resolve_xdg_config_home() -> PathBuf {
 /// the working directory, which a security-relevant file must never use.
 #[must_use]
 pub fn trusted_xdg_config_home() -> Option<PathBuf> {
-    if let Ok(val) = env::var("XDG_CONFIG_HOME") {
-        let trimmed = val.trim_end_matches('/');
-        if trimmed.starts_with('/') {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-        .map(|home| home.join(".config"))
+    RuntimeSettings::from_env().trusted_xdg_config_home()
 }
 
 /// Resolves the user's home directory from `HOME`.
 #[must_use]
 pub fn home_dir() -> PathBuf {
-    env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map_or_else(|| PathBuf::from("/"), PathBuf::from)
+    RuntimeSettings::from_env().effective_home_dir()
 }
 
 /// Resolves the default OS-specific VS Code `User` directory.
 #[must_use]
 pub fn default_vscode_user_dir() -> PathBuf {
+    default_vscode_user_dir_with_settings(&RuntimeSettings::from_env())
+}
+
+/// Resolves the default OS-specific VS Code `User` directory from `settings`.
+#[must_use]
+pub fn default_vscode_user_dir_with_settings(settings: &RuntimeSettings) -> PathBuf {
     if cfg!(target_os = "macos") {
-        home_dir().join("Library/Application Support/Code/User")
+        settings
+            .effective_home_dir()
+            .join("Library/Application Support/Code/User")
     } else {
-        resolve_xdg_config_home().join("Code/User")
+        settings.effective_xdg_config_home().join("Code/User")
     }
 }
 
@@ -271,6 +395,24 @@ pub fn resolve_vscode_store(
     cli_data_dir: Option<&Path>,
     require_data_root: bool,
 ) -> VspResult<VsCodeStore> {
+    resolve_vscode_store_with_settings(
+        cli_data_dir,
+        require_data_root,
+        &RuntimeSettings::from_env(),
+    )
+}
+
+/// Resolves the VS Code store using an explicit [`RuntimeSettings`] snapshot instead of reading
+/// process environment variables directly.
+///
+/// # Errors
+///
+/// The same as [`resolve_vscode_store`].
+pub fn resolve_vscode_store_with_settings(
+    cli_data_dir: Option<&Path>,
+    require_data_root: bool,
+    settings: &RuntimeSettings,
+) -> VspResult<VsCodeStore> {
     if let Some(dir) = cli_data_dir {
         let raw = dir.to_string_lossy();
         let trimmed = raw.trim_end_matches('/');
@@ -283,21 +425,10 @@ pub fn resolve_vscode_store(
         });
     }
 
-    let env_data = env::var("VSCODE_USER_DATA_DIR")
-        .ok()
-        .map(|s| s.trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty());
-    let env_user = env::var("VSCODE_USER_DIR")
-        .ok()
-        .map(|s| s.trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty());
-
-    if let Some(data_str) = env_data {
-        let data_root = PathBuf::from(&data_str);
+    if let Some(data_root) = settings.vscode_user_data_dir.clone() {
         let expected_user = data_root.join("User");
         check_path_contained(&data_root, &expected_user)?;
-        if let Some(user_str) = env_user {
-            let actual_user = PathBuf::from(&user_str);
+        if let Some(actual_user) = settings.vscode_user_dir.clone() {
             let c_exp = fs::canonicalize(&expected_user).unwrap_or_else(|_| expected_user.clone());
             let c_act = fs::canonicalize(&actual_user).unwrap_or_else(|_| actual_user.clone());
             if c_exp != c_act {
@@ -319,8 +450,7 @@ pub fn resolve_vscode_store(
         });
     }
 
-    if let Some(user_str) = env_user {
-        let user_dir = PathBuf::from(&user_str);
+    if let Some(user_dir) = settings.vscode_user_dir.clone() {
         if user_dir.file_name().and_then(|n| n.to_str()) == Some("User") {
             let data_root = user_dir.parent().map(Path::to_path_buf);
             if let Some(ref dr) = data_root {
@@ -344,7 +474,7 @@ pub fn resolve_vscode_store(
     }
 
     Ok(VsCodeStore {
-        user_dir: default_vscode_user_dir(),
+        user_dir: default_vscode_user_dir_with_settings(settings),
         data_root: None,
     })
 }
@@ -362,18 +492,8 @@ pub fn list_storage_profiles(user_dir: &Path) -> VspResult<Vec<String>> {
     if !storage.is_file() {
         return Ok(Vec::new());
     }
-    let val = read_strict_json_value(&storage, false)?;
-    let mut names = BTreeSet::new();
-    if let Some(arr) = val.get("userDataProfiles").and_then(Value::as_array) {
-        for entry in arr {
-            if let Some(name) = entry.get("name").and_then(Value::as_str) {
-                if !name.is_empty() {
-                    names.insert(name.to_string());
-                }
-            }
-        }
-    }
-    Ok(names.into_iter().collect())
+    let doc = StorageJsonDto::from_file(&storage)?;
+    Ok(doc.profile_names())
 }
 
 /// Looks up the storage location directory ID for a named profile in `storage.json`.
@@ -392,40 +512,10 @@ pub fn find_storage_profile_location(
     if !storage.is_file() {
         return Ok(None);
     }
-    let val = read_strict_json_value(&storage, false)?;
-    let mut matches = Vec::new();
-    if let Some(arr) = val.get("userDataProfiles").and_then(Value::as_array) {
-        for entry in arr {
-            if entry.get("name").and_then(Value::as_str) == Some(profile_name) {
-                let loc = entry
-                    .get("location")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                matches.push(loc);
-            }
-        }
-    }
-    if matches.len() > 1 {
-        return Err(VspError::Operational(format!(
-            "duplicate userDataProfiles entries named '{profile_name}' in {}",
-            storage.display()
-        )));
-    }
-    let Some(loc) = matches.into_iter().next() else {
-        return Ok(None);
-    };
-    if loc.is_empty()
-        || !loc
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(VspError::Operational(format!(
-            "invalid profile location '{loc}' for '{profile_name}' in {}",
-            storage.display()
-        )));
-    }
-    Ok(Some(loc))
+    let doc = StorageJsonDto::from_file(&storage)?;
+    Ok(doc
+        .find_profile_location(profile_name, &storage)?
+        .map(ProfileLocationId::into_inner))
 }
 
 /// Maximum accepted length of a VS Code profile name, in bytes.
@@ -434,36 +524,18 @@ pub const MAX_PROFILE_NAME_LEN: usize = 128;
 /// Validates a VS Code profile name before it reaches the `code` command line or
 /// `storage.json`.
 ///
-/// A profile name can come from an untrusted source: `-p/--profile`, the `.name` field of a
-/// `--from` bundle, or `storage.json`. The name is rejected when it is empty, starts with
-/// `-` (it would be parsed as a `code` option), contains a control character, `/`, `\`, or
-/// `..`, or is longer than [`MAX_PROFILE_NAME_LEN`] bytes.
+/// Delegates to [`ProfileName::try_new`]. A profile name can come from an untrusted source:
+/// `-p/--profile`, the `.name` field of a `--from` bundle, or `storage.json`. The name is
+/// rejected when it is empty, starts with `-` (it would be parsed as a `code` option), contains
+/// a control character, `/`, `\`, or `..`, or is longer than [`MAX_PROFILE_NAME_LEN`] bytes.
 ///
 /// # Errors
 ///
 /// Returns [`VspError::SafetyRefusal`] (exit `5`) for a rejected name.
 pub fn validate_profile_name(name: &str) -> VspResult<()> {
-    let reason = if name.is_empty() {
-        Some("it is empty")
-    } else if name.len() > MAX_PROFILE_NAME_LEN {
-        Some("it is longer than 128 bytes")
-    } else if name.starts_with('-') {
-        Some("it starts with '-'")
-    } else if name.chars().any(char::is_control) {
-        Some("it contains a control character")
-    } else if name.contains('/') || name.contains('\\') {
-        Some("it contains a path separator")
-    } else if name.contains("..") {
-        Some("it contains '..'")
-    } else {
-        None
-    };
-    match reason {
-        None => Ok(()),
-        Some(why) => Err(VspError::SafetyRefusal(format!(
-            "unsafe VS Code profile name {name:?}: {why}"
-        ))),
-    }
+    ProfileName::try_new(name)
+        .map(|_| ())
+        .map_err(VspError::from)
 }
 
 /// Locates an executable on `PATH` with [`which::which`].
@@ -480,7 +552,7 @@ pub fn find_code_binary() -> Option<PathBuf> {
 
 /// Builds `code [--user-data-dir <root>] [--profile=<name>]` for one profile.
 ///
-/// The profile name is validated with [`validate_profile_name`] and passed as the single
+/// The profile name is validated with [`ProfileName::try_new`] and passed as the single
 /// argument `--profile=<name>`, so a name can never be read as a separate `code` option.
 /// The Default profile (`"default"`) needs no `--profile` argument.
 ///
@@ -492,13 +564,13 @@ pub fn code_command(
     store: &VsCodeStore,
     profile_name: &str,
 ) -> VspResult<Command> {
-    validate_profile_name(profile_name)?;
+    let valid_name = ProfileName::try_new(profile_name)?;
     let mut cmd = Command::new(code_bin);
     if let Some(root) = &store.data_root {
         cmd.arg("--user-data-dir").arg(root);
     }
-    if profile_name != "default" {
-        cmd.arg(format!("--profile={profile_name}"));
+    if !valid_name.is_default() {
+        cmd.arg(format!("--profile={valid_name}"));
     }
     Ok(cmd)
 }

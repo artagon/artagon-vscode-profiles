@@ -13,13 +13,21 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive", "string"] }
 clap_complete = "4"
+envconfig = "0.11"
 fs4 = "0.13"
+garde = { version = "0.23", default-features = false, features = ["derive"] }
 jsonc-parser = { version = "0.26", features = ["serde", "cst"] }
+nutype = { version = "0.8", features = ["serde"] }
+schemars = { version = "1", features = ["derive", "url2", "semver1"] }
+secrecy = "0.10"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_path_to_error = "0.1"
+serde_with = { version = "3", default-features = false, features = ["std", "macros", "schemars_1"] }
 sha2 = "0.10"
 thiserror = "2"
+time = { version = "0.3", default-features = false, features = ["std", "parsing", "formatting", "serde"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "json"] }
 url = "2"
 which = "7"

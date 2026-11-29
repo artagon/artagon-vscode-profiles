@@ -6,14 +6,15 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::model::{AiMode, UxPreset};
 use crate::resolver::{sha256_hex, to_canonical_json_string};
-use crate::vscode::home_dir;
+use crate::settings::RuntimeSettings;
+use crate::types::Rfc3339Timestamp;
 
 /// Default maximum number of bounded `.bak` backups retained per file.
 pub const DEFAULT_BACKUP_RETENTION: usize = 5;
@@ -25,6 +26,10 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Persistent per-profile provenance record stored under
 /// `${XDG_STATE_HOME:-~/.local/state}/vsp/profiles/<hash>.json`.
+///
+/// Intentionally forward-compatible (no `#[serde(deny_unknown_fields)]`) so newer provenance
+/// fields written by a future `vsp` version never cause [`load_profile_provenance`] to drop
+/// sticky `unlocked_bypass` or `managed_settings_keys` on downgrade.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileProvenance {
@@ -75,6 +80,10 @@ pub struct ProfileProvenance {
 
 /// Persistent per-workspace provenance record stored under
 /// `${XDG_STATE_HOME:-~/.local/state}/vsp/workspaces/<hash>.json`.
+///
+/// Intentionally forward-compatible (no `#[serde(deny_unknown_fields)]`) so newer provenance
+/// fields written by a future `vsp` version never cause [`load_workspace_provenance`] to drop
+/// `managed_settings_keys` or `managed_recommendations` on downgrade.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceProvenance {
@@ -112,26 +121,14 @@ fn default_version() -> u32 {
 /// (ignoring relative paths).
 #[must_use]
 pub fn resolve_xdg_state_home() -> PathBuf {
-    if let Ok(val) = env::var("XDG_STATE_HOME") {
-        let trimmed = val.trim_end_matches('/');
-        if trimmed.starts_with('/') {
-            return PathBuf::from(trimmed);
-        }
-    }
-    home_dir().join(".local/state")
+    RuntimeSettings::from_env().effective_xdg_state_home()
 }
 
 /// Resolves `${XDG_CACHE_HOME:-~/.cache}` per the XDG Base Directory Specification
 /// (ignoring relative paths).
 #[must_use]
 pub fn resolve_xdg_cache_home() -> PathBuf {
-    if let Ok(val) = env::var("XDG_CACHE_HOME") {
-        let trimmed = val.trim_end_matches('/');
-        if trimmed.starts_with('/') {
-            return PathBuf::from(trimmed);
-        }
-    }
-    home_dir().join(".cache")
+    RuntimeSettings::from_env().effective_xdg_cache_home()
 }
 
 /// Returns the deterministic XDG provenance manifest path for a VS Code profile.
@@ -225,58 +222,38 @@ pub fn save_workspace_provenance(prov: &WorkspaceProvenance) -> VspResult<PathBu
 /// Formats the current system wall clock as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
 #[must_use]
 pub fn now_rfc3339_utc() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    format_unix_secs_rfc3339(secs)
+    Rfc3339Timestamp::now_utc().to_rfc3339_utc_secs()
 }
 
-/// Formats a compact UTC backup timestamp (`YYYYMMDDTHHMMSSZ`).
+/// Formats a compact UTC backup timestamp (`YYYYMMDDTHHMMSSZ.<nanos>.<seq>`).
 #[must_use]
 pub fn now_compact_utc() -> String {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let (y, m, d, hh, mm, ss) = civil_from_unix_secs(dur.as_secs());
+    let utc = OffsetDateTime::now_utc();
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!(
-        "{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z.{:09}.{seq}",
-        dur.subsec_nanos()
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z.{:09}.{seq}",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.nanosecond()
     )
 }
 
 /// Formats a Unix epoch second timestamp as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+///
+/// Timestamps beyond year `9999` saturate at `9999-12-31T23:59:59Z`.
 #[must_use]
 pub fn format_unix_secs_rfc3339(secs: u64) -> String {
-    let (y, m, d, hh, mm, ss) = civil_from_unix_secs(secs);
-    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
-}
-
-/// Howard Hinnant's proleptic Gregorian civil-from-days algorithm (zero external deps).
-///
-/// The input is unsigned (no time before 1970), so each step is exact in `u64` and the
-/// algorithm needs no signed arithmetic.
-fn civil_from_unix_secs(secs: u64) -> (u64, u32, u32, u32, u32, u32) {
-    // Each narrowed value is less than 60, 24, 32, or 13.
-    let narrow = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
-
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let hh = narrow(rem / 3600);
-    let mm = narrow((rem % 3600) / 60);
-    let ss = narrow(rem % 60);
-
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, narrow(m), narrow(d), hh, mm, ss)
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| Rfc3339Timestamp::from_unix_secs(s).ok())
+        .map_or_else(
+            || "9999-12-31T23:59:59Z".to_string(),
+            |ts| ts.to_rfc3339_utc_secs(),
+        )
 }
 
 /// Creates a bounded timestamped `0600` backup of `target` (if it exists as a regular file)
