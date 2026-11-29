@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -1282,8 +1282,32 @@ fn dev_ops_pins_docs_hooks_and_compat_mock_marketplace() {
     let addr = listener.local_addr().expect("addr");
     let server = thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
             let mut req_buf = [0u8; 4096];
-            let _ = stream.read(&mut req_buf);
+            loop {
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&req_buf[..n]);
+                if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header_str = String::from_utf8_lossy(&raw[..head_end]);
+                    let cl = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= head_end + 4 + cl {
+                        break;
+                    }
+                }
+            }
             let body = serde_json::to_string(&json!({
                 "results": [{
                     "extensions": [{
@@ -1305,6 +1329,11 @@ fn dev_ops_pins_docs_hooks_and_compat_mock_marketplace() {
                 body
             );
             let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+            let mut drain = [0u8; 256];
+            while stream.read(&mut drain).unwrap_or(0) > 0 {}
         }
     });
 

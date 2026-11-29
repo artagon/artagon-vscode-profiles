@@ -635,7 +635,7 @@ EOF
     false
   fi
   [[ ! -d "${lock3}" && ! -d "${lock3}.reclaim" ]]
-  [[ -z "$(find "${TEST_TMP}" -maxdepth 1 \( -name 'lock-contested.lock.reap.*' -o -name 'lock-contested.lock.release.*' \) -print)" ]]
+  [[ -z "$(find "${TEST_TMP}" -maxdepth 1 \( -name 'lock-contested.lock.reap.*' -o -name 'lock-contested.lock.release.*' -o -name 'lock-contested.lock.reclaim.release.*' \) -print)" ]]
 
   # Verify all 4 workers completed and max concurrency was strictly 1.
   awk '
@@ -643,6 +643,90 @@ EOF
     $1 == "EXIT"  { cur--; exits++ }
     END { exit (enters == 4 && exits == 4 && cur == 0 && max == 1 ? 0 : 1) }
   ' "${events_log}"
+
+  # 5. Regression for Ubuntu 26.04 uutils coreutils 0.10.0 mkdir(1) (LP #2171333):
+  # even when mkdir exits 0 on EEXIST (simulated via `mkdir -p`), O_CREAT|O_EXCL
+  # claim files preserve mutual exclusion without mutating caller shell options.
+  real_mkdir="$(command -v mkdir)"
+  nonexcl_mkdir_bin="${TEST_TMP}/nonexcl-mkdir-bin"
+  mkdir -p "${nonexcl_mkdir_bin}"
+  cat > "${nonexcl_mkdir_bin}/mkdir" <<EOF
+#!/bin/sh
+exec "${real_mkdir}" -p "\$@"
+EOF
+  chmod 0755 "${nonexcl_mkdir_bin}/mkdir"
+
+  # 5a. Active lock still fails closed under non-exclusive mkdir.
+  sleep 30 &
+  live_pid2=$!
+  lock4="${TEST_TMP}/lock-nonexcl-active.lock"
+  mkdir -p "${lock4}"
+  printf '%s\n' "${live_pid2}" > "${lock4}/pid"
+  printf '%s\n' "${local_host}" > "${lock4}/host"
+  printf 'sentinel2\n' > "${lock4}/sentinel"
+  PATH="${nonexcl_mkdir_bin}:${PATH}" run --separate-stderr "${BASH}" -c \
+    "source '${LIB_DIR}/common.sh'; acquire_lock '${lock4}' 0 --break-stale-lock"
+  kill "${live_pid2}" 2>/dev/null || true
+  wait "${live_pid2}" 2>/dev/null || true
+  [[ "${status}" -ne 0 ]]
+  [[ -f "${lock4}/sentinel" ]]
+
+  # 5b. 4 concurrent workers serialize cleanly under non-exclusive mkdir and keep caller $- intact.
+  lock5="${TEST_TMP}/lock-nonexcl-contested.lock"
+  mkdir -p "${lock5}"
+  printf '%s\n' "${dead_pid}" > "${lock5}/pid"
+  printf '%s\n' "${local_host}" > "${lock5}/host"
+  events_log2="${TEST_TMP}/lock-nonexcl-events.log"
+  err_log2="${TEST_TMP}/lock-nonexcl-errors.log"
+  : > "${events_log2}"
+  : > "${err_log2}"
+
+  pids2=()
+  for _w in 1 2 3 4; do
+    PATH="${nonexcl_mkdir_bin}:${PATH}" "${BASH}" -c '
+      source "'"${LIB_DIR}"'/common.sh"
+      opts_before="$-"
+      if ! acquire_lock "'"${lock5}"'" 15 --break-stale-lock; then
+        printf "ACQUIRE_FAIL %s\n" "$$" >> "'"${err_log2}"'"
+        exit 1
+      fi
+      if [[ "$-" != "${opts_before}" ]]; then
+        printf "OPTS_MUTATED %s before=%s after=%s\n" "$$" "${opts_before}" "$-" >> "'"${err_log2}"'"
+      fi
+      printf "ENTER %s\n" "$$" >> "'"${events_log2}"'"
+      owner_before="$(cat "'"${lock5}"'/pid" 2>/dev/null || true)"
+      if [[ "${owner_before}" != "$$" ]]; then
+        printf "PID_MISMATCH_BEFORE %s got=%s\n" "$$" "${owner_before}" >> "'"${err_log2}"'"
+      fi
+      sleep 0.05
+      owner_after="$(cat "'"${lock5}"'/pid" 2>/dev/null || true)"
+      if [[ "${owner_after}" != "$$" ]]; then
+        printf "PID_MISMATCH_AFTER %s got=%s\n" "$$" "${owner_after}" >> "'"${err_log2}"'"
+      fi
+      printf "EXIT %s\n" "$$" >> "'"${events_log2}"'"
+      release_lock "'"${lock5}"'"
+    ' &
+    pids2+=($!)
+  done
+
+  worker_rc2=0
+  for p in "${pids2[@]}"; do
+    wait "${p}" || worker_rc2=1
+  done
+  [[ "${worker_rc2}" -eq 0 ]]
+  if [[ -s "${err_log2}" ]]; then
+    cat "${err_log2}" >&2
+    printf -- '--- events_log2 ---\n' >&2
+    cat "${events_log2}" >&2
+    false
+  fi
+  [[ ! -d "${lock5}" && ! -d "${lock5}.reclaim" ]]
+  [[ -z "$(find "${TEST_TMP}" -maxdepth 1 \( -name 'lock-nonexcl-contested.lock.reap.*' -o -name 'lock-nonexcl-contested.lock.release.*' -o -name 'lock-nonexcl-contested.lock.reclaim.release.*' \) -print)" ]]
+  awk '
+    $1 == "ENTER" { cur++; enters++; if (cur > max) max = cur }
+    $1 == "EXIT"  { cur--; exits++ }
+    END { exit (enters == 4 && exits == 4 && cur == 0 && max == 1 ? 0 : 1) }
+  ' "${events_log2}"
 }
 
 @test "validate-security: VSPCLI_STAGED_TREE=1 scans staged config symlinks and fails closed on escapes or dangling links" {

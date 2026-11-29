@@ -23,7 +23,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,10 +201,38 @@ where
         while !stop_flag.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Accepted sockets inherit O_NONBLOCK from a non-blocking listener on
+                    // macOS/BSD. Switch to blocking mode and drain the complete HTTP headers
+                    // and `Content-Length` body before replying so closing the socket never
+                    // triggers TCP RST ("Peer disconnected") on the client.
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let header_str = String::from_utf8_lossy(&raw[..head_end]);
+                            let cl = header_str
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= head_end + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw).to_string();
                     let (content_type, body) = handler(&req);
                     let header = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -213,6 +241,11 @@ where
                     let _ = stream.write_all(header.as_bytes());
                     let _ = stream.write_all(&body);
                     let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Write);
+                    // Wait briefly for the client to read the response and close its side.
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                    let mut drain = [0u8; 256];
+                    while stream.read(&mut drain).unwrap_or(0) > 0 {}
                 }
                 Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));

@@ -416,14 +416,34 @@ atomic_write_file() {
   return 0
 }
 
-# Populate lock metadata atomically (write host + started_at + token before atomic pid rename).
+# Atomically create a directory and claim exclusive ownership via Bash's
+# builtin O_CREAT|O_EXCL noclobber redirect inside a subshell (never mutates
+# caller options). Defends against Ubuntu 26.04 uutils coreutils 0.10.0 mkdir(1)
+# (LP #2171333 / uutils/coreutils#13970), which exits 0 on concurrent EEXIST.
+_try_claim_dir() {
+  local dir="${1}"
+  local claim_name="${2}"
+  mkdir "${dir}" 2>/dev/null || return 1
+  if ! ( set -C; : > "${dir}/${claim_name}" ) 2>/dev/null; then
+    return 1
+  fi
+  return 0
+}
+
+# Populate lock metadata for a directory whose exclusive `pid` claim we won.
+# Replaces `pid` atomically via rename (never leaving a gap where `pid` is absent),
+# then writes `started_at` and `token`, and publishes `host` LAST via atomic rename
+# so stale-reclaimers (requiring non-empty `pid` and `host`) never see partial state.
 _write_lock_metadata() {
   local lock_dir="${1}"
-  hostname 2>/dev/null > "${lock_dir}/host" || printf 'unknown\n' > "${lock_dir}/host" || return 1
-  date -u '+%Y-%m-%dT%H:%M:%SZ' > "${lock_dir}/started_at" || return 1
-  printf '%s.%s.%s\n' "$$" "${RANDOM:-0}" "${RANDOM:-0}" > "${lock_dir}/token" || return 1
+  local host_name
   printf '%s\n' "$$" > "${lock_dir}/.pid.$$" || return 1
   mv -f "${lock_dir}/.pid.$$" "${lock_dir}/pid" || { rm -f "${lock_dir}/.pid.$$"; return 1; }
+  date -u '+%Y-%m-%dT%H:%M:%SZ' > "${lock_dir}/started_at" || return 1
+  printf '%s.%s.%s\n' "$$" "${RANDOM:-0}" "${RANDOM:-0}" > "${lock_dir}/token" || return 1
+  host_name="$(hostname 2>/dev/null || true)"
+  printf '%s\n' "${host_name:-unknown}" > "${lock_dir}/.host.$$" || return 1
+  mv -f "${lock_dir}/.host.$$" "${lock_dir}/host" || { rm -f "${lock_dir}/.host.$$"; return 1; }
 }
 
 # Return 0 ONLY when target_pid is positively confirmed dead on the local host.
@@ -468,13 +488,18 @@ EOF
   [[ "${saw_self}" -eq 1 && "${saw_target}" -eq 0 ]]
 }
 
-# Atomically detach and remove a lock directory only when uninitialized or owned by $$.
+# Atomically detach and remove a lock directory only when owned by $$.
+# Pass allow_uninit=1 ONLY from acquire_lock rollback after _try_claim_dir succeeded
+# and _write_lock_metadata failed before pid was populated.
 _cleanup_owned_lock_dir() {
   local lock_dir="${1}"
+  local allow_uninit="${2:-0}"
   [[ -d "${lock_dir}" ]] || return 0
   local cur_pid
   cur_pid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
-  if [[ -n "${cur_pid}" && "${cur_pid}" != "$$" ]]; then
+  if [[ -n "${cur_pid}" ]]; then
+    [[ "${cur_pid}" == "$$" ]] || return 0
+  elif [[ "${allow_uninit}" -ne 1 ]]; then
     return 0
   fi
   local rel_dir="${lock_dir}.release.$$"
@@ -482,11 +507,11 @@ _cleanup_owned_lock_dir() {
   if mv "${lock_dir}" "${rel_dir}" 2>/dev/null; then
     local moved_pid
     moved_pid="$(cat "${rel_dir}/pid" 2>/dev/null || true)"
-    if [[ -z "${moved_pid}" || "${moved_pid}" == "$$" ]]; then
+    if [[ "${moved_pid}" == "$$" ]] || [[ -z "${moved_pid}" && "${allow_uninit}" -eq 1 ]]; then
       rm -rf "${rel_dir}"
     else
       printf 'warning: lock: unexpected owner pid=%s during release cleanup of %s\n' \
-        "${moved_pid}" "${lock_dir}" >&2
+        "${moved_pid:-unknown}" "${lock_dir}" >&2
       if [[ ! -e "${lock_dir}" ]]; then
         mv "${rel_dir}" "${lock_dir}" 2>/dev/null || true
       fi
@@ -511,26 +536,27 @@ acquire_lock() {
   local reclaim_guard="${lock_dir}.reclaim"
   local waited=0
   while true; do
-    if mkdir "${lock_dir}" 2>/dev/null; then
+    if _try_claim_dir "${lock_dir}" "pid"; then
       if ! _write_lock_metadata "${lock_dir}"; then
-        _cleanup_owned_lock_dir "${lock_dir}"
+        _cleanup_owned_lock_dir "${lock_dir}" 1
         return 1
       fi
       return 0
     fi
 
-    if [[ "${break_stale}" -eq 1 && -f "${lock_dir}/pid" && -f "${lock_dir}/host" ]]; then
-      # Serialize stale-lock reclamation atomically under a secondary mkdir reclaim guard
+    if [[ "${break_stale}" -eq 1 && -s "${lock_dir}/pid" && -s "${lock_dir}/host" ]]; then
+      # Serialize stale-lock reclamation atomically under a secondary reclaim guard
       # so two concurrent reclaimers can never race and move a newly acquired owner's lock.
-      if mkdir "${reclaim_guard}" 2>/dev/null; then
+      if _try_claim_dir "${reclaim_guard}" "owner"; then
         local acquired_after_reap=0
         local owner_pid owner_host owner_ts owner_tok my_host
-        if [[ -f "${lock_dir}/pid" && -f "${lock_dir}/host" ]]; then
+        if [[ -s "${lock_dir}/pid" && -s "${lock_dir}/host" ]]; then
           owner_pid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
           owner_host="$(cat "${lock_dir}/host" 2>/dev/null || true)"
           owner_ts="$(cat "${lock_dir}/started_at" 2>/dev/null || true)"
           owner_tok="$(cat "${lock_dir}/token" 2>/dev/null || true)"
-          my_host="$(hostname 2>/dev/null || printf 'unknown')"
+          my_host="$(hostname 2>/dev/null || true)"
+          my_host="${my_host:-unknown}"
           # Only reap confirmed-dead local-host PID via atomic kill -0 + single-call ps snapshot.
           if [[ -n "${owner_host}" && "${owner_host}" == "${my_host}" ]] \
              && _pid_confirmed_dead "${owner_pid}"; then
@@ -559,11 +585,11 @@ acquire_lock() {
                    && "${reaped_ts}" == "${owner_ts}" \
                    && "${reaped_tok}" == "${owner_tok}" ]]; then
                   # Re-claim lock_dir BEFORE deleting reap_dir to minimize the empty-slot window.
-                  if mkdir "${lock_dir}" 2>/dev/null; then
+                  if _try_claim_dir "${lock_dir}" "pid"; then
                     if _write_lock_metadata "${lock_dir}"; then
                       acquired_after_reap=1
                     else
-                      _cleanup_owned_lock_dir "${lock_dir}"
+                      _cleanup_owned_lock_dir "${lock_dir}" 1
                     fi
                   fi
                   echo "lock: removing confirmed-dead stale lock (pid=${owner_pid}): ${lock_dir}" >&2
@@ -581,7 +607,13 @@ acquire_lock() {
             fi
           fi
         fi
-        rmdir "${reclaim_guard}" 2>/dev/null || true
+        # Atomically detach reclaim_guard with `owner` still intact before removing it,
+        # so a delayed non-exclusive mkdir loser can never claim a half-torn-down guard.
+        local guard_rel="${reclaim_guard}.release.$$"
+        rm -rf "${guard_rel}" 2>/dev/null || true
+        if mv "${reclaim_guard}" "${guard_rel}" 2>/dev/null; then
+          rm -rf "${guard_rel}" 2>/dev/null || true
+        fi
         if [[ "${acquired_after_reap}" -eq 1 ]]; then
           return 0
         fi
@@ -591,13 +623,13 @@ acquire_lock() {
 
     if [[ "${waited}" -ge "${timeout}" ]]; then
       local lpid lhost lts
-      lpid="$(cat "${lock_dir}/pid" 2>/dev/null || printf 'unknown')"
-      lhost="$(cat "${lock_dir}/host" 2>/dev/null || printf 'unknown')"
-      lts="$(cat "${lock_dir}/started_at" 2>/dev/null || printf 'unknown')"
+      lpid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
+      lhost="$(cat "${lock_dir}/host" 2>/dev/null || true)"
+      lts="$(cat "${lock_dir}/started_at" 2>/dev/null || true)"
       printf 'error: lock busy after %ss: %s (pid=%s host=%s started=%s)\n' \
-        "${timeout}" "${lock_dir}" "${lpid}" "${lhost}" "${lts}" >&2
+        "${timeout}" "${lock_dir}" "${lpid:-unknown}" "${lhost:-unknown}" "${lts:-unknown}" >&2
       printf 'hint: if pid %s is dead, rerun with --break-stale-lock or remove %s manually\n' \
-        "${lpid}" "${lock_dir}" >&2
+        "${lpid:-unknown}" "${lock_dir}" >&2
       return 1
     fi
     sleep 1
@@ -612,7 +644,7 @@ release_lock() {
   local owner_pid
   owner_pid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
   if [[ "${owner_pid}" == "$$" ]]; then
-    _cleanup_owned_lock_dir "${lock_dir}"
+    _cleanup_owned_lock_dir "${lock_dir}" 0
   fi
 }
 
