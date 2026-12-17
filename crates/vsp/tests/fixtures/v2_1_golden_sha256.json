@@ -1,7 +1,7 @@
 {
   "version": 1,
   "source_commit": "d93fdc3",
-  "note": "Canonical SHA-256 golden oracle snapshotted from HEAD (d93fdc3) prior to untracking 83 generated files in v2.2.0.",
+  "note": "Canonical SHA-256 golden oracle snapshotted from HEAD (d93fdc3) prior to untracking 83 generated files in v2.2.0. The rust settings and bundle digests (and the two aggregate SHA256SUMS digests) were re-baselined in v3.0.0 for the rust pack symbol-navigation settings; every other entry is still the v2.1 value.",
   "counts": {
     "merged_settings": 15,
     "profile_extensions": 15,
@@ -23,7 +23,7 @@
     "java-maven": "99dbeb1d2ea4a700540ac1a1bc8d9c091d9a7629b7f6d33da9efda9aa1be26db",
     "java-spring": "768529a9bca6349318c9c305b648372aa65d720347131735aa4e43b8c0cbe740",
     "python": "2435eee242e7a514eb8f47e6788ed3a1ab56387e5db646e90430f08a177d788a",
-    "rust": "7987a4533cf33ccdd0fc6bd214a09e69642132f360fd456592028c764d92e989",
+    "rust": "f046e88cfcc20ba4e029566fd7cd045472d18373d012aa8c4163e0c3162d633d",
     "shell": "94140b8c88706fead32167e3d28264075e7441f52212fa28cf14a3913aef81b0"
   },
   "profile_extensions": {
@@ -57,7 +57,7 @@
     "java-maven.code-profile": "c8c09d2ace61eb78b5629cc642190ea5d62327b89ea286225f83de4cee09dc70",
     "java-spring.code-profile": "e8f897b1746a4ba529c768842ac63c0bd3e08fc4f3684dad10f7975367dd2a47",
     "python.code-profile": "aa242c4772ffef0dea5c20d8bd671769cff351cda996e7187c6fb6a7d839e8a9",
-    "rust.code-profile": "c7192abd1431d6f6bf4373fd0b7aa8e734109218a7b83bb06c0f0d8ed8a1c194",
+    "rust.code-profile": "f7331831f6c190b7b2a2b3b83fbbd1383c2a44bd3adc343663f8e067aa6e7a45",
     "shell.code-profile": "03a0e77090ae44c200851cf9d1e3767378f0d315e8a56a5edaf7caf190a90ce1"
   },
   "legacy_aliases": {
@@ -84,8 +84,8 @@
     "web-astro-crisp.code-profile": "astro.code-profile",
     "web-astro-retina.code-profile": "astro.code-profile"
   },
-  "exports_sha256sums_15_sha256": "2eb814685a8cc4e47eaeb165bda465096990229f958bb6eb3e172a7cee9909b8",
-  "dist_sha256sums_sha256": "99fb10d655eedaa98146c96b265028485b892bc8f58e1b39cff96625ffbff722",
+  "exports_sha256sums_15_sha256": "2a64288dbfd5335cf42dbedcc0af2bcdf348553a4fa36cec752a80ace80228ef",
+  "dist_sha256sums_sha256": "5d1734e7951fec841a77d80c828e8277a5f06a495304ceffa1a3802658c4f382",
   "dist_sha256sums": {
     "ai-copilot.code-profile": "33f88c03f9f521d7f0e12739ce026b4f18fa799aeaf5168fd1015adb00cd49bf",
     "ai-plus-crisp.code-profile": "1fad3ce83e564121acdc8c42316c9b94f9d8b6097eeb871a4fe2bcce1ffa65bf",
@@ -118,9 +118,9 @@
     "java-spring-retina.code-profile": "e8f897b1746a4ba529c768842ac63c0bd3e08fc4f3684dad10f7975367dd2a47",
     "java-spring.code-profile": "e8f897b1746a4ba529c768842ac63c0bd3e08fc4f3684dad10f7975367dd2a47",
     "python.code-profile": "aa242c4772ffef0dea5c20d8bd671769cff351cda996e7187c6fb6a7d839e8a9",
-    "rust-profile-crisp.code-profile": "c7192abd1431d6f6bf4373fd0b7aa8e734109218a7b83bb06c0f0d8ed8a1c194",
-    "rust-profile-retina.code-profile": "c7192abd1431d6f6bf4373fd0b7aa8e734109218a7b83bb06c0f0d8ed8a1c194",
-    "rust.code-profile": "c7192abd1431d6f6bf4373fd0b7aa8e734109218a7b83bb06c0f0d8ed8a1c194",
+    "rust-profile-crisp.code-profile": "f7331831f6c190b7b2a2b3b83fbbd1383c2a44bd3adc343663f8e067aa6e7a45",
+    "rust-profile-retina.code-profile": "f7331831f6c190b7b2a2b3b83fbbd1383c2a44bd3adc343663f8e067aa6e7a45",
+    "rust.code-profile": "f7331831f6c190b7b2a2b3b83fbbd1383c2a44bd3adc343663f8e067aa6e7a45",
     "shell.code-profile": "03a0e77090ae44c200851cf9d1e3767378f0d315e8a56a5edaf7caf190a90ce1",
     "web-astro-crisp.code-profile": "b2351eba7dc17ea2600a8330f1d0d9790ddfb1a6728835cf0e44328b2ed2d055",
     "web-astro-retina.code-profile": "b2351eba7dc17ea2600a8330f1d0d9790ddfb1a6728835cf0e44328b2ed2d055"

@@ -31,6 +31,7 @@
     "workspace": {
       "rust-analyzer.procMacro.enable": true,
       "rust-analyzer.cargo.buildScripts.enable": true,
+      "rust-analyzer.cargo.features": "all",
       "rust-analyzer.cargo.targetDir": true,
       "rust-analyzer.cargo.extraEnv": {},
 
@@ -103,6 +104,9 @@
 
       "rust-analyzer.workspace.symbol.search.limit": 256,
       "rust-analyzer.workspace.symbol.search.scope": "workspace",
+      "rust-analyzer.workspace.symbol.search.excludeImports": true,
+      "rust-analyzer.references.excludeImports": true,
+      "rust-analyzer.gotoImplementations.filterAdjacentDerives": true,
       "rust-analyzer.rustfmt.rangeFormatting.enable": false,
 
       "lldb.displayFormat": "auto",
@@ -137,7 +141,8 @@
         "editor.semanticHighlighting.enabled": true
       }
     },
-    // Rust profile-scoped extension host affinity and semantic token styling.
+    // Rust profile-scoped extension host affinity, semantic token styling, and symbol
+    // navigation views (implementation peek, symbols in Quick Open, collapsed Outline).
     "profile": {
       "extensions.experimental.affinity": {
         "rust-lang.rust-analyzer": 1
@@ -150,7 +155,12 @@
             "*.consuming": { "fontStyle": "italic" }
           }
         }
-      }
+      },
+
+      "editor.gotoLocation.multipleImplementations": "peek",
+      "search.quickOpen.includeSymbols": true,
+      "outline.collapseItems": "alwaysCollapse",
+      "breadcrumbs.symbolSortOrder": "type"
     }
   },
   "tasks": {
