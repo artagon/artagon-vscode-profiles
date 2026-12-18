@@ -1,0 +1,38 @@
+{
+  "skill_name": "vscode-extension-ai-mcp",
+  "evals": [
+    {
+      "id": 1,
+      "name": "register-lm-tool-and-confirmation",
+      "prompt": "How do I expose a workspace-modifying tool to Copilot agent mode in a VS Code extension so the user is asked before it runs?",
+      "expectations": [
+        "Declares contributes.languageModelTools with inputSchema and registers via vscode.lm.registerTool.",
+        "Implements prepareInvocation for user confirmation."
+      ],
+      "files": [],
+      "expected_output": "Declares contributes.languageModelTools with inputSchema and registers via vscode.lm.registerTool. Implements prepareInvocation for user confirmation."
+    },
+    {
+      "id": 2,
+      "name": "dynamic-mcp-server-provider",
+      "prompt": "How does a VS Code extension dynamically register an MCP stdio server without hardcoding credentials in mcp.json?",
+      "expectations": [
+        "Declares contributes.mcpServerDefinitionProviders and registers via vscode.lm.registerMcpServerDefinitionProvider.",
+        "Retrieves secrets via vscode.SecretStorage or resolveMcpServerDefinition instead of hardcoding them."
+      ],
+      "files": [],
+      "expected_output": "Declares contributes.mcpServerDefinitionProviders and registers via vscode.lm.registerMcpServerDefinitionProvider. Retrieves secrets via vscode.SecretStorage or resolveMcpServerDefinition instead of hardcoding them."
+    },
+    {
+      "id": 3,
+      "name": "contribute-chat-skills",
+      "prompt": "How do I bundle Agent Skills inside a local VSIX and validate the manifest?",
+      "expectations": [
+        "Declares contributes.chatSkills with extension-relative paths.",
+        "Validates the manifest with scripts/check_ai_mcp_manifest.mjs."
+      ],
+      "files": [],
+      "expected_output": "Declares contributes.chatSkills with extension-relative paths. Validates the manifest with scripts/check_ai_mcp_manifest.mjs."
+    }
+  ]
+}

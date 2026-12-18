@@ -1,0 +1,15 @@
+{
+  "suite_name": "artagon-vscode-skills-suite",
+  "revision": "1.0.0",
+  "recorded_at": "2026-12-18",
+  "total_evals": 26,
+  "positive_evals": 21,
+  "negative_trigger_precision_evals": 3,
+  "disambiguation_evals": 2,
+  "script_checks": {
+    "lint_manifest.mjs": "pass",
+    "check_webview_csp.mjs": "pass",
+    "check_vsix_contents.mjs": "pass",
+    "check_ai_mcp_manifest.mjs": "pass"
+  }
+}

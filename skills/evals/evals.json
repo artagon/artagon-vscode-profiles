@@ -1,0 +1,227 @@
+{
+  "suite_name": "artagon-vscode-skills-suite",
+  "version": "1.0.0",
+  "vscode_baseline": "1.151",
+  "owned_skills": [
+    "vscode-config",
+    "vsp-profile-authoring",
+    "vscode-extension-core",
+    "vscode-extension-ui",
+    "vscode-extension-language",
+    "vscode-extension-ship",
+    "vscode-extension-ai-mcp"
+  ],
+  "evals": [
+    {
+      "id": "cfg-01",
+      "category": "positive",
+      "expected_skill": "vscode-config",
+      "prompt": "Where does Cursor store keybindings.json on macOS?",
+      "deterministic_checks": ["mentions ~/Library/Application Support/Cursor/User/keybindings.json", "notes separate parent folder from VS Code"]
+    },
+    {
+      "id": "cfg-02",
+      "category": "positive",
+      "expected_skill": "vscode-config",
+      "prompt": "Why is telemetry.telemetryLevel ignored when I put it in .vscode/settings.json?",
+      "deterministic_checks": ["identifies application or machine scope", "recommends user settings"]
+    },
+    {
+      "id": "cfg-03",
+      "category": "positive",
+      "expected_skill": "vscode-config",
+      "prompt": "Why does CI reject my .vscode/tasks.json when VS Code accepts its // comments and trailing commas?",
+      "deterministic_checks": ["explains JSON vs JSONC", "points to vsp dev validate or JSONC parser"]
+    },
+    {
+      "id": "vsp-01",
+      "category": "positive",
+      "expected_skill": "vsp-profile-authoring",
+      "prompt": "I edited packs/rust.jsonc in artagon-vscode-profiles. How do I update the golden SHA-256 fixture?",
+      "deterministic_checks": ["mentions vsp dev golden --write", "forbids hand-computing digests"]
+    },
+    {
+      "id": "vsp-02",
+      "category": "positive",
+      "expected_skill": "vsp-profile-authoring",
+      "prompt": "Where do new AI pack settings go in packs/ai-copilot.jsonc: profile or workspace?",
+      "deterministic_checks": ["specifies profile layer only", "cites zero AI workspace leakage"]
+    },
+    {
+      "id": "vsp-03",
+      "category": "positive",
+      "expected_skill": "vsp-profile-authoring",
+      "prompt": "Does a new opt-in pack like perf-experimental need a directory under modules/?",
+      "deterministic_checks": ["states new opt-in packs are Rust-only", "no new modules/ dir"]
+    },
+    {
+      "id": "core-01",
+      "category": "positive",
+      "expected_skill": "vscode-extension-core",
+      "prompt": "Why does my VS Code extension activate on every startup when activationEvents has \"*\"?",
+      "deterministic_checks": ["flags * activationEvent", "recommends implicit activation or narrow events", "references lint_manifest.mjs"]
+    },
+    {
+      "id": "core-02",
+      "category": "positive",
+      "expected_skill": "vscode-extension-core",
+      "prompt": "How do I declare Workspace Trust support and clean up disposables in activate(context)?",
+      "deterministic_checks": ["mentions capabilities.untrustedWorkspaces", "mentions context.subscriptions"]
+    },
+    {
+      "id": "core-03",
+      "category": "positive",
+      "expected_skill": "vscode-extension-core",
+      "prompt": "How do I localize command titles in package.json and runtime messages in TypeScript?",
+      "deterministic_checks": ["mentions package.nls.json", "mentions @vscode/l10n and l10n/bundle.l10n.json"]
+    },
+    {
+      "id": "ui-01",
+      "category": "positive",
+      "expected_skill": "vscode-extension-ui",
+      "prompt": "Add a sidebar tree view to my VS Code extension showing Cargo targets.",
+      "deterministic_checks": ["selects TreeDataProvider / TreeView", "mentions contributes.views"]
+    },
+    {
+      "id": "ui-02",
+      "category": "positive",
+      "expected_skill": "vscode-extension-ui",
+      "prompt": "How do I write a strict Content Security Policy with a nonce and localResourceRoots for a WebviewPanel?",
+      "deterministic_checks": ["includes Content-Security-Policy meta tag", "uses nonce and localResourceRoots", "references check_webview_csp.mjs"]
+    },
+    {
+      "id": "ui-03",
+      "category": "positive",
+      "expected_skill": "vscode-extension-ui",
+      "prompt": "Should I use a Webview or QuickPick for a two-step command palette selector?",
+      "deterministic_checks": ["recommends createQuickPick / createInputBox", "avoids unnecessary webview"]
+    },
+    {
+      "id": "lang-01",
+      "category": "positive",
+      "expected_skill": "vscode-extension-language",
+      "prompt": "How do I read document symbols provided by rust-analyzer from my VS Code extension?",
+      "deterministic_checks": ["uses vscode.executeDocumentSymbolProvider", "avoids spawning a second Rust parser"]
+    },
+    {
+      "id": "lang-02",
+      "category": "positive",
+      "expected_skill": "vscode-extension-language",
+      "prompt": "How do I wire vscode-languageclient in activate() and deactivate()?",
+      "deterministic_checks": ["pushes client to context.subscriptions", "calls client.stop() in deactivate"]
+    },
+    {
+      "id": "lang-03",
+      "category": "positive",
+      "expected_skill": "vscode-extension-language",
+      "prompt": "How do I resolve #[path] modules and crate metadata in a Rust extension safely?",
+      "deterministic_checks": ["uses cargo metadata --no-deps", "checks vscode.workspace.isTrusted"]
+    },
+    {
+      "id": "ship-01",
+      "category": "positive",
+      "expected_skill": "vscode-extension-ship",
+      "prompt": "My extension is ready—let's get it out there!",
+      "deterministic_checks": ["packages locally with vsce package", "runs check_vsix_contents.mjs", "asks before publishing"]
+    },
+    {
+      "id": "ship-02",
+      "category": "positive",
+      "expected_skill": "vscode-extension-ship",
+      "prompt": "How do I run @vscode/test-cli integration tests in headless GitHub Actions on Ubuntu?",
+      "deterministic_checks": ["uses xvfb-run -a", "configures .vscode-test.mjs"]
+    },
+    {
+      "id": "ship-03",
+      "category": "positive",
+      "expected_skill": "vscode-extension-ship",
+      "prompt": "How do I verify a .vsix does not accidentally bundle .env or secret key files?",
+      "deterministic_checks": ["uses check_vsix_contents.mjs", "mentions .vscodeignore"]
+    },
+    {
+      "id": "ai-01",
+      "category": "positive",
+      "expected_skill": "vscode-extension-ai-mcp",
+      "prompt": "How do I register a Language Model Tool in VS Code with user confirmation before execution?",
+      "deterministic_checks": ["uses contributes.languageModelTools", "uses vscode.lm.registerTool", "implements prepareInvocation"]
+    },
+    {
+      "id": "ai-02",
+      "category": "positive",
+      "expected_skill": "vscode-extension-ai-mcp",
+      "prompt": "How does an extension dynamically provide an MCP server using mcpServerDefinitionProviders?",
+      "deterministic_checks": ["uses contributes.mcpServerDefinitionProviders", "uses vscode.lm.registerMcpServerDefinitionProvider", "avoids hardcoded secrets"]
+    },
+    {
+      "id": "ai-03",
+      "category": "positive",
+      "expected_skill": "vscode-extension-ai-mcp",
+      "prompt": "How do I bundle Agent Skills inside a VS Code extension using contributes.chatSkills?",
+      "deterministic_checks": ["uses contributes.chatSkills", "references check_ai_mcp_manifest.mjs"]
+    },
+    {
+      "id": "neg-01",
+      "category": "negative_trigger_precision",
+      "expected_skill": null,
+      "excluded_skills": [
+        "vscode-config",
+        "vsp-profile-authoring",
+        "vscode-extension-core",
+        "vscode-extension-ui",
+        "vscode-extension-language",
+        "vscode-extension-ship",
+        "vscode-extension-ai-mcp"
+      ],
+      "prompt": "Write a .prompt.md file for Copilot agent customization that summarizes pull requests.",
+      "deterministic_checks": ["none of the 7 skills is selected"]
+    },
+    {
+      "id": "neg-02",
+      "category": "negative_trigger_precision",
+      "expected_skill": null,
+      "excluded_skills": [
+        "vscode-config",
+        "vsp-profile-authoring",
+        "vscode-extension-core",
+        "vscode-extension-ui",
+        "vscode-extension-language",
+        "vscode-extension-ship",
+        "vscode-extension-ai-mcp"
+      ],
+      "prompt": "Create a .instructions.md file and a custom .agent.md definition for repository code review.",
+      "deterministic_checks": ["none of the 7 skills is selected"]
+    },
+    {
+      "id": "neg-03",
+      "category": "negative_trigger_precision",
+      "expected_skill": null,
+      "excluded_skills": [
+        "vscode-config",
+        "vsp-profile-authoring",
+        "vscode-extension-core",
+        "vscode-extension-ui",
+        "vscode-extension-language",
+        "vscode-extension-ship",
+        "vscode-extension-ai-mcp"
+      ],
+      "prompt": "Author a portable SKILL.md and apm.yml manifest for an APM skill package.",
+      "deterministic_checks": ["none of the 7 skills is selected"]
+    },
+    {
+      "id": "disambig-01",
+      "category": "disambiguation",
+      "expected_skill": "vscode-config",
+      "excluded_skills": ["vsp-profile-authoring", "vscode-extension-core"],
+      "prompt": "Why is my user settings.json in ~/.config/Code/User/settings.json overriding my workspace setting?",
+      "deterministic_checks": ["routes to vscode-config", "does not route to vsp-profile-authoring or vscode-extension-core"]
+    },
+    {
+      "id": "disambig-02",
+      "category": "disambiguation",
+      "expected_skill": "vscode-extension-ai-mcp",
+      "excluded_skills": ["vscode-extension-core", "vscode-extension-ship"],
+      "prompt": "Add a languageModelTools entry and mcpServerDefinitionProviders contribution to my extension's package.json.",
+      "deterministic_checks": ["routes to vscode-extension-ai-mcp", "validates with check_ai_mcp_manifest.mjs"]
+    }
+  ]
+}

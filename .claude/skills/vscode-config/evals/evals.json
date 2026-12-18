@@ -1,0 +1,49 @@
+{
+  "skill_name": "vscode-config",
+  "evals": [
+    {
+      "id": 1,
+      "name": "path-lookup-cursor-keybindings",
+      "prompt": "I'm on macOS and I switched from VS Code to Cursor last month. Where does Cursor actually store my keybindings.json on disk? I want to copy it to my work laptop. Tell me the absolute path and confirm whether Cursor uses a separate folder from VS Code or shares one.",
+      "expectations": [
+        "Identifies ~/Library/Application Support/Cursor/User/keybindings.json.",
+        "States Cursor uses a separate parent folder from VS Code (Cursor vs Code)."
+      ],
+      "files": [],
+      "expected_output": "Identifies ~/Library/Application Support/Cursor/User/keybindings.json. States Cursor uses a separate parent folder from VS Code (Cursor vs Code)."
+    },
+    {
+      "id": 2,
+      "name": "scope-debug-machine-setting",
+      "prompt": "Help me figure out why my workspace setting isn't taking effect. In .vscode/settings.json I have `\"telemetry.telemetryLevel\": \"off\"`, but when I open the Settings UI it shows the value as \"all\" with no override indicator. The same setting works fine when I put it in user settings. What's going on?",
+      "expectations": [
+        "Diagnoses telemetry.telemetryLevel as application-scoped or machine-scoped.",
+        "Explains that workspace settings cannot override application/machine settings and directs the user to user settings."
+      ],
+      "files": [],
+      "expected_output": "Diagnoses telemetry.telemetryLevel as application-scoped or machine-scoped. Explains that workspace settings cannot override application/machine settings and directs the user to user settings."
+    },
+    {
+      "id": 3,
+      "name": "jsonc-validate-trailing-comma",
+      "prompt": "Can you check if this is a valid VS Code tasks.json? My CI pipeline is rejecting it but VS Code seems to accept it. Here it is:\n\n```\n{\n  \"version\": \"2.0.0\",\n  \"tasks\": [\n    {\n      \"label\": \"build\",\n      \"type\": \"shell\",\n      \"command\": \"npm run build\",\n      // run on save\n      \"group\": {\n        \"kind\": \"build\",\n        \"isDefault\": true,\n      },\n    },\n  ]\n}\n```",
+      "expectations": [
+        "Identifies the file as valid JSONC but invalid strict JSON due to the // comment and trailing commas.",
+        "Suggests stripping comments/trailing commas or using vsp dev validate / a JSONC parser."
+      ],
+      "files": [],
+      "expected_output": "Identifies the file as valid JSONC but invalid strict JSON due to the // comment and trailing commas. Suggests stripping comments/trailing commas or using vsp dev validate / a JSONC parser."
+    },
+    {
+      "id": 4,
+      "name": "cross-variant-migration-vscodium-to-cursor",
+      "prompt": "I'm migrating from VSCodium to Cursor on Linux. I have a working setup in VSCodium with custom settings, ~30 extensions, and a few keybindings. What's the most reliable way to transfer all of this? Specifically: do I just copy the User folder, or are there gotchas? Both are installed natively (not Flatpak/Snap).",
+      "expectations": [
+        "Identifies ~/.config/VSCodium/User/ as source and ~/.config/Cursor/User/ as destination.",
+        "Notes separate extensions directories and marketplace compatibility differences."
+      ],
+      "files": [],
+      "expected_output": "Identifies ~/.config/VSCodium/User/ as source and ~/.config/Cursor/User/ as destination. Notes separate extensions directories and marketplace compatibility differences."
+    }
+  ]
+}

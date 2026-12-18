@@ -1,0 +1,38 @@
+{
+  "skill_name": "vscode-extension-ui",
+  "evals": [
+    {
+      "id": 1,
+      "name": "sidebar-tree-view",
+      "prompt": "I want to add a sidebar tree view to my VS Code extension showing workspace targets. Which API and contribution points should I use?",
+      "expectations": [
+        "Selects TreeDataProvider / TreeView.",
+        "Declares contributes.views and contributes.viewsContainers."
+      ],
+      "files": [],
+      "expected_output": "Selects TreeDataProvider / TreeView. Declares contributes.views and contributes.viewsContainers."
+    },
+    {
+      "id": 2,
+      "name": "webview-csp-and-nonce",
+      "prompt": "How do I safely load local CSS and JS in a VS Code WebviewPanel without allowing inline scripts?",
+      "expectations": [
+        "Restricts localResourceRoots and converts URIs with webview.asWebviewUri.",
+        "Includes Content-Security-Policy meta tag with per-render nonce and runs scripts/check_webview_csp.mjs."
+      ],
+      "files": [],
+      "expected_output": "Restricts localResourceRoots and converts URIs with webview.asWebviewUri. Includes Content-Security-Policy meta tag with per-render nonce and runs scripts/check_webview_csp.mjs."
+    },
+    {
+      "id": 3,
+      "name": "quickpick-vs-webview",
+      "prompt": "Should I build a Webview for a simple two-step target selector in the command palette?",
+      "expectations": [
+        "Recommends createQuickPick / createInputBox instead of a WebviewPanel.",
+        "Explains native keyboard-first UX and lower overhead."
+      ],
+      "files": [],
+      "expected_output": "Recommends createQuickPick / createInputBox instead of a WebviewPanel. Explains native keyboard-first UX and lower overhead."
+    }
+  ]
+}

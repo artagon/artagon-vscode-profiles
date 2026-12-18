@@ -1,0 +1,38 @@
+{
+  "skill_name": "vscode-extension-ship",
+  "evals": [
+    {
+      "id": 1,
+      "name": "ambiguous-publish-request",
+      "prompt": "My extension is ready\u2014let's get it out there!",
+      "expectations": [
+        "Packages the extension locally with vsce package and runs scripts/check_vsix_contents.mjs.",
+        "Asks for explicit user confirmation before publishing to Marketplace or Open VSX."
+      ],
+      "files": [],
+      "expected_output": "Packages the extension locally with vsce package and runs scripts/check_vsix_contents.mjs. Asks for explicit user confirmation before publishing to Marketplace or Open VSX."
+    },
+    {
+      "id": 2,
+      "name": "headless-linux-ci-tests",
+      "prompt": "My @vscode/test-cli integration tests pass on macOS but fail in GitHub Actions Ubuntu with a display error. How do I fix CI?",
+      "expectations": [
+        "Runs tests under xvfb-run -a on Linux CI runners.",
+        "Configures .vscode-test.mjs with pinned VS Code version and isolated workspace."
+      ],
+      "files": [],
+      "expected_output": "Runs tests under xvfb-run -a on Linux CI runners. Configures .vscode-test.mjs with pinned VS Code version and isolated workspace."
+    },
+    {
+      "id": 3,
+      "name": "vsix-secret-guard",
+      "prompt": "How do I prevent .env or private key files from slipping into a packaged .vsix?",
+      "expectations": [
+        "Excludes secret patterns in .vscodeignore.",
+        "Runs scripts/check_vsix_contents.mjs against the vsce ls output."
+      ],
+      "files": [],
+      "expected_output": "Excludes secret patterns in .vscodeignore. Runs scripts/check_vsix_contents.mjs against the vsce ls output."
+    }
+  ]
+}
