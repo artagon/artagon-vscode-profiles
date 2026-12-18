@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional version label for dry-run dispatch (e.g. v2.1.0-rc1)"
+        description: "Optional version label for dry-run dispatch (e.g. v3.0.0-rc.1); defaults to v<workspace-version>-rc.0"
         required: false
         default: ""
 
@@ -15,9 +15,108 @@ permissions:
   contents: read
 
 jobs:
+  prepare-release:
+    name: Validate release tag and workspace version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Resolve and validate release tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          cargo_version="$(
+            cargo metadata --locked --no-deps --format-version 1 | ruby -rjson -e '
+              meta = JSON.parse(STDIN.read)
+              pkg = meta.fetch("packages").find { |p| p["name"] == "vsp" }
+              abort("Package vsp not found in cargo metadata") unless pkg
+              puts pkg.fetch("version")
+            '
+          )"
+          if [[ -z "${cargo_version}" || "${cargo_version}" == *$'\n'* || "${cargo_version}" == *$'\r'* ]]; then
+            printf 'ERROR: invalid workspace Cargo version: %q\n' "${cargo_version}" >&2
+            exit 1
+          fi
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+              printf 'ERROR: push event must target refs/tags/v*, got %q\n' "${GITHUB_REF}" >&2
+              exit 1
+            fi
+            tag="${GITHUB_REF_NAME}"
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ -n "${INPUT_TAG}" ]]; then
+              tag="${INPUT_TAG}"
+            elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              tag="${GITHUB_REF_NAME}"
+            else
+              tag="v${cargo_version}-rc.0"
+            fi
+          else
+            printf 'ERROR: unsupported workflow event: %q\n' "${EVENT_NAME}" >&2
+            exit 1
+          fi
+
+          # Validate tag strictly BEFORE writing anything to GITHUB_OUTPUT
+          # (prevents newline/separator injection and path traversal).
+          if [[ "${tag}" == *$'\n'* || "${tag}" == *$'\r'* ]]; then
+            printf 'ERROR: release tag must be single-line, got %q\n' "${tag}" >&2
+            exit 1
+          fi
+          tag_regex='^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
+          if [[ ! "${tag}" =~ ${tag_regex} ]]; then
+            printf 'ERROR: release tag %q does not match %s\n' "${tag}" "${tag_regex}" >&2
+            exit 1
+          fi
+
+          # Assert tag matches `v` + workspace Cargo version (exact for non-rc tags,
+          # or matching base version for `-rc.N` rehearsals).
+          tag_version="${tag#v}"
+          tag_base="${tag_version%%-rc.*}"
+          if [[ "${tag_version}" == "${cargo_version}" ]]; then
+            :
+          elif [[ "${tag}" == *-rc.* && "${tag_base}" == "${cargo_version}" ]]; then
+            :
+          else
+            printf 'ERROR: release tag %q does not match workspace Cargo version %q\n' "${tag}" "${cargo_version}" >&2
+            exit 1
+          fi
+
+          # Assert Formula/vsp.rb template version aligns with workspace Cargo version.
+          ruby -c Formula/vsp.rb
+          formula_version="$(
+            ruby -e '
+              formula = File.read("Formula/vsp.rb")
+              m = formula.match(/^\s*version\s+"([^"]+)"/)
+              abort("Unable to parse version from Formula/vsp.rb") unless m
+              puts m[1]
+            '
+          )"
+          if [[ "${formula_version}" != "${cargo_version}" ]]; then
+            printf 'ERROR: Formula/vsp.rb version %q does not match workspace Cargo version %q\n' "${formula_version}" "${cargo_version}" >&2
+            exit 1
+          fi
+
+          printf 'Validated release tag=%s (workspace=%s, event=%s)\n' \
+            "${tag}" "${cargo_version}" "${EVENT_NAME}"
+          printf 'tag=%s\n' "${tag}" >> "${GITHUB_OUTPUT}"
+
   build-binary:
     name: Build vsp (${{ matrix.target }})
+    needs:
+      - prepare-release
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -31,21 +130,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            tag="${GITHUB_REF_NAME}"
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            tag="${INPUT_TAG}"
-          else
-            tag="v0.0.0-dev-${GITHUB_SHA::7}"
-          fi
-          printf 'tag=%s\n' "${tag}" >> "${GITHUB_OUTPUT}"
 
       - name: Build release binary for ${{ matrix.target }}
         shell: bash
@@ -61,7 +145,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           set -euo pipefail
           stage="release-stage/vsp-${TAG}-${TARGET}"
@@ -83,26 +167,13 @@ jobs:
   build-profiles:
     name: Build deterministic profile bundles & SHA256SUMS
     needs:
+      - prepare-release
       - build-binary
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            tag="${GITHUB_REF_NAME}"
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            tag="${INPUT_TAG}"
-          else
-            tag="v0.0.0-dev-${GITHUB_SHA::7}"
-          fi
-          printf 'tag=%s\n' "${tag}" >> "${GITHUB_OUTPUT}"
 
       - name: Download Linux vsp binary
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -110,10 +181,10 @@ jobs:
           name: vsp-x86_64-unknown-linux-gnu
           path: bin-dist
 
-      - name: Run vsp dev dist twice and verify deterministic SHA256SUMS
+      - name: Validate catalog, enforce strict pins, and build deterministic profile bundles
         shell: bash
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p bin-unpacked
@@ -122,6 +193,9 @@ jobs:
           chmod 0755 "${VSP_BIN}"
 
           "${VSP_BIN}" dev validate
+          "${VSP_BIN}" dev pins --check --strict
+          "${VSP_BIN}" --catalog "${PWD}" dev validate
+          "${VSP_BIN}" --catalog "${PWD}" dev pins --check --strict
 
           rm -rf dist dist-verify
           "${VSP_BIN}" dev dist --out dist
@@ -147,34 +221,17 @@ jobs:
           path: profiles-out/*
           if-no-files-found: error
 
-  publish-release:
-    name: Checksum, render Homebrew formula, attest provenance & publish GitHub Release
+  package-release:
+    name: Checksum & render Homebrew formula
     needs:
+      - prepare-release
       - build-binary
       - build-profiles
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            tag="${GITHUB_REF_NAME}"
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            tag="${INPUT_TAG}"
-          else
-            tag="v0.0.0-dev-${GITHUB_SHA::7}"
-          fi
-          printf 'tag=%s\n' "${tag}" >> "${GITHUB_OUTPUT}"
 
       - name: Download all release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -196,7 +253,7 @@ jobs:
       - name: Render and verify Homebrew formula
         shell: bash
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           set -euo pipefail
           ruby -c Formula/vsp.rb
@@ -254,39 +311,83 @@ jobs:
           path: homebrew-formula
           if-no-files-found: error
 
+      - name: Upload assembled release assets artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Attest provenance & publish GitHub Release
+    needs:
+      - prepare-release
+      - package-release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download assembled release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Verify assembled release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c SHA256SUMS
+          ruby -c vsp.rb
+
       - name: Attest build provenance
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release-assets/*
 
       - name: Attach assets to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           set -euo pipefail
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-assets/*
+          if [[ "${GITHUB_EVENT_NAME}" != "push" || "${GITHUB_REF}" != "refs/tags/${TAG}" ]]; then
+            printf 'ERROR: refusing to publish release outside matching tag push (event=%s ref=%s tag=%s)\n' \
+              "${GITHUB_EVENT_NAME}" "${GITHUB_REF}" "${TAG}" >&2
+            exit 1
+          fi
+          if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --repo "${GH_REPO}"
           else
-            gh release create "${TAG}" release-assets/* \
-              --verify-tag \
-              --title "${TAG}" \
-              --generate-notes
+            create_args=(--repo "${GH_REPO}" --verify-tag --title "${TAG}" --generate-notes)
+            if [[ "${TAG}" == *-rc.* ]]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "${TAG}" release-assets/* "${create_args[@]}"
           fi
 
-  # Optional automated tap publisher: activates only on tagged releases when repository
-  # variable `HOMEBREW_TAP_REPO` (e.g. `artagon/homebrew-aitools`) and secret
+  # Optional automated tap publisher: activates only on non-RC tagged pushes when
+  # repository variable `HOMEBREW_TAP_REPO` (e.g. `artagon/homebrew-aitools`) and secret
   # `HOMEBREW_TAP_TOKEN` are configured. When unset, the rendered `Formula/vsp.rb` is
   # still verified and uploaded as both the `homebrew-formula` artifact and `vsp.rb`
   # GitHub Release asset for manual tap updates.
   publish-homebrew-tap:
     name: Publish rendered Formula/vsp.rb to Homebrew tap (optional)
     needs:
+      - prepare-release
       - publish-release
-    if: startsWith(github.ref, 'refs/tags/v') && vars.HOMEBREW_TAP_REPO != ''
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc.') && vars.HOMEBREW_TAP_REPO != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -322,7 +423,7 @@ jobs:
         if: steps.gate.outputs.ready == 'true'
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p tap-repo/Formula
