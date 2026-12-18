@@ -17,9 +17,10 @@ use vsp::model::{
 use vsp::policy::{check_autonomy_denylist, is_valid_marketplace_vsix_url, validate_repository};
 use vsp::resolver::{
     build_dist, compile_canonical_profile_settings, compile_code_profile_bundle,
-    compile_profile_extensions, compile_settings, compile_tasks, compile_workspace_extensions,
-    merge_json_value, resolve_modules, resolve_profile_recipe, sha256_hex,
-    to_canonical_json_string, ResolveRequest, RtkTaskMode, SettingsScope,
+    compile_golden_snapshot, compile_profile_extensions, compile_settings, compile_tasks,
+    compile_workspace_extensions, merge_json_value, resolve_modules, resolve_profile_recipe,
+    sha256_hex, to_canonical_json_string, GoldenBaselineSnapshot, GoldenOracleFixture,
+    ResolveRequest, RtkTaskMode, SettingsScope, GOLDEN_BASELINE_REL_PATH, GOLDEN_FIXTURE_REL_PATH,
 };
 use vsp::schema_loader::{load_embedded, load_from_dir};
 
@@ -1298,4 +1299,69 @@ fn diff_supports_user_profile_ux_and_ai_flags_and_rejects_contradictions() {
     assert!(!ext_changes
         .iter()
         .any(|e| e["id"] == "anthropic.claude-code"));
+}
+
+#[test]
+fn golden_snapshot_and_baseline_fixture_match_embedded_and_legacy_byte_for_byte() {
+    let root = repo_root();
+    let fixture_path = root.join(GOLDEN_FIXTURE_REL_PATH);
+    let baseline_path = root.join(GOLDEN_BASELINE_REL_PATH);
+
+    let fixture_raw = fs::read_to_string(&fixture_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", fixture_path.display()));
+    let expected_oracle: GoldenOracleFixture =
+        serde_json::from_str(&fixture_raw).expect("parse GoldenOracleFixture");
+
+    let baseline_raw = fs::read_to_string(&baseline_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", baseline_path.display()));
+    let tracked_baseline: GoldenBaselineSnapshot =
+        serde_json::from_str(&baseline_raw).expect("parse GoldenBaselineSnapshot");
+
+    assert_eq!(tracked_baseline.version, 1);
+    assert_eq!(
+        tracked_baseline.presets.len(),
+        15,
+        "tracked baseline snapshot must cover all 15 canonical presets"
+    );
+
+    let embedded = load_embedded().expect("load embedded catalog");
+    let legacy = load_legacy_catalog(&root).expect("load legacy catalog");
+
+    let emb_compiled =
+        compile_golden_snapshot(&embedded, Some(&expected_oracle)).expect("compile embedded");
+    let leg_compiled =
+        compile_golden_snapshot(&legacy, Some(&expected_oracle)).expect("compile legacy");
+
+    assert_eq!(
+        emb_compiled, leg_compiled,
+        "embedded and legacy golden compilations must remain identical"
+    );
+    assert_eq!(
+        emb_compiled.baseline, tracked_baseline,
+        "tracked v2_1_golden_baseline.json must match compiled canonical snapshots"
+    );
+
+    let rendered_fixture =
+        to_canonical_json_string(&emb_compiled.fixture).expect("serialize fixture");
+    assert_eq!(
+        rendered_fixture, fixture_raw,
+        "compile_golden_snapshot must reproduce v2_1_golden_sha256.json byte-for-byte"
+    );
+
+    let rendered_baseline =
+        to_canonical_json_string(&emb_compiled.baseline).expect("serialize baseline");
+    assert_eq!(
+        rendered_baseline, baseline_raw,
+        "compile_golden_snapshot must reproduce v2_1_golden_baseline.json byte-for-byte"
+    );
+
+    // Cryptographically verify every baseline preset matches all 3 oracle SHA-256 digests.
+    for (preset, snapshot) in &tracked_baseline.presets {
+        assert!(
+            snapshot
+                .matches_oracle(preset, &expected_oracle)
+                .expect("verify baseline digests"),
+            "baseline preset '{preset}' digests must match v2_1_golden_sha256.json"
+        );
+    }
 }

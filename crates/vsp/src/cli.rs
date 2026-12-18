@@ -17,13 +17,14 @@ use serde_with::skip_serializing_none;
 
 use crate::detect::detect_workspace;
 use crate::dev_ops::{
-    run_dev_compat, run_dev_docs_with_action, run_dev_hooks_with_options, run_dev_pins_with_action,
-    CompatOptions, DevDocsOptions, DevHooksOptions, DevPinsOptions, DocsAction, PinsAction,
+    run_dev_compat, run_dev_docs_with_action, run_dev_golden_with_action,
+    run_dev_hooks_with_options, run_dev_pins_with_action, CompatOptions, DevDocsOptions,
+    DevGoldenOptions, DevHooksOptions, DevPinsOptions, DocsAction, GoldenAction, PinsAction,
 };
 use crate::doctor::{
     audit_user_config, audit_user_config_error, run_doctor_with_options, CheckSeverity,
 };
-use crate::exit_codes::{ExitCode, VspError, VspResult};
+use crate::exit_codes::{write_stdout, write_stdout_bytes, ExitCode, VspError, VspResult};
 use crate::model::{
     AiMode, ModuleExtensions, ModuleKind, UxPreset, WorkspaceCatalog, LEGACY_BUNDLE_ALIASES,
 };
@@ -1347,6 +1348,17 @@ pub enum DevCommand {
         write: bool,
     },
 
+    /// Check (`--check`) or atomically regenerate (`--write`) golden SHA-256 fixtures with per-preset key diffs.
+    Golden {
+        /// Verify golden SHA-256 digests and per-preset baseline without modifying files.
+        #[arg(long, conflicts_with = "write")]
+        check: bool,
+
+        /// Atomically regenerate the golden SHA-256 fixture and resolved baseline snapshot.
+        #[arg(long, conflicts_with = "check")]
+        write: bool,
+    },
+
     /// Configure repository git hooks (`core.hooksPath = scripts/git-hooks`).
     Hooks,
 
@@ -1535,24 +1547,6 @@ fn dispatch_command(
             ctx,
         ),
         Command::Dev { command } => run_dev(catalog_override, config_override, ctx, command),
-    }
-}
-
-/// Writes UTF-8 text to stdout, treating `BrokenPipe` as clean exit `0` with empty stderr.
-fn write_stdout(text: &str) -> VspResult<()> {
-    write_stdout_bytes(text.as_bytes())
-}
-
-/// Writes raw bytes to stdout, treating `BrokenPipe` as clean exit `0` with empty stderr.
-fn write_stdout_bytes(bytes: &[u8]) -> VspResult<()> {
-    let stdout = io::stdout();
-    let mut handle = stdout.lock();
-    match handle.write_all(bytes).and_then(|()| handle.flush()) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(err) => Err(VspError::Operational(format!(
-            "failed to write to stdout: {err}"
-        ))),
     }
 }
 
@@ -3504,6 +3498,18 @@ fn run_dev(
             let catalog = load_catalog(catalog_override, ctx)?;
             verbose_log(ctx, format_args!("target: dev docs action={action:?}"));
             run_dev_docs_with_action(&catalog, action, ctx.json, ctx.quiet)
+        }
+        DevCommand::Golden { check, write } => {
+            let action = GoldenAction::try_from(DevGoldenOptions {
+                check,
+                write,
+                dry_run: ctx.dry_run,
+                json: ctx.json,
+                quiet: ctx.quiet,
+            })?;
+            let catalog = load_catalog(catalog_override, ctx)?;
+            verbose_log(ctx, format_args!("target: dev golden action={action:?}"));
+            run_dev_golden_with_action(&catalog, action, ctx.json, ctx.quiet)
         }
         DevCommand::Hooks => {
             let root = resolve_repo_dir(catalog_override)?;

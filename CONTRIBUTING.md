@@ -29,11 +29,12 @@ cargo build --locked --release --bin vsp
 ./target/release/vsp --catalog . dev validate
 ./target/release/vsp --catalog . dev dist --out ./dist
 ./target/release/vsp --catalog . dev docs --check
+./target/release/vsp --catalog . dev golden --check
 bash scripts/lib/apply-rust-policy.sh --check
 ruby -c Formula/vsp.rb
 ```
 
-The `vsp --catalog . dev validate` command checks the canonical catalog, packs, dependency graph, scope rules, and extension policy. The `vsp --catalog . dev docs --check` command verifies both the `README.md` matrix block and the `docs/rust.md` §12 policy blocks. Use `vsp dev dist` to render release bundles. For changes to composition or export, compare two distribution runs in separate directories and review `SHA256SUMS`. Also run validation with the embedded catalog for changes to the snapshot or its loader.
+The `vsp --catalog . dev validate` command checks the canonical catalog, packs, dependency graph, scope rules, and extension policy. The `vsp --catalog . dev docs --check` command verifies both the `README.md` matrix block and the `docs/rust.md` §12 policy blocks. The `vsp --catalog . dev golden --check` command verifies that all 15 canonical presets, 22 legacy aliases, and both aggregate `SHA256SUMS` digests match `crates/vsp/tests/fixtures/v2_1_golden_sha256.json`, printing exact per-preset setting and extension key diffs whenever a digest moves. Use `vsp dev dist` to render release bundles. For changes to composition or export, compare two distribution runs in separate directories and review `SHA256SUMS`. Also run validation with the embedded catalog for changes to the snapshot or its loader.
 
 For changes under `packs/rtk-terminal/scripts/`, run:
 
@@ -52,7 +53,8 @@ fish -n packs/rtk-terminal/scripts/rtk-init.fish
 ## Prepare a change
 
 1. Stage source and test changes. Leave `_merged/`, `exports/`, `dist/`, and `profiles/*/{extensions,settings}.json` outside the commit.
-2. If `dev docs --check` reports drift, regenerate the marked sections with `./target/release/vsp --catalog . dev docs --write` (or `cargo run --quiet --bin vsp -- --catalog . dev docs --write`) and re-run `--check`.
-3. Include relevant test results and any change to a CLI flag, generated bundle, or security policy in the pull request.
+2. If a pack or preset change moves golden digests, inspect the per-preset key diff with `./target/release/vsp --catalog . dev golden --check` (or `cargo run --quiet --bin vsp -- --catalog . dev golden --check`), regenerate `crates/vsp/tests/fixtures/v2_1_golden_sha256.json` and `crates/vsp/tests/fixtures/v2_1_golden_baseline.json` atomically with `./target/release/vsp --catalog . dev golden --write`, re-run `--check`, and list the moved presets in `CHANGELOG.md`.
+3. If `dev docs --check` reports drift, regenerate the marked sections with `./target/release/vsp --catalog . dev docs --write` (or `cargo run --quiet --bin vsp -- --catalog . dev docs --write`) and re-run `--check`.
+4. Include relevant test results and any change to a CLI flag, generated bundle, or security policy in the pull request.
 
 The optional `bash scripts/install-hooks.sh` command sets `core.hooksPath` to `scripts/git-hooks` when the setting is unset. The hook validates the repository and rejects staged generated profile artifacts.

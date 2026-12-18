@@ -7,7 +7,7 @@ use std::process::Command;
 use garde::Validate;
 use serde::Serialize;
 
-use crate::exit_codes::{ExitCode, VspError, VspResult};
+use crate::exit_codes::{write_stdout, write_stdout_line, ExitCode, VspError, VspResult};
 use crate::model::{AiMode, UxPreset, WorkspaceCatalog};
 use crate::plan::validate_non_empty_path;
 use crate::resolver::to_canonical_json_string;
@@ -371,9 +371,9 @@ pub fn run_validated_open_report(
             command: full_cmd,
         };
         if req.json {
-            print!("{}", to_canonical_json_string(&report)?);
+            write_stdout(&to_canonical_json_string(&report)?)?;
         } else if !req.quiet {
-            println!("DRY-RUN: {}", report.command.join(" "));
+            write_stdout_line(&format!("DRY-RUN: {}", report.command.join(" ")))?;
         }
         return Ok(report);
     }
@@ -460,7 +460,7 @@ pub fn run_validated_open_report(
         command: full_cmd,
     };
     if req.json {
-        print!("{}", to_canonical_json_string(&report)?);
+        write_stdout(&to_canonical_json_string(&report)?)?;
     }
 
     Ok(report)

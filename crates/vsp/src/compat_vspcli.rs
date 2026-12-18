@@ -50,7 +50,7 @@ use clap::error::ErrorKind;
 use clap::Parser;
 
 use crate::cli::{execute, Cli, CompletionShell};
-use crate::exit_codes::{ExitCode, VspError, VspResult};
+use crate::exit_codes::{write_stdout, write_stdout_line, ExitCode, VspError, VspResult};
 use crate::model::{ModuleKind, WorkspaceCatalog};
 use crate::schema_loader::load_catalog_auto;
 use crate::settings::RuntimeSettings;
@@ -277,6 +277,18 @@ pub fn env_forced_mode_hint(argv: &[OsString]) -> Option<String> {
     env_forced_mode_hint_with_settings(argv, &RuntimeSettings::from_env())
 }
 
+/// Maps a [`VspResult<()>`] stdout write result to a compatibility [`ExitCode`], reporting
+/// non-`BrokenPipe` write failures to stderr while keeping `BrokenPipe` clean (`ExitCode::Ok`).
+fn emit_compat_stdout(res: VspResult<()>) -> ExitCode {
+    match res {
+        Ok(()) => ExitCode::Ok,
+        Err(err) => {
+            eprintln!("vspcli: {err}");
+            err.exit_code()
+        }
+    }
+}
+
 /// Runs one legacy `vspcli` command line and returns the legacy exit code.
 ///
 /// `args` does not include the program name. Messages go to standard error with the
@@ -293,30 +305,18 @@ pub fn run(args: &[OsString]) -> ExitCode {
     };
 
     match translate(&utf8) {
-        Translation::Help => {
-            print!("{}", usage_text());
-            ExitCode::Ok
-        }
-        Translation::Usage(line) => {
-            println!("{line}");
-            ExitCode::Ok
-        }
-        Translation::Version => {
-            println!(
-                "vspcli {} (vsp compatibility mode)",
-                env!("CARGO_PKG_VERSION")
-            );
-            ExitCode::Ok
-        }
+        Translation::Help => emit_compat_stdout(write_stdout(&usage_text())),
+        Translation::Usage(line) => emit_compat_stdout(write_stdout_line(&line)),
+        Translation::Version => emit_compat_stdout(write_stdout_line(&format!(
+            "vspcli {} (vsp compatibility mode)",
+            env!("CARGO_PKG_VERSION")
+        ))),
         Translation::Reject(message) => {
             eprintln!("vspcli: {message}");
             ExitCode::UsageOrConfig
         }
         Translation::Completions(shell) => match run_completions(&shell) {
-            Ok(script) => {
-                print!("{script}");
-                ExitCode::Ok
-            }
+            Ok(script) => emit_compat_stdout(write_stdout(&script)),
             Err(err) => {
                 eprintln!("vspcli: {err}");
                 err.exit_code()
