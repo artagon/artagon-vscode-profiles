@@ -1118,6 +1118,8 @@ fn convert_raw_tier1_entry(
 
     let targets_path = entry_path.with_key("targets");
     let mut validated_targets: BTreeMap<String, LockTargetDigest> = BTreeMap::new();
+    let mut universal_target_sha: Option<Sha256Hex> = None;
+    let mut universal_target_url: Option<MarketplaceVsixUrl> = None;
     for (platform, target) in &targets_map {
         let plat_path = targets_path.with_key(platform);
         let sha_res = Sha256Hex::try_new(&target.sha256);
@@ -1139,6 +1141,14 @@ fn convert_raw_tier1_entry(
                     "target '{platform}' for '{ext_id}' has invalid Marketplace vsixUrl: {err}"
                 ),
             );
+        }
+        if platform == "universal" {
+            if let Ok(ref sha) = sha_res {
+                universal_target_sha = Some(sha.clone());
+            }
+            if let Ok(ref url) = url_res {
+                universal_target_url = Some(url.clone());
+            }
         }
         if let (Ok(sha256), Ok(vsix_url)) = (sha_res, url_res) {
             validated_targets.insert(platform.clone(), LockTargetDigest { sha256, vsix_url });
@@ -1223,6 +1233,33 @@ fn convert_raw_tier1_entry(
         }
     }
     let include_universal_target = targets_map.contains_key("universal");
+    if include_universal_target {
+        let universal_path = targets_path.with_key("universal");
+        if let (Ok(top_sha), Some(target_sha)) = (&sha_res, &universal_target_sha) {
+            if target_sha != top_sha {
+                acc.push(
+                    universal_path.with_key("sha256"),
+                    ValidationCode::CrossFieldConflict,
+                    ErrorClass::Config,
+                    format!(
+                        "universal Tier 1 pin '{ext_id}' targets.universal.sha256 must match top-level sha256"
+                    ),
+                );
+            }
+        }
+        if let (Ok(top_url), Some(target_url)) = (&url_res, &universal_target_url) {
+            if target_url != top_url {
+                acc.push(
+                    universal_path.with_key("vsixUrl"),
+                    ValidationCode::CrossFieldConflict,
+                    ErrorClass::Config,
+                    format!(
+                        "universal Tier 1 pin '{ext_id}' targets.universal.vsixUrl must match top-level vsixUrl"
+                    ),
+                );
+            }
+        }
+    }
 
     if acc.len() == before {
         let digest = LockTargetDigest {
@@ -2672,6 +2709,48 @@ fn validate_legacy_aliases(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exit_codes::ExitCode;
+
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const MARKETPLACE_URL_A: &str = "https://bierner.gallerycdn.vsassets.io/extensions/bierner/markdown-mermaid/1.32.1/1779321933835/Microsoft.VisualStudio.Services.VSIXPackage";
+    const MARKETPLACE_URL_B: &str = "https://bierner.gallerycdn.vsassets.io/extensions/bierner/markdown-mermaid/1.32.2/1779321933999/Microsoft.VisualStudio.Services.VSIXPackage";
+
+    fn raw_universal_tier1_entry(
+        explicit_universal: Option<bool>,
+        top_sha: &str,
+        top_url: &str,
+        target_sha: &str,
+        target_url: &str,
+    ) -> RawLockEntryDto {
+        RawLockEntryDto {
+            sha256: Some(top_sha.to_string()),
+            status: Some(LockEntryStatus::Verified),
+            targets: Some(BTreeMap::from([(
+                "universal".to_string(),
+                RawLockTargetDigestDto {
+                    sha256: target_sha.to_string(),
+                    vsix_url: target_url.to_string(),
+                },
+            )])),
+            tier: 1,
+            universal: explicit_universal,
+            verified_at: Some("2026-11-27T17:48:41Z".to_string()),
+            version: Some("1.32.1".to_string()),
+            vsix_url: Some(top_url.to_string()),
+        }
+    }
+
+    fn wrap_single_lockfile_json(ext_id: &str, entry: &RawLockEntryDto) -> Vec<u8> {
+        let raw = RawLockfileDto {
+            extensions: BTreeMap::from([(ext_id.to_string(), entry.clone())]),
+            note: None,
+            pin_required: false,
+            platforms: vec!["universal".to_string()],
+            version: SCHEMA_VERSION,
+        };
+        serde_json::to_vec(&raw).expect("serialize test lockfile")
+    }
 
     #[test]
     fn snapshot_path_validator_rejects_escapes() {
@@ -2682,5 +2761,184 @@ mod tests {
         assert!(validate_relative_snapshot_path("packs/../escape.jsonc").is_err());
         assert!(validate_relative_snapshot_path("packs\\rust.jsonc").is_err());
         assert!(validate_relative_snapshot_path("").is_err());
+    }
+
+    #[test]
+    fn universal_tier1_lock_rejects_mismatched_targets_universal_with_exit_4() {
+        let ext_id = "bierner.markdown-mermaid";
+
+        // Matching pair succeeds and preserves targets.universal on round-trip.
+        let matching = raw_universal_tier1_entry(
+            Some(true),
+            SHA_A,
+            MARKETPLACE_URL_A,
+            SHA_A,
+            MARKETPLACE_URL_A,
+        );
+        let manifest = parse_lockfile_manifest_bytes(
+            &wrap_single_lockfile_json(ext_id, &matching),
+            "vsp.lock.json",
+        )
+        .expect("matching targets.universal must succeed");
+        let roundtrip = RawLockEntryDto::from(&manifest.extensions[ext_id]);
+        assert_eq!(roundtrip, matching);
+
+        // Mismatched sha256 (both explicit universal:true and omitted universal) -> CrossFieldConflict (exit 4).
+        for explicit_universal in [Some(true), None] {
+            let bad_sha = raw_universal_tier1_entry(
+                explicit_universal,
+                SHA_A,
+                MARKETPLACE_URL_A,
+                SHA_B,
+                MARKETPLACE_URL_A,
+            );
+            let mut acc = ValidationAccumulator::new("vsp.lock.json");
+            let entry_path = FieldPath::from_key("extensions").with_key(ext_id);
+            assert!(
+                convert_raw_lock_entry(ext_id, bad_sha.clone(), &entry_path, &mut acc).is_none()
+            );
+            assert_eq!(acc.issues().len(), 1);
+            assert_eq!(acc.issues()[0].code, ValidationCode::CrossFieldConflict);
+            assert_eq!(acc.issues()[0].class, ErrorClass::Config);
+            assert_eq!(
+                acc.issues()[0].path,
+                entry_path
+                    .with_key("targets")
+                    .with_key("universal")
+                    .with_key("sha256")
+            );
+            let err = parse_lockfile_manifest_bytes(
+                &wrap_single_lockfile_json(ext_id, &bad_sha),
+                "vsp.lock.json",
+            )
+            .expect_err("mismatched targets.universal.sha256 must fail");
+            assert_eq!(err.exit_code(), ExitCode::UsageOrConfig, "{err}");
+        }
+
+        // Mismatched vsixUrl (both valid Marketplace URLs) -> CrossFieldConflict (exit 4).
+        let bad_url = raw_universal_tier1_entry(
+            Some(true),
+            SHA_A,
+            MARKETPLACE_URL_A,
+            SHA_A,
+            MARKETPLACE_URL_B,
+        );
+        let mut acc_url = ValidationAccumulator::new("vsp.lock.json");
+        let entry_path = FieldPath::from_key("extensions").with_key(ext_id);
+        assert!(
+            convert_raw_lock_entry(ext_id, bad_url.clone(), &entry_path, &mut acc_url).is_none()
+        );
+        assert_eq!(acc_url.issues().len(), 1);
+        assert_eq!(acc_url.issues()[0].code, ValidationCode::CrossFieldConflict);
+        assert_eq!(acc_url.issues()[0].class, ErrorClass::Config);
+        assert_eq!(
+            acc_url.issues()[0].path,
+            entry_path
+                .with_key("targets")
+                .with_key("universal")
+                .with_key("vsixUrl")
+        );
+        let err_url = parse_lockfile_manifest_bytes(
+            &wrap_single_lockfile_json(ext_id, &bad_url),
+            "vsp.lock.json",
+        )
+        .expect_err("mismatched targets.universal.vsixUrl must fail");
+        assert_eq!(err_url.exit_code(), ExitCode::UsageOrConfig, "{err_url}");
+
+        // Both sha256 and vsixUrl mismatched -> two CrossFieldConflict issues (exit 4).
+        let bad_both = raw_universal_tier1_entry(
+            Some(true),
+            SHA_A,
+            MARKETPLACE_URL_A,
+            SHA_B,
+            MARKETPLACE_URL_B,
+        );
+        let mut acc_both = ValidationAccumulator::new("vsp.lock.json");
+        assert!(
+            convert_raw_lock_entry(ext_id, bad_both.clone(), &entry_path, &mut acc_both).is_none()
+        );
+        assert_eq!(acc_both.issues().len(), 2);
+        assert!(
+            acc_both
+                .issues()
+                .iter()
+                .all(|i| i.code == ValidationCode::CrossFieldConflict
+                    && i.class == ErrorClass::Config)
+        );
+        let err_both = parse_lockfile_manifest_bytes(
+            &wrap_single_lockfile_json(ext_id, &bad_both),
+            "vsp.lock.json",
+        )
+        .expect_err("mismatched universal pair must fail");
+        assert_eq!(err_both.exit_code(), ExitCode::UsageOrConfig, "{err_both}");
+    }
+
+    #[test]
+    fn universal_tier1_lock_preserves_unsafe_url_exit_5_precedence() {
+        let ext_id = "bierner.markdown-mermaid";
+        let secret = "super-secret-userinfo-token";
+        let unsafe_url = format!("https://user:{secret}@evil.example/ext.vsix");
+
+        // 1. Unsafe targets.universal.vsixUrl combined with mismatched sha256 -> exit 5 (Safety > Config).
+        let unsafe_target_and_bad_sha =
+            raw_universal_tier1_entry(Some(true), SHA_A, MARKETPLACE_URL_A, SHA_B, &unsafe_url);
+        let mut acc = ValidationAccumulator::new("vsp.lock.json");
+        let entry_path = FieldPath::from_key("extensions").with_key(ext_id);
+        assert!(convert_raw_lock_entry(
+            ext_id,
+            unsafe_target_and_bad_sha.clone(),
+            &entry_path,
+            &mut acc
+        )
+        .is_none());
+        assert!(acc
+            .issues()
+            .iter()
+            .any(|i| i.code == ValidationCode::UnsafeUrl && i.class == ErrorClass::Safety));
+        assert!(
+            acc.issues()
+                .iter()
+                .any(|i| i.code == ValidationCode::CrossFieldConflict
+                    && i.class == ErrorClass::Config)
+        );
+
+        let err = parse_lockfile_manifest_bytes(
+            &wrap_single_lockfile_json(ext_id, &unsafe_target_and_bad_sha),
+            "vsp.lock.json",
+        )
+        .expect_err("unsafe targets.universal.vsixUrl must fail with exit 5");
+        assert_eq!(err.exit_code(), ExitCode::SafetyRefusal, "{err}");
+        assert!(
+            !err.to_string().contains(secret),
+            "error must redact URL userinfo credentials: {err}"
+        );
+
+        // 2. Unsafe top-level vsixUrl combined with mismatched sha256 -> exit 5.
+        let unsafe_top_and_bad_sha =
+            raw_universal_tier1_entry(Some(true), SHA_A, &unsafe_url, SHA_B, MARKETPLACE_URL_A);
+        let err_top = parse_lockfile_manifest_bytes(
+            &wrap_single_lockfile_json(ext_id, &unsafe_top_and_bad_sha),
+            "vsp.lock.json",
+        )
+        .expect_err("unsafe top-level vsixUrl must fail with exit 5");
+        assert_eq!(err_top.exit_code(), ExitCode::SafetyRefusal, "{err_top}");
+        assert!(
+            !err_top.to_string().contains(secret),
+            "error must redact URL userinfo credentials: {err_top}"
+        );
+
+        // 3. Unsafe targets.universal.vsixUrl alone (matching sha256) -> exit 5.
+        let unsafe_target_only =
+            raw_universal_tier1_entry(Some(true), SHA_A, MARKETPLACE_URL_A, SHA_A, &unsafe_url);
+        let err_target = parse_lockfile_manifest_bytes(
+            &wrap_single_lockfile_json(ext_id, &unsafe_target_only),
+            "vsp.lock.json",
+        )
+        .expect_err("unsafe targets.universal.vsixUrl must fail with exit 5");
+        assert_eq!(
+            err_target.exit_code(),
+            ExitCode::SafetyRefusal,
+            "{err_target}"
+        );
     }
 }
