@@ -17,8 +17,9 @@ use serde_with::skip_serializing_none;
 
 use crate::detect::detect_workspace;
 use crate::dev_ops::{
-    run_dev_compat, run_dev_docs_with_action, run_dev_hooks_with_options, run_dev_pins_with_action,
-    CompatOptions, DevDocsOptions, DevHooksOptions, DevPinsOptions, DocsAction, PinsAction,
+    run_dev_compat, run_dev_docs_with_action, run_dev_golden_with_action,
+    run_dev_hooks_with_options, run_dev_pins_with_action, CompatOptions, DevDocsOptions,
+    DevGoldenOptions, DevHooksOptions, DevPinsOptions, DocsAction, GoldenAction, PinsAction,
 };
 use crate::doctor::{
     audit_user_config, audit_user_config_error, run_doctor_with_options, CheckSeverity,
@@ -1343,6 +1344,17 @@ pub enum DevCommand {
         check: bool,
 
         /// Rewrite agent doc policy markers and README matrix atomically.
+        #[arg(long, conflicts_with = "check")]
+        write: bool,
+    },
+
+    /// Check (`--check`) or atomically regenerate (`--write`) golden SHA-256 fixtures with per-preset key diffs.
+    Golden {
+        /// Verify golden SHA-256 digests and per-preset baseline without modifying files.
+        #[arg(long, conflicts_with = "write")]
+        check: bool,
+
+        /// Atomically regenerate the golden SHA-256 fixture and resolved baseline snapshot.
         #[arg(long, conflicts_with = "check")]
         write: bool,
     },
@@ -3504,6 +3516,18 @@ fn run_dev(
             let catalog = load_catalog(catalog_override, ctx)?;
             verbose_log(ctx, format_args!("target: dev docs action={action:?}"));
             run_dev_docs_with_action(&catalog, action, ctx.json, ctx.quiet)
+        }
+        DevCommand::Golden { check, write } => {
+            let action = GoldenAction::try_from(DevGoldenOptions {
+                check,
+                write,
+                dry_run: ctx.dry_run,
+                json: ctx.json,
+                quiet: ctx.quiet,
+            })?;
+            let catalog = load_catalog(catalog_override, ctx)?;
+            verbose_log(ctx, format_args!("target: dev golden action={action:?}"));
+            run_dev_golden_with_action(&catalog, action, ctx.json, ctx.quiet)
         }
         DevCommand::Hooks => {
             let root = resolve_repo_dir(catalog_override)?;

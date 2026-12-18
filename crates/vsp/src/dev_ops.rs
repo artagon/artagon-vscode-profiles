@@ -1,12 +1,14 @@
-//! Maintainer operations backing `vsp dev pins`, `vsp dev compat`, `vsp dev docs`, and
-//! `vsp dev hooks`.
+//! Maintainer operations backing `vsp dev pins`, `vsp dev compat`, `vsp dev docs`,
+//! `vsp dev golden`, and `vsp dev hooks`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
@@ -18,7 +20,10 @@ use crate::marketplace::{
 use crate::model::{ExtensionPinsManifest, PinVsixUrl, PinsLoadState, UxPreset, WorkspaceCatalog};
 use crate::provenance::write_file_atomic;
 use crate::resolver::{
-    compile_profile_extensions, resolve_profile_recipe, to_canonical_json_string,
+    compare_golden_oracle, compile_golden_snapshot, compile_profile_extensions,
+    resolve_profile_recipe, to_canonical_json_string, GoldenAggregateDiff, GoldenBaselineSnapshot,
+    GoldenChangeKind, GoldenDiffReport, GoldenDigestPair, GoldenOracleFixture, GoldenPresetDiff,
+    GOLDEN_BASELINE_REL_PATH, GOLDEN_FIXTURE_REL_PATH,
 };
 use crate::schema_loader::{
     parse_lockfile_manifest_bytes, LockEntry, LockEntryStatus, LockTargetDigest, LockfileManifest,
@@ -193,6 +198,71 @@ impl TryFrom<&DevDocsOptions> for DocsAction {
     }
 }
 
+/// Options controlling [`run_dev_golden_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DevGoldenOptions {
+    /// Verify golden fixtures against the compiled catalog without modifying files (`--check`).
+    pub check: bool,
+    /// Atomically regenerate the golden SHA-256 fixture and resolved baseline snapshot (`--write`).
+    pub write: bool,
+    /// Preview planned golden fixture updates with zero file writes (`--dry-run`).
+    pub dry_run: bool,
+    /// Emit machine-readable JSON output (`--json`).
+    pub json: bool,
+    /// Suppress informational output (`--quiet`).
+    pub quiet: bool,
+}
+
+impl DevGoldenOptions {
+    /// Validates raw CLI/library flags into a mutually exclusive [`GoldenAction`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::UsageOrConfig`] (exit `4`) if both `check` and `write` are `true`.
+    pub fn action(&self) -> VspResult<GoldenAction> {
+        GoldenAction::try_from(*self)
+    }
+}
+
+/// Validated mutually exclusive action for `vsp dev golden`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoldenAction {
+    /// Verify golden SHA-256 fixture and baseline snapshot without mutating files (`--check`, default).
+    Check,
+    /// Atomically regenerate the golden SHA-256 fixture and resolved baseline snapshot (`--write`).
+    Write {
+        /// Preview planned updates with zero file writes (`--dry-run`).
+        dry_run: bool,
+    },
+}
+
+impl TryFrom<DevGoldenOptions> for GoldenAction {
+    type Error = VspError;
+
+    fn try_from(opts: DevGoldenOptions) -> Result<Self, Self::Error> {
+        if opts.check && opts.write {
+            return Err(VspError::UsageOrConfig(
+                "vsp dev golden: cannot combine --check and --write".to_string(),
+            ));
+        }
+        if opts.write {
+            Ok(Self::Write {
+                dry_run: opts.dry_run,
+            })
+        } else {
+            Ok(Self::Check)
+        }
+    }
+}
+
+impl TryFrom<&DevGoldenOptions> for GoldenAction {
+    type Error = VspError;
+
+    fn try_from(opts: &DevGoldenOptions) -> Result<Self, Self::Error> {
+        Self::try_from(*opts)
+    }
+}
+
 /// Options controlling [`run_dev_hooks_with_options`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DevHooksOptions {
@@ -275,6 +345,34 @@ pub struct DevHooksReportDto {
     pub hooks_path: String,
     /// Outcome status (`"dry_run"`, `"installed"`, or `"already_installed"`).
     pub status: String,
+}
+
+/// Typed `--json` wire report emitted by `vsp dev golden`.
+///
+/// Field declaration order is alphabetical by wire key to preserve byte-identical canonical
+/// JSON output across runs.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DevGoldenReportDto {
+    /// Aggregate `SHA256SUMS` digest drifts (`exports_sha256sums_15_sha256`, `dist_sha256sums_sha256`).
+    pub aggregate_diffs: Vec<GoldenAggregateDiff>,
+    /// Repository-relative path of the companion resolved baseline snapshot.
+    pub baseline_path: String,
+    /// Additional structural, count, alias, baseline, or formatting drift diagnostics.
+    pub drifts: Vec<String>,
+    /// Whether `--dry-run` suppressed file writes.
+    pub dry_run: bool,
+    /// Repository-relative path of the canonical golden SHA-256 fixture.
+    pub fixture_path: String,
+    /// `true` when zero golden drifts remain (`true` after a clean `--write`).
+    pub in_sync: bool,
+    /// Execution mode label (`"check"`, `"write"`, or `"dry_run"`).
+    pub mode: String,
+    /// Per-preset digest deltas paired with exact key-level setting and extension diffs.
+    pub preset_diffs: Vec<GoldenPresetDiff>,
+    /// Files rewritten (or planned for rewrite under `--dry-run`) during `--write`.
+    pub updated: Vec<String>,
 }
 
 /// Validated VSIX URL produced during lockfile refresh: strict [`MarketplaceVsixUrl`] in
@@ -1774,6 +1872,483 @@ pub fn run_dev_docs_with_action(
     }
 
     if in_sync {
+        Ok(ExitCode::Ok)
+    } else {
+        Ok(ExitCode::Operational)
+    }
+}
+
+fn write_stdout_line_checked(text: &str) -> VspResult<()> {
+    match io::stdout().write_all(text.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(VspError::Operational(format!(
+            "failed to write to stdout: {err}"
+        ))),
+    }
+}
+
+fn write_stderr_line_checked(text: &str) -> VspResult<()> {
+    match io::stderr().write_all(text.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(VspError::Operational(format!(
+            "failed to write to stderr: {err}"
+        ))),
+    }
+}
+
+fn validate_golden_target_path(repo_root: &Path, rel_path: &str) -> VspResult<()> {
+    let mut current = repo_root.to_path_buf();
+    for part in rel_path.split('/').filter(|p| !p.is_empty()) {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(VspError::SafetyRefusal(format!(
+                        "vsp dev golden: refusing to traverse or write through symlink: {}",
+                        current.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(VspError::Operational(format!(
+                    "vsp dev golden: failed to inspect {}: {err}",
+                    current.display()
+                )));
+            }
+        }
+    }
+
+    let path = repo_root.join(rel_path);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(VspError::SafetyRefusal(format!(
+                    "vsp dev golden: refusing to write through symlink: {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                return Err(VspError::Operational(format!(
+                    "vsp dev golden: target path is a directory, not a regular file: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(VspError::Operational(format!(
+            "vsp dev golden: failed to inspect {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn format_digest_pair(pair: &GoldenDigestPair) -> String {
+    format!(
+        "{} -> {}",
+        pair.expected.as_deref().unwrap_or("<missing>"),
+        pair.actual.as_deref().unwrap_or("<removed>")
+    )
+}
+
+fn format_golden_preset_diff(diff: &GoldenPresetDiff, prefix: &str) -> String {
+    let mut out = String::new();
+    if diff.affected_aliases.is_empty() {
+        let _ = writeln!(out, "{prefix}: preset '{}'", diff.preset);
+    } else {
+        let _ = writeln!(
+            out,
+            "{prefix}: preset '{}' (aliases: {})",
+            diff.preset,
+            diff.affected_aliases.join(", ")
+        );
+    }
+    if let Some(ref pair) = diff.settings_digest {
+        let _ = writeln!(out, "  merged_settings: {}", format_digest_pair(pair));
+    }
+    if let Some(ref pair) = diff.extensions_digest {
+        let _ = writeln!(out, "  profile_extensions: {}", format_digest_pair(pair));
+    }
+    if let Some(ref pair) = diff.bundle_digest {
+        let _ = writeln!(out, "  canonical_bundle: {}", format_digest_pair(pair));
+    }
+
+    if !diff.baseline_verified {
+        let _ = writeln!(
+            out,
+            "  key diff unavailable (no verified baseline snapshot matching expected digest)"
+        );
+        return out;
+    }
+
+    if !diff.setting_diffs.is_empty() {
+        let _ = writeln!(out, "  settings:");
+        for s in &diff.setting_diffs {
+            match s.kind {
+                GoldenChangeKind::Added => {
+                    let after = s
+                        .after
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), ToString::to_string);
+                    let _ = writeln!(out, "    + {}: {after}", s.key);
+                }
+                GoldenChangeKind::Removed => {
+                    let before = s
+                        .before
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), ToString::to_string);
+                    let _ = writeln!(out, "    - {}: {before}", s.key);
+                }
+                GoldenChangeKind::Changed => {
+                    let before = s
+                        .before
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), ToString::to_string);
+                    let after = s
+                        .after
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), ToString::to_string);
+                    let _ = writeln!(out, "    ~ {}: {before} -> {after}", s.key);
+                }
+            }
+        }
+    }
+
+    if !diff.extensions_added.is_empty()
+        || !diff.extensions_removed.is_empty()
+        || diff.extensions_reordered
+    {
+        let _ = writeln!(out, "  extensions:");
+        for ext in &diff.extensions_added {
+            let _ = writeln!(out, "    + {ext}");
+        }
+        for ext in &diff.extensions_removed {
+            let _ = writeln!(out, "    - {ext}");
+        }
+        if diff.extensions_reordered {
+            let _ = writeln!(out, "    ~ extension order changed");
+        }
+    }
+
+    out
+}
+
+/// Checks (`--check`) or atomically regenerates (`--write`) `v2_1_golden_sha256.json` and
+/// its companion resolved baseline snapshot `v2_1_golden_baseline.json`.
+///
+/// # Errors
+///
+/// Returns [`VspError::UsageOrConfig`] (exit `4`) if both `check` and `write` are `true`,
+/// [`VspError::SafetyRefusal`] (exit `5`) if a fixture path is a symlink during `--write`,
+/// or [`VspError::Operational`] (exit `1`) on missing/malformed fixtures or filesystem errors.
+pub fn run_dev_golden(
+    catalog: &WorkspaceCatalog,
+    check: bool,
+    write: bool,
+    json: bool,
+    quiet: bool,
+) -> VspResult<ExitCode> {
+    run_dev_golden_with_options(
+        catalog,
+        DevGoldenOptions {
+            check,
+            write,
+            dry_run: false,
+            json,
+            quiet,
+        },
+    )
+}
+
+/// Checks or regenerates golden SHA-256 fixtures with explicit [`DevGoldenOptions`].
+///
+/// When `opts.dry_run` is `true` with `opts.write`, performs ZERO file writes while reporting
+/// every moved digest, per-preset key diff, and planned file update.
+///
+/// # Errors
+///
+/// Same as [`run_dev_golden`].
+pub fn run_dev_golden_with_options(
+    catalog: &WorkspaceCatalog,
+    opts: DevGoldenOptions,
+) -> VspResult<ExitCode> {
+    let action = opts.action()?;
+    run_dev_golden_with_action(catalog, action, opts.json, opts.quiet)
+}
+
+/// Executes a pre-validated [`GoldenAction`] against the repository golden fixtures.
+///
+/// Preserves the 15 canonical preset + 22 legacy alias parity contract, verifies prior
+/// resolved baseline bytes by SHA-256 before reporting key-level diffs, and writes updated
+/// fixtures atomically via [`write_file_atomic`].
+///
+/// # Errors
+///
+/// Returns [`VspError::SafetyRefusal`] (exit `5`) if a fixture target is a symlink during
+/// `--write`, or [`VspError::Operational`] (exit `1`) on missing/malformed golden fixtures,
+/// compilation failures, or filesystem errors.
+pub fn run_dev_golden_with_action(
+    catalog: &WorkspaceCatalog,
+    action: GoldenAction,
+    json: bool,
+    quiet: bool,
+) -> VspResult<ExitCode> {
+    let (write_mode, dry_run) = match action {
+        GoldenAction::Check => (false, false),
+        GoldenAction::Write { dry_run } => (true, dry_run),
+    };
+    let should_write = write_mode && !dry_run;
+
+    let repo_root = if catalog_is_embedded(catalog) {
+        crate::schema_loader::resolve_repo_dir(None)?
+    } else {
+        catalog.root.clone()
+    };
+
+    let fixture_path = repo_root.join(GOLDEN_FIXTURE_REL_PATH);
+    let baseline_path = repo_root.join(GOLDEN_BASELINE_REL_PATH);
+
+    // 1. Read existing golden SHA-256 oracle fixture.
+    let existing_fixture_raw = match fs::read_to_string(&fixture_path) {
+        Ok(raw) => Some(raw),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !write_mode {
+                return Err(VspError::Operational(format!(
+                    "vsp dev golden: required golden fixture {GOLDEN_FIXTURE_REL_PATH} is missing in {}",
+                    repo_root.display()
+                )));
+            }
+            None
+        }
+        Err(err) => {
+            return Err(VspError::Operational(format!(
+                "vsp dev golden: failed to read {}: {err}",
+                fixture_path.display()
+            )));
+        }
+    };
+
+    let existing_oracle: Option<GoldenOracleFixture> = match &existing_fixture_raw {
+        Some(raw) => {
+            let parsed: GoldenOracleFixture = serde_json::from_str(raw).map_err(|err| {
+                VspError::Operational(format!(
+                    "vsp dev golden: failed to parse {}: {err}",
+                    fixture_path.display()
+                ))
+            })?;
+            if parsed.version != 1 {
+                return Err(VspError::Operational(format!(
+                    "vsp dev golden: unsupported fixture schema version {} in {} (expected 1)",
+                    parsed.version,
+                    fixture_path.display()
+                )));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    // 2. Read companion trusted resolved baseline snapshot, if present.
+    let (existing_baseline_raw, existing_baseline, baseline_parse_error) =
+        match fs::read_to_string(&baseline_path) {
+            Ok(raw) => match serde_json::from_str::<GoldenBaselineSnapshot>(&raw) {
+                Ok(parsed) if parsed.version == 1 => (Some(raw), Some(parsed), None),
+                Ok(parsed) => (
+                    Some(raw),
+                    None,
+                    Some(format!(
+                        "unsupported baseline schema version {} (expected 1)",
+                        parsed.version
+                    )),
+                ),
+                Err(err) => (Some(raw), None, Some(err.to_string())),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (None, None, None),
+            Err(err) => {
+                return Err(VspError::Operational(format!(
+                    "vsp dev golden: failed to read {}: {err}",
+                    baseline_path.display()
+                )));
+            }
+        };
+
+    // 3. Compile fresh golden snapshot (preserving existing version/source_commit/note metadata).
+    let compiled = compile_golden_snapshot(catalog, existing_oracle.as_ref())?;
+    let expected_fixture_json = to_canonical_json_string(&compiled.fixture)?;
+    let expected_baseline_json = to_canonical_json_string(&compiled.baseline)?;
+
+    // 4. Compare compiled snapshot against existing oracle & verified prior resolved bytes.
+    let mut diff_report = if let Some(ref expected) = existing_oracle {
+        let initial = compare_golden_oracle(expected, &compiled, existing_baseline.as_ref(), None)?;
+        let needs_embedded_fallback = existing_baseline_raw.is_none()
+            && initial.preset_diffs.iter().any(|d| !d.baseline_verified);
+        if needs_embedded_fallback {
+            let embedded_baseline = crate::schema_loader::load_embedded()
+                .ok()
+                .and_then(|emb| compile_golden_snapshot(&emb, None).ok())
+                .map(|c| c.baseline);
+            compare_golden_oracle(
+                expected,
+                &compiled,
+                existing_baseline.as_ref(),
+                embedded_baseline.as_ref(),
+            )?
+        } else {
+            initial
+        }
+    } else {
+        GoldenDiffReport {
+            drifts: vec![format!("{GOLDEN_FIXTURE_REL_PATH} missing")],
+            ..GoldenDiffReport::default()
+        }
+    };
+
+    if let Some(parse_err) = baseline_parse_error {
+        diff_report.drifts.push(format!(
+            "{GOLDEN_BASELINE_REL_PATH} is invalid JSON: {parse_err}"
+        ));
+    }
+
+    // Catch non-canonical formatting/key-ordering drift when all semantic digests match.
+    if diff_report.is_clean() {
+        if let Some(ref raw) = existing_fixture_raw {
+            if raw != &expected_fixture_json {
+                diff_report.drifts.push(format!(
+                    "{GOLDEN_FIXTURE_REL_PATH} formatting or key order is non-canonical"
+                ));
+            }
+        }
+        if let Some(ref raw) = existing_baseline_raw {
+            if raw != &expected_baseline_json {
+                diff_report.drifts.push(format!(
+                    "{GOLDEN_BASELINE_REL_PATH} is out of sync with {GOLDEN_FIXTURE_REL_PATH}"
+                ));
+            }
+        }
+    }
+
+    // 5. Perform atomic writes when `--write` is active (and not `--dry-run`).
+    let mut updated = Vec::new();
+    if write_mode {
+        if existing_fixture_raw.as_deref() != Some(expected_fixture_json.as_str()) {
+            updated.push(GOLDEN_FIXTURE_REL_PATH.to_string());
+        }
+        if existing_baseline_raw.as_deref() != Some(expected_baseline_json.as_str()) {
+            updated.push(GOLDEN_BASELINE_REL_PATH.to_string());
+        }
+
+        if should_write {
+            // Validate both target paths (and their parent components under `repo_root`)
+            // before mutating either file so a symlink or directory collision leaves both
+            // files untouched.
+            validate_golden_target_path(&repo_root, GOLDEN_FIXTURE_REL_PATH)?;
+            validate_golden_target_path(&repo_root, GOLDEN_BASELINE_REL_PATH)?;
+
+            // Stage and atomically rename the companion baseline first, then the primary
+            // SHA-256 fixture; an interrupted write leaves `v2_1_golden_sha256.json` intact.
+            write_file_atomic(
+                &baseline_path,
+                expected_baseline_json.as_bytes(),
+                0o644,
+                true,
+            )?;
+            write_file_atomic(&fixture_path, expected_fixture_json.as_bytes(), 0o644, true)?;
+        }
+    }
+
+    let mode_label = match action {
+        GoldenAction::Check => "check",
+        GoldenAction::Write { dry_run: false } => "write",
+        GoldenAction::Write { dry_run: true } => "dry_run",
+    };
+    let in_sync = match action {
+        GoldenAction::Check => diff_report.is_clean(),
+        GoldenAction::Write { dry_run: false } => true,
+        GoldenAction::Write { dry_run: true } => diff_report.is_clean() && updated.is_empty(),
+    };
+
+    if json {
+        let payload = DevGoldenReportDto {
+            aggregate_diffs: diff_report.aggregate_diffs,
+            baseline_path: GOLDEN_BASELINE_REL_PATH.to_string(),
+            drifts: diff_report.drifts,
+            dry_run,
+            fixture_path: GOLDEN_FIXTURE_REL_PATH.to_string(),
+            in_sync,
+            mode: mode_label.to_string(),
+            preset_diffs: diff_report.preset_diffs,
+            updated,
+        };
+        write_stdout_line_checked(&to_canonical_json_string(&payload)?)?;
+    } else if !quiet {
+        if write_mode {
+            let mut out = String::new();
+            let prefix = if dry_run {
+                "would re-baseline"
+            } else {
+                "re-baselined"
+            };
+            for p_diff in &diff_report.preset_diffs {
+                out.push_str(&format_golden_preset_diff(p_diff, prefix));
+            }
+            for agg in &diff_report.aggregate_diffs {
+                let _ = writeln!(
+                    out,
+                    "{prefix}: aggregate {}: {} -> {}",
+                    agg.name, agg.expected, agg.actual
+                );
+            }
+            for drift in &diff_report.drifts {
+                let _ = writeln!(out, "{prefix}: {drift}");
+            }
+            if updated.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "ok: golden fixture already in sync ({} canonical presets, {} legacy aliases, {} dist digests)",
+                    compiled.fixture.counts.canonical_bundles,
+                    compiled.fixture.counts.legacy_aliases,
+                    compiled.fixture.counts.dist_sha256sums
+                );
+            } else if dry_run {
+                let _ = writeln!(out, "would update: {}", updated.join(", "));
+            } else {
+                let _ = writeln!(out, "updated: {}", updated.join(", "));
+            }
+            write_stdout_line_checked(&out)?;
+        } else if in_sync {
+            write_stdout_line_checked(&format!(
+                "ok: golden fixture is in sync ({} canonical presets, {} legacy aliases, {} dist digests)\n",
+                compiled.fixture.counts.canonical_bundles,
+                compiled.fixture.counts.legacy_aliases,
+                compiled.fixture.counts.dist_sha256sums
+            ))?;
+        } else {
+            let mut err_out = String::new();
+            for p_diff in &diff_report.preset_diffs {
+                err_out.push_str(&format_golden_preset_diff(p_diff, "drift"));
+            }
+            for agg in &diff_report.aggregate_diffs {
+                let _ = writeln!(
+                    err_out,
+                    "drift: aggregate {}: {} -> {}",
+                    agg.name, agg.expected, agg.actual
+                );
+            }
+            for drift in &diff_report.drifts {
+                let _ = writeln!(err_out, "drift: {drift}");
+            }
+            let _ = writeln!(
+                err_out,
+                "run `vsp --catalog . dev golden --write` to re-baseline after reviewing the diff above"
+            );
+            write_stderr_line_checked(&err_out)?;
+        }
+    }
+
+    if write_mode || in_sync {
         Ok(ExitCode::Ok)
     } else {
         Ok(ExitCode::Operational)
