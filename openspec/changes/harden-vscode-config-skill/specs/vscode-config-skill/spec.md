@@ -38,7 +38,7 @@ The shell tools SHALL behave identically under non-C locales (e.g. Turkish, with
 - **THEN** the diff sets (only-left, only-right, changed) match the C-locale output byte-for-byte
 
 ### Requirement: NUL-byte rejection at the wrapper layer
-The shell wrappers (`vscode-jsonc-validate`, `vscode-extensions-audit`, `vscode-profile-diff`) SHALL reject any input file containing raw NUL bytes BEFORE invoking `jsonc-strip.awk`, since POSIX shell command substitution silently truncates at the first NUL and would mask appended content from downstream validation, audit, and diff logic. Detection lives in `lib/nul-check.sh` (sourced by the wrappers) using a byte-count comparison via `tr -d '\0' | wc -c`, which is portable across `gawk`, `mawk`, and BSD `awk` (the latter two truncate `length()`/`substr()` at NUL).
+The shell wrappers (`vscode-jsonc-validate`, `vscode-extensions-audit`, `vscode-profile-diff`) SHALL reject any input file containing raw NUL bytes BEFORE invoking `jsonc-strip.awk`, since POSIX shell command substitution silently truncates at the first NUL and would mask appended content. Detection SHALL use a portable byte-count comparison via `lib/nul-check.sh` (`tr -d '\0' | wc -c`).
 
 #### Scenario: Validator rejects NUL byte
 - **WHEN** `vscode-jsonc-validate` is invoked on a file with a raw `\0` byte

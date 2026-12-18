@@ -2,30 +2,7 @@
 
 ### Requirement: Workspace UX overrides
 
-The system SHALL accept a `--ux=crisp|retina` flag and four raw-override
-flags (`--font <family>`, `--font-size <n>`, `--theme <id>`,
-`--icon-theme <id>`) that compose UX settings into the workspace's
-`.vscode/settings.json` without trampling unrelated user-authored keys.
-
-The composition order SHALL be:
-
-1. Read existing `.vscode/settings.json` (JSONC-tolerant: comments,
-   trailing commas, duplicate keys handled by last-wins dedup).
-2. If `--ux=<preset>` is supplied, overlay
-   `_shared/ux/<preset>.jsonc` on top of the existing keys at
-   key-level (objects merge, primitives/arrays replace).
-3. If any raw override flag is supplied, overlay that single key on
-   top.
-4. Write the result back as canonical JSON. The leading file-comment
-   block (everything before the first non-whitespace, non-comment
-   character of the original file) is preserved as a string prefix on
-   write-back. Interior comments (between keys) are NOT preserved per
-   design.md Decision 12. On first write to a previously-comment-bearing
-   file, the system SHALL also write a `<file>.bak` sibling so users can
-   recover lost interior comments on a one-off basis.
-
-The system SHALL NOT remove or rewrite any key not named in the named
-preset or the supplied raw flags.
+The system SHALL accept `--ux=crisp|retina` and raw-override flags (`--font <family>`, `--font-size <n>`, `--theme <id>`, `--icon-theme <id>`) to overlay UX settings onto `.vscode/settings.json` (JSONC-tolerant, key-level merge, raw flags last) without removing unrelated user keys. On write-back, the leading comment block is preserved; if interior comments existed on first write, a `<file>.bak` sibling SHALL be created before writing.
 
 #### Scenario: Backup written for first comment-bearing merge
 
@@ -74,20 +51,7 @@ preset or the supplied raw flags.
 
 ### Requirement: Rust toolchain settings emission
 
-The system SHALL write the seven rust-analyzer hover and signature settings from `docs/rust.md` §2 to the workspace's `.vscode/settings.json` whenever the rust toolchain is in scope (detected via signals or supplied via `--toolchain rust`):
-
-- `rust-analyzer.hover.actions.enable: true`
-- `rust-analyzer.hover.documentation.enable: true`
-- `rust-analyzer.hover.links.enable: true`
-- `rust-analyzer.signatureInfo.documentation.enable: true`
-- `editor.hover.enabled: true`
-- `editor.hover.delay: 300`
-- `editor.parameterHints.enabled: true`
-
-The settings SHALL be emitted with the exact key names and values from
-`docs/rust.md`. If `docs/rust.md` evolves and the BATS rust-docs-settings
-test detects drift between the doc and the emitted settings, the test
-fails until both are realigned.
+Whenever the rust toolchain is in scope (detected or via `--toolchain rust`), the system SHALL emit the seven `docs/rust.md` §2 keys to `.vscode/settings.json`: `rust-analyzer.hover.actions.enable` (`true`), `rust-analyzer.hover.documentation.enable` (`true`), `rust-analyzer.hover.links.enable` (`true`), `rust-analyzer.signatureInfo.documentation.enable` (`true`), `editor.hover.enabled` (`true`), `editor.hover.delay` (`300`), and `editor.parameterHints.enabled` (`true`).
 
 #### Scenario: Rust workspace gets hover settings
 
@@ -153,16 +117,7 @@ verbatim.
 
 ### Requirement: rtk terminal profile emission
 
-The system SHALL write the rtk-fish and rtk-bash terminal profiles plus the matching `defaultProfile.{osx,linux}` and `automationProfile.osx` keys to `.vscode/settings.json` whenever `--target=workspace` is in effect (the default for `vspcli --detect`). The system SHALL detect fish and bash binary paths via `command -v` at compose time per design.md Decision 13 and write the resolved absolute paths into the profile entries; hardcoded `/opt/homebrew/bin/fish` is not permitted. The exact JSON shape is defined in design.md "Reference: rtk enforcement architecture".
-
-The system SHALL also write the workspace-relative init scripts to
-`_shared/rtk/rtk-init.fish` and `_shared/rtk/rtk-init.bash` if they do
-not already exist; if they exist, they are NOT modified.
-
-The system SHALL accept a `--no-rtk` flag (per design.md Decision 14)
-that suppresses rtk profile emission entirely (no
-`terminal.integrated.profiles.*` keys written, no `_shared/rtk/` files
-created or referenced).
+When `--target=workspace` is in effect (default for `vspcli --detect`), the system SHALL emit `rtk-fish` and `rtk-bash` terminal profiles (using `command -v` resolved paths, never hardcoded paths) plus `defaultProfile.{osx,linux}` and `automationProfile.osx` to `.vscode/settings.json`, and create `_shared/rtk/rtk-init.{fish,bash}` only if absent. `--no-rtk` SHALL suppress all rtk profile and script emission.
 
 #### Scenario: Workspace gets rtk profile (default)
 
@@ -219,19 +174,15 @@ created or referenced).
 
 ### Requirement: Base selection by profile name
 
-The system SHALL select the shared base settings file based on whether a
-UX preset is in scope:
+The system SHALL select `_shared/editor-retina.jsonc` when a legacy `*-crisp`/`*-retina` profile name contains `retina` (otherwise `_shared/editor-crisp.jsonc`) on the legacy compose path (`--compose`), and on the workspace path (`--detect` or `--ux=<preset>`) SHALL overlay `_shared/ux/<preset>.jsonc` only when `--ux=<preset>` is supplied.
 
-- For the legacy compose path (invoked via `vspcli --compose <name>` with
-  a legacy `*-crisp` or `*-retina` profile name during the deprecation
-  window), base selection retains its existing behavior:
-  `_shared/editor-retina.jsonc` when the name contains `retina`,
-  otherwise `_shared/editor-crisp.jsonc`.
-- For the workspace path (invoked via `vspcli --detect` or
-  `vspcli --ux=<preset>`), base selection uses
-  `_shared/ux/<preset>.jsonc` when `--ux=<preset>` is supplied; when no
-  UX flag is supplied, no editor-base file is composed (the workspace
-  inherits whatever the user's User-scope settings provide).
+#### Scenario: Retina profile uses retina base
+- **WHEN** compose runs for `rust-profile-retina`
+- **THEN** it uses `_shared/editor-retina.jsonc` as the base.
+
+#### Scenario: Crisp profile uses crisp base
+- **WHEN** compose runs for `rust-profile-crisp`
+- **THEN** it uses `_shared/editor-crisp.jsonc` as the base.
 
 #### Scenario: Retina profile uses retina base (legacy)
 

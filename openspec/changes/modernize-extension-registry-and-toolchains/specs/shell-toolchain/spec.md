@@ -8,11 +8,7 @@ The system SHALL define a composable `shell` extension layer in `_shared/extensi
 - **THEN** it includes the full suite of Shell language server, linting, formatting, syntax, and BATS testing extensions.
 
 ### Requirement: Shell Toolchain Settings Overrides
-The system SHALL provide `_overrides/shell.jsonc` defining:
-1. Google Shell Style formatting via `foxundermoon.shell-format` (`-i 2 -ci -bn`) as default formatter for `shellscript`.
-2. Disabled internal bashIde linters (`"bashIde.shellcheckPath": ""`, `"bashIde.shfmt.path": ""`) so `timonwong.shellcheck` and `foxundermoon.shell-format` are sole authorities without duplicate diagnostics.
-3. Disabled WAN ExplainShell endpoint (`"bashIde.explainshellEndpoint": ""`) to eliminate accidental command token egress.
-4. Language associations preserving `jetmartin.bats` ownership over the `bats` language and scoping ShellCheck exclusions (`**/.zshrc`, `**/.zprofile`, `**/.zshenv`).
+The system SHALL provide `_overrides/shell.jsonc` defining Google Shell Style formatting via `foxundermoon.shell-format` (`-i 2 -ci -bn`), disabling internal `bashIde` linters (`shellcheckPath`, `shfmt.path`) and WAN egress (`explainshellEndpoint`), preserving `jetmartin.bats` ownership over `bats`, and scoping ShellCheck exclusions (`**/.zshrc`, `**/.zprofile`, `**/.zshenv`).
 
 #### Scenario: Settings generation
 - **WHEN** settings are composed for the `shell` profile

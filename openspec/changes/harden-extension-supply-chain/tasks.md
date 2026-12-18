@@ -102,3 +102,13 @@
 - GPG/cosign signing of `SHA256SUMS`.
 - Mirror VSIXs to GitHub Release assets to remove the marketplace
   dependency entirely.
+
+## Historical Disposition (v2/v3)
+
+All 10 unchecked tasks below are superseded or folded into v3.0.0 (`crates/vsp` + `vsp.lock.json`):
+
+- **1.3, 1.5**: Bundle `SHA256SUMS` generation and verification folded into v3 `vsp export` / `vsp dev dist` and `vsp sync --from`; legacy `scripts/export-profiles.sh` and `scripts/import-profile.sh` superseded by `crates/vsp`.
+- **2.5**: Extension ID and publisher policy validation folded into `catalog/policy.jsonc`, `catalog/extensions.jsonc`, and `cargo test --workspace`; legacy `scripts/tests/run.sh` superseded.
+- **3.1, 3.7**: `_catalog/extension-pins.json` and shell VSIX pinning superseded by v3 `vsp.lock.json` (4-tier VSIX lock with SHA-256 preflight in `crates/vsp`).
+- **4.1, 4.2**: Supply-chain docs folded into `README.md` ("Security & Supply-Chain Controls") and `CONTRIBUTING.md`; `_catalog/extension-pins.json` superseded by `vsp.lock.json`.
+- **5.1, 5.2, 5.3**: Strict OpenSpec validation (`openspec validate harden-extension-supply-chain --strict`) passes; shell test/E2E checks superseded by `cargo test --locked --workspace` and `vsp --catalog . dev validate`.

@@ -2,29 +2,7 @@
 
 ### Requirement: Toolchain detection from workspace signals
 
-The system SHALL detect the workspace toolchain by inspecting files at the
-workspace root in a deterministic precedence order. The precedence (highest
-to lowest, used for both single-match selection and polyglot stacking
-order) SHALL be:
-
-1. `rust` — `Cargo.toml` present
-2. `cpp-clangd` — `CMakeLists.txt` present AND `.clangd` present
-3. `cpp-intellisense` — `CMakeLists.txt` present AND `.clangd` absent
-4. `java-spring` — at least one `build.gradle` or `build.gradle.kts` present
-   AND at least one file under `src/main/java/**/*Application.java` whose
-   contents include the literal `@SpringBootApplication`
-5. `java-gradle` — `build.gradle` or `build.gradle.kts` present, no Spring
-   marker
-6. `java-maven` — `pom.xml` present
-7. `astro` — `package.json` present AND `astro.config.{mjs,ts,js,cjs}`
-   present
-8. `web` — `package.json` present, no `astro.config.*` (reserved for future
-   typescript flavor; emits no toolchain layer in this round)
-9. `github-workflows` — `.github/workflows/*.yml` present AND no other
-   toolchain signal
-
-The `ai` and `ai-plus` flavors SHALL NEVER be auto-detected; they are
-opt-in via `--toolchain ai` or `--toolchain ai-plus` only.
+The system SHALL detect workspace toolchains at the workspace root in deterministic precedence order: `rust` (`Cargo.toml`), `cpp-clangd` (`CMakeLists.txt`+`.clangd`), `cpp-intellisense` (`CMakeLists.txt`), `java-spring` (Gradle+`@SpringBootApplication`), `java-gradle` (Gradle), `java-maven` (`pom.xml`), `astro` (`package.json`+`astro.config.*`), `web` (`package.json`), and `github-workflows` (`.github/workflows/*.yml`, fallback). `ai` and `ai-plus` SHALL NEVER be auto-detected.
 
 #### Scenario: Single rust workspace
 
@@ -160,15 +138,7 @@ The system SHALL use the following exit codes:
 
 ### Requirement: Detection script independence
 
-The detection SHALL be implemented as a standalone shell script
-(`scripts/detect-toolchain.sh`) that the `vspcli --detect` subcommand
-delegates to. The script SHALL be invokable directly without `vspcli` so
-CI workflows and other tools can consume it. The detection contract
-(stdout = toolchain names, stderr = errors, exit codes 0/2/3/4) is
-identical between the two entry points; `vspcli --detect` additionally
-chains into the install + compose pipeline (writing
-`.vscode/extensions.json`, `.vscode/settings.json`, `.vscode/tasks.json`)
-which the standalone script does not perform.
+Detection SHALL be implemented in standalone `scripts/detect-toolchain.sh` (which `vspcli --detect` delegates to) so CI and other tools can invoke it directly. Both entry points SHALL share the same detection contract (stdout toolchains, stderr errors, exit codes 0/2/3/4), while `vspcli --detect` additionally runs the install and compose pipeline.
 
 #### Scenario: Script invoked directly produces same detection output
 

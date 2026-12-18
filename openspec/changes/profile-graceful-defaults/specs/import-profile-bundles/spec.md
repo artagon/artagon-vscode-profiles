@@ -32,34 +32,12 @@ in the final error report when at least one install failed.
 ### Requirement: Settings import
 
 The system SHALL write the bundle's `settings` object (or `{}` when
-absent) into the profile's cached `settings.json`. After the bundle's
-`extensions.enabled` list has been processed, the system SHALL inspect
-the failed-install list (per "Extension installation") and rewrite the
-imported `settings.json` to remove `workbench.colorTheme` and
-`workbench.iconTheme` whose target extensions failed to install. The
-removal MUST happen before VS Code first reads the profile so the
-workbench resolves to its built-in default theme rather than silently
-falling through a missing theme name.
-
-The mapping from a setting value to its providing extension is
-established by these rules:
-
-1. The system SHALL recognise a value of the form `<publisher>.<name>`
-   as an explicit extension ID (no resolution needed).
-2. For human-readable theme labels (e.g., "Tokyo Night",
-   "Catppuccin Mocha"), the system SHALL consult a small built-in
-   table mapping known theme/icon-theme labels to their
-   `<publisher>.<name>` extension IDs. The table covers at least the
-   themes referenced by the project's own profile bundles
-   (`enkia.tokyo-night`, `catppuccin.catppuccin-vsc`,
-   `catppuccin.catppuccin-vsc-icons`, `pkief.material-icon-theme`,
-   `zhuangtongfa.Material-theme`, `sdras.night-owl`,
-   `akamud.vscode-theme-onedark`, `dracula-theme.theme-dracula`,
-   `vscode-icons-team.vscode-icons`).
-3. When the value cannot be mapped to an extension ID, the system
-   SHALL leave the key in place (no removal); a value the script does
-   not recognise is presumed to be a built-in theme name VS Code will
-   resolve normally.
+absent) into the profile's cached `settings.json`. After processing
+`extensions.enabled`, the system SHALL inspect the failed-install list
+and remove `workbench.colorTheme` and `workbench.iconTheme` keys whose
+providing extension failed to install (resolved via explicit
+`<publisher>.<name>` ID or built-in theme-label table; unrecognised
+values are left in place) before VS Code first reads the profile.
 
 #### Scenario: Settings imported
 

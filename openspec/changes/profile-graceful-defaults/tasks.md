@@ -90,3 +90,11 @@ Apply across §§1–3. These mirror the `artagon-shell:shell-authoring` skill a
 - [ ] 6.1 Run `openspec validate profile-graceful-defaults --strict` and resolve any findings.
 - [ ] 6.2 Run `bash scripts/tests/run.sh` (or the bats suite, depending on §4.1 choice) and confirm all tests pass, including the new regression test.
 - [ ] 6.3 Manual smoke test: build a current `.code-profile` from the project, run `import-profile.sh` against a throwaway `VSCODE_USER_DIR`, confirm the imported `settings.json` is byte-equal to the bundle's `settings` object (no spurious changes when nothing fails).
+
+## Historical Disposition (v2/v3)
+
+All 21 unchecked tasks below are superseded or folded into v3.0.0 (`crates/vsp`):
+
+- **4.0–4.8**: Regression tests and `code` mock extensions for `scripts/import-profile.sh` theme-fallback stripping superseded in v3.0.0 by native Rust `vsp sync --from` and `cargo test --locked --workspace`.
+- **5.1–5.9**: Shell-authoring hygiene rules for `scripts/import-profile.sh` and `scripts/export-profiles.sh` applied in v2; both shell entry points superseded in v3.0.0 by `crates/vsp`.
+- **6.1–6.3**: Strict OpenSpec validation (`openspec validate profile-graceful-defaults --strict`) passes; shell test and smoke runs superseded by `cargo test --locked --workspace` and `vsp --catalog . dev validate`.

@@ -2,22 +2,12 @@
 
 ### Requirement: Export bundle per profile
 
-The system SHALL create `exports/<profile>.code-profile` for each
-toolchain-flavor directory under `profiles/` (after the catalog
-migration: 11 directories, one per flavor). The bundle SHALL contain
-`settings` from `_merged/<profile>.json` AND `extensions.enabled` as a
-list of extension IDs from `profiles/<profile>/extensions.json`.
+The system SHALL create `exports/<profile>.code-profile` for each toolchain-flavor directory under `profiles/` (11 flavors post-migration) containing `settings` from `_merged/<profile>.json` and `extensions.enabled` from `profiles/<profile>/extensions.json`. During the deprecation window, `vspcli --migrate-catalog` replaces legacy `*-{crisp,retina}.code-profile` files with symlinks to `exports/<flavor>.code-profile`; `vspcli --migrate-catalog --finalize` removes them post-deprecation.
 
-After the catalog migration (per the `manage-profile-cli` capability's
-"Catalog migration command" requirement), the legacy `*-crisp` and
-`*-retina` bundle filenames are NOT regenerated as standalone files;
-instead, `vspcli --migrate-catalog` replaces each legacy bundle file
-with a symlink to the corresponding new `exports/<flavor>.code-profile`
-per design.md Decision 18. The symlinks remain throughout the
-deprecation window so external bookmarks and README's
-`raw.githubusercontent.com/.../<flavor>-crisp.code-profile` URLs
-continue to resolve. The release after the deprecation window,
-`vspcli --migrate-catalog --finalize` removes the symlinks.
+#### Scenario: Export includes settings and extensions
+- **WHEN** export runs for `rust-profile-crisp` and both source files exist
+- **THEN** the bundle contains `settings` from `_merged/rust-profile-crisp.json`
+- **AND** `extensions.enabled` is a list of extension IDs from `profiles/rust-profile-crisp/extensions.json`.
 
 #### Scenario: Export includes settings and extensions (post-migration)
 
@@ -59,35 +49,7 @@ continue to resolve. The release after the deprecation window,
 
 ### Requirement: Bundle regeneration after migration
 
-The system SHALL regenerate the full `exports/` directory atomically as
-part of `vspcli --migrate-catalog` per design.md Decision 19. The
-migration SHALL:
-
-1. Take an unconditional backup of the pre-migration `exports/`,
-   `profiles/`, `_overrides/`, and `_merged/` to
-   `<repo>/.cache/migrate-catalog-backup-<pid>/` (PID-suffixed to
-   prevent collision between concurrent invocations, although `flock`
-   already prevents that — defense in depth).
-2. Build the new layout in sibling trees (`exports.new/`, `profiles
-   .new/`, `_overrides.new/`, `_merged.new/`).
-3. Atomically rename each `<dir>/` → `<dir>.old/` and
-   `<dir>.new/` → `<dir>/` via POSIX `rename(2)` (atomic on a single
-   filesystem).
-4. Create the deprecation-window symlinks per the "Export bundle per
-   profile" requirement.
-5. Remove the `.old` siblings on success.
-
-If any step fails (jq exit non-zero, disk full, SIGKILL):
-
-- Steps before the rename(2) sequence: the `.new` tree is removed; the
-  original `<dir>/` is untouched.
-- Steps during the rename(2) sequence: a partial `.old`/`.new` state
-  remains; `vspcli --migrate-catalog --doctor` detects this and
-  completes or rolls back deterministically.
-- Steps after rename(2) succeeds (e.g., symlink creation fails): the
-  rename is committed; the failure is logged to stderr; the symlinks
-  are best-effort and re-runnable via `vspcli --migrate-catalog
-  --refresh-symlinks`.
+`vspcli --migrate-catalog` SHALL regenerate `exports/` atomically: take an unconditional PID-suffixed backup to `<repo>/.cache/migrate-catalog-backup-<pid>/`, build sibling `.new/` trees, swap `<dir>/` -> `<dir>.old/` and `<dir>.new/` -> `<dir>/` via POSIX `rename(2)`, create deprecation symlinks, and remove `.old/` on success. Failures before rename clean `.new/`; partial renames are recoverable via `--doctor`; post-rename symlink failures are re-runnable via `--refresh-symlinks`.
 
 #### Scenario: Atomic regeneration with sibling-tree rename
 

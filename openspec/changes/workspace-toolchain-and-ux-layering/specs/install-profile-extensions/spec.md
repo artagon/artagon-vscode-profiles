@@ -2,20 +2,7 @@
 
 ### Requirement: Layered extension composition
 
-The system SHALL compose the installable extension list for a workspace
-or profile by concatenating, in order:
-
-1. The base layer at `_shared/extensions/base.json` — extensions every
-   workspace gets (shell, yaml, markdown, json, toml, .editorconfig
-   support).
-2. One toolchain layer per detected (or supplied) flavor at
-   `_shared/extensions/<toolchain>.json`. When multiple toolchains stack,
-   layers are concatenated in the precedence order defined by the
-   `detect-workspace-toolchain` capability.
-
-The composed list SHALL be deduplicated by extension ID (preserving the
-first occurrence). The composed list SHALL be deterministic — running the
-composition twice with the same inputs produces a byte-equivalent output.
+The system SHALL compose the installable extension list by concatenating `_shared/extensions/base.json` followed by `_shared/extensions/<toolchain>.json` for each detected or supplied flavor (in `detect-workspace-toolchain` precedence order), deduplicated by extension ID (first occurrence wins) and deterministic across identical inputs.
 
 #### Scenario: Base layer always installed
 
@@ -70,24 +57,7 @@ composition twice with the same inputs produces a byte-equivalent output.
 
 ### Requirement: Three install targets
 
-The system SHALL accept a `--target` flag selecting one of three install
-modes:
-
-- `--target=workspace` (default for `vspcli --detect`): the system writes
-  the composed extension list to `.vscode/extensions.json` under the
-  `recommendations` key. The system SHALL NOT invoke `code --install-extension`
-  in this mode. Existing entries in `recommendations` SHALL be preserved
-  (deduplicated set union); existing `unwantedRecommendations` SHALL be
-  preserved untouched.
-- `--target=profile <name>`: the system invokes
-  `code --profile <name> --install-extension <id>` for each extension in
-  the composed list. This is the existing default for `vspcli --install <name>`.
-- `--target=global`: the system invokes
-  `code --install-extension <id>` (no `--profile` flag) for each
-  extension, installing into the user's default VS Code profile.
-
-`--target=workspace` and `--target=global` are mutually exclusive with
-`--target=profile`; passing more than one of these is an error (exit 4).
+The system SHALL accept `--target=workspace` (default for `vspcli --detect`; writes `.vscode/extensions.json` `recommendations` as a deduplicated union without invoking `code`, preserving `unwantedRecommendations`), `--target=profile <name>` (default for `vspcli --install`; runs `code --profile <name> --install-extension`), or `--target=global` (runs `code --install-extension`). The targets are mutually exclusive (passing more than one exits 4).
 
 #### Scenario: Workspace target writes recommendations
 
@@ -120,16 +90,7 @@ modes:
 
 ### Requirement: Optional pre-install compatibility check
 
-The system SHALL accept a `--check-compat=block|warn|off` flag that runs
-`scripts/check-extension-compatibility.sh` over the composed extension
-list before invoking `code`. The flag SHALL accept three values:
-
-- `--check-compat=block`: incompatible extensions cause exit code 2 with
-  the failing IDs on stderr; no extensions are installed and no
-  `.vscode/extensions.json` is written. Opt-in only; never the default.
-- `--check-compat=warn` (DEFAULT for all three install targets):
-  incompatibilities print to stderr but the install proceeds.
-- `--check-compat=off`: no compat check runs.
+The system SHALL accept `--check-compat=block|warn|off` (default `warn`) to run `scripts/check-extension-compatibility.sh` over the composed list before installing: `block` exits 2 with failing IDs on stderr and writes/installs nothing; `warn` logs to stderr and proceeds; `off` skips the check.
 
 #### Scenario: Block mode rejects incompatible extension
 
@@ -199,6 +160,10 @@ layered composition takes precedence and the legacy file is ignored.
 - **THEN** the script exits 4 with `unknown profile 'X'; legacy names
   removed in release Y; use --toolchain <flavor> instead` to stderr.
 
+#### Scenario: Extensions file missing
+- **WHEN** the profile extensions file does not exist
+- **THEN** the script exits non-zero and reports the missing path.
+
 #### Scenario: Extensions file missing for current profile
 
 - **WHEN** the user runs `vspcli --install <flavor>` (current,
@@ -215,6 +180,14 @@ The system SHALL preserve the existing extension group categories
 filter flag for backwards compatibility. Group categorization runs over
 the composed list (after layer composition + dedup), not over a
 per-profile frozen list.
+
+#### Scenario: Group filter
+- **WHEN** `--group AI --group Java` is provided
+- **THEN** only extensions in those groups are installed.
+
+#### Scenario: Unknown group
+- **WHEN** an unknown group is provided
+- **THEN** the script warns and skips that group.
 
 #### Scenario: Group filter on composed list
 

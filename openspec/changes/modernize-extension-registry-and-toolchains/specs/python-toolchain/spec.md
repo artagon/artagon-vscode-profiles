@@ -8,11 +8,7 @@ The system SHALL define a composable `python` extension layer in `_shared/extens
 - **THEN** it includes the decoupled modern Python environment, native Ruff server, Pyright, and debugpy adapters.
 
 ### Requirement: Python Toolchain Settings Overrides
-The system SHALL provide `_overrides/python.jsonc` configuring:
-1. `charliermarsh.ruff` as default formatter with synchronous on-save actions (`source.fixAll.ruff`, `source.organizeImports.ruff`).
-2. Explicit LSP authority delegation (`"python.languageServer": "None"`) to ensure `ms-pyright.pyright` operates without Pylance fallback/disablement conflicts.
-3. Native Test Explorer integration (`python.testing.pytestEnabled: true`) with scoped test discovery paths.
-4. Pyright diagnostic severity overrides (`reportUnusedImport: "none"`, `reportUnusedVariable: "none"`) to eliminate duplicate linting squiggles.
+The system SHALL provide `_overrides/python.jsonc` configuring `charliermarsh.ruff` as default formatter with on-save actions (`source.fixAll.ruff`, `source.organizeImports.ruff`), explicit LSP authority (`"python.languageServer": "None"`) for `ms-pyright.pyright`, native `pytest` Test Explorer integration (`python.testing.pytestEnabled`), and Pyright diagnostic overrides (`reportUnusedImport`, `reportUnusedVariable`) to avoid duplicate squiggles.
 
 #### Scenario: Settings generation
 - **WHEN** settings are composed for the `python` profile

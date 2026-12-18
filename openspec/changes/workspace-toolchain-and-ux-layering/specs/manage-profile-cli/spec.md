@@ -185,6 +185,10 @@ names, the CLI SHALL also accept legacy names on input and resolve them
 to `<flavor>` plus an implied `--ux=<look>`, with a deprecation warning
 written to stderr on every legacy-name invocation.
 
+#### Scenario: List profiles
+- **WHEN** `vspcli --list` runs
+- **THEN** it outputs the available profile names in sorted order.
+
 #### Scenario: List profiles after migration
 
 - **WHEN** the user runs `vspcli --list` post-migration
@@ -248,6 +252,10 @@ include:
 - The new flags: `--detect`, `--target`, `--ux`, `--font`,
   `--font-size`, `--theme`, `--icon-theme`, `--migrate-catalog`,
   `--toolchain`, `--no-detect`, `--check-compat`, `--dry-run`.
+
+#### Scenario: Zsh completion output
+- **WHEN** `vspcli --completion zsh` runs
+- **THEN** it prints a completion snippet that includes the profile names.
 
 #### Scenario: Bash completion includes new flags
 
