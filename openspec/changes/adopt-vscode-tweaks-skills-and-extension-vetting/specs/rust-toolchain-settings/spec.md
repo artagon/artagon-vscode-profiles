@@ -123,7 +123,7 @@ A `rust-deep-dive` pack SHALL set `rust-analyzer.inlayHints.implicitDrops.enable
 The Rust documentation SHALL describe each rust-analyzer tunable that the research recommends only for large or unusual workspaces, with a user-config example for each. The `rust` pack SHALL NOT set those keys.
 
 #### Scenario: Documentation covers every tunable
-- **GIVEN** the tunables `rust-analyzer.procMacro.processes`, `rust-analyzer.check.workspace`, `rust-analyzer.check.targets`, `rust-analyzer.check.overrideCommand`, `rust-analyzer.check.invocationStrategy`, `rust-analyzer.check.ignore`, `rust-analyzer.diagnostics.warningsAsHint`, `rust-analyzer.cargo.cfgs`, `rust-analyzer.cargo.extraEnv`, `rust-analyzer.files.exclude`, `rust-analyzer.vfs.extraIncludes` and `rust-analyzer.imports.granularity.enforce`
+- **GIVEN** the tunables `rust-analyzer.procMacro.processes`, `rust-analyzer.check.workspace`, `rust-analyzer.check.targets`, `rust-analyzer.check.overrideCommand`, `rust-analyzer.check.invocationStrategy`, `rust-analyzer.check.ignore`, `rust-analyzer.diagnostics.warningsAsHint`, `rust-analyzer.cargo.features`, `rust-analyzer.cargo.cfgs`, `rust-analyzer.cargo.extraEnv`, `rust-analyzer.files.exclude`, `rust-analyzer.vfs.extraIncludes` and `rust-analyzer.imports.granularity.enforce`
 - **WHEN** a maintainer checks the Rust documentation
 - **THEN** each tunable has a description and a user-config example, and none appears in the `rust` pack.
 

@@ -16,6 +16,7 @@ User/sync/
 .agents/settings.local.json
 .ntm/
 scratch/
+/.vscode/
 /target/
 /dist/
 
