@@ -34,10 +34,18 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --write)
+      if [[ -n "$MODE" && "$MODE" != "write" ]]; then
+        echo "error: --write and --check cannot be used together" >&2
+        exit 2
+      fi
       MODE="write"
       shift
       ;;
     --check)
+      if [[ -n "$MODE" && "$MODE" != "check" ]]; then
+        echo "error: --write and --check cannot be used together" >&2
+        exit 2
+      fi
       MODE="check"
       shift
       ;;
@@ -67,48 +75,118 @@ if [[ -z "$MODE" ]]; then
   exit 2
 fi
 
-IFS=',' read -r -a ROOTS <<< "$ROOTS_CSV"
+if [[ "$ROOTS_CSV" == *, || "$ROOTS_CSV" == ,* ]]; then
+  echo "error: empty root segment in --roots (${ROOTS_CSV})" >&2
+  exit 2
+fi
 
-for skill in "${OWNED_SKILLS[@]}"; do
-  if [[ ! -f "${CANONICAL_DIR}/${skill}/SKILL.md" ]]; then
-    echo "error: missing canonical skill: ${CANONICAL_DIR}/${skill}/SKILL.md" >&2
-    exit 1
-  fi
-done
+IFS=',' read -r -a RAW_ROOTS <<< "$ROOTS_CSV"
+if [[ "${#RAW_ROOTS[@]}" -eq 0 ]]; then
+  echo "error: --roots must contain at least one root" >&2
+  exit 2
+fi
 
-resolve_root() {
-  local r="$1"
-  if [[ "$r" == /* ]]; then
-    printf '%s\n' "$r"
-  else
-    printf '%s/%s\n' "$REPO_ROOT" "$r"
+validate_and_resolve_root() {
+  local raw="$1"
+  if [[ -z "$raw" ]]; then
+    echo "error: empty root segment in --roots" >&2
+    return 1
   fi
+  if [[ "$raw" == /* ]]; then
+    echo "error: absolute root path not allowed (${raw}); use repo-relative path" >&2
+    return 1
+  fi
+
+  local IFS='/'
+  local parts=()
+  read -r -a parts <<< "$raw"
+  local cur="$REPO_ROOT"
+  local part
+  for part in "${parts[@]}"; do
+    if [[ -z "$part" || "$part" == "." ]]; then
+      continue
+    fi
+    if [[ "$part" == ".." ]]; then
+      echo "error: path traversal '..' not allowed in root (${raw})" >&2
+      return 1
+    fi
+    cur="${cur}/${part}"
+    if [[ -L "$cur" ]]; then
+      echo "error: symlink not allowed in root path (${cur})" >&2
+      return 1
+    fi
+  done
+
+  if [[ "$cur" == "$REPO_ROOT" ]]; then
+    echo "error: root cannot be repository root (${raw})" >&2
+    return 1
+  fi
+  printf '%s\n' "$cur"
 }
 
+check_no_symlinks_in_tree() {
+  local dir="$1"
+  if [[ -L "$dir" ]]; then
+    echo "error: symlink directory not allowed: ${dir}" >&2
+    return 1
+  fi
+  if [[ -d "$dir" ]]; then
+    local found
+    found="$(find "$dir" -type l 2>/dev/null || true)"
+    if [[ -n "$found" ]]; then
+      echo "error: symlink(s) found under ${dir}:" >&2
+      printf '%s\n' "$found" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+VALIDATED_ROOTS=()
+for raw_root in "${RAW_ROOTS[@]}"; do
+  resolved="$(validate_and_resolve_root "$raw_root")"
+  VALIDATED_ROOTS+=("$resolved")
+done
+
+for skill in "${OWNED_SKILLS[@]}"; do
+  src="${CANONICAL_DIR}/${skill}"
+  if [[ ! -f "${src}/SKILL.md" ]]; then
+    echo "error: missing canonical skill: ${src}/SKILL.md" >&2
+    exit 1
+  fi
+  check_no_symlinks_in_tree "$src"
+done
+
 if [[ "$MODE" == "write" ]]; then
-  for raw_root in "${ROOTS[@]}"; do
-    [[ -n "$raw_root" ]] || continue
-    target_root="$(resolve_root "$raw_root")"
+  for target_root in "${VALIDATED_ROOTS[@]}"; do
     mkdir -p "$target_root"
     for skill in "${OWNED_SKILLS[@]}"; do
       src="${CANONICAL_DIR}/${skill}"
       dst="${target_root}/${skill}"
+      if [[ -L "$dst" ]]; then
+        echo "error: refusing to overwrite symlinked skill target ${dst}" >&2
+        exit 1
+      fi
+      check_no_symlinks_in_tree "$dst"
       rm -rf "$dst"
       mkdir -p "$dst"
-      cp -R "${src}/." "${dst}/"
+      cp -RP "${src}/." "${dst}/"
     done
   done
-  echo "sync-skills: mirrored ${#OWNED_SKILLS[@]} owned skills into ${#ROOTS[@]} root(s)."
+  echo "sync-skills: mirrored ${#OWNED_SKILLS[@]} owned skills into ${#VALIDATED_ROOTS[@]} root(s)."
   exit 0
 fi
 
 drift=0
-for raw_root in "${ROOTS[@]}"; do
-  [[ -n "$raw_root" ]] || continue
-  target_root="$(resolve_root "$raw_root")"
+for target_root in "${VALIDATED_ROOTS[@]}"; do
   for skill in "${OWNED_SKILLS[@]}"; do
     src="${CANONICAL_DIR}/${skill}"
     dst="${target_root}/${skill}"
+    if [[ -L "$dst" ]]; then
+      echo "error: symlinked mirror directory not allowed: ${dst}" >&2
+      exit 1
+    fi
+    check_no_symlinks_in_tree "$dst"
     if [[ ! -d "$dst" ]]; then
       echo "drift: missing mirror directory ${dst}" >&2
       drift=1
@@ -126,5 +204,5 @@ if [[ "$drift" -ne 0 ]]; then
   exit 1
 fi
 
-echo "sync-skills: all ${#OWNED_SKILLS[@]} owned skills in sync across ${#ROOTS[@]} root(s)."
+echo "sync-skills: all ${#OWNED_SKILLS[@]} owned skills in sync across ${#VALIDATED_ROOTS[@]} root(s)."
 exit 0

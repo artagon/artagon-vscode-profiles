@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.html']);
@@ -28,7 +28,10 @@ function parseArgs(argv) {
 
 function collectFiles(targetPath, out) {
   const full = resolve(targetPath);
-  const st = statSync(full);
+  const st = lstatSync(full);
+  if (st.isSymbolicLink()) {
+    return;
+  }
   if (st.isFile()) {
     if (CODE_EXTENSIONS.has(extname(full))) {
       out.push(full);
@@ -37,10 +40,31 @@ function collectFiles(targetPath, out) {
   }
   if (st.isDirectory()) {
     for (const entry of readdirSync(full, { withFileTypes: true })) {
-      if (SKIP_DIRS.has(entry.name)) continue;
+      if (entry.isSymbolicLink() || SKIP_DIRS.has(entry.name)) continue;
       collectFiles(join(full, entry.name), out);
     }
   }
+}
+
+function extractAttr(tag, attrName) {
+  const re = new RegExp(
+    `\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|\`([^\`]*)\`)`,
+    'i'
+  );
+  const m = re.exec(tag);
+  return m ? (m[1] ?? m[2] ?? m[3] ?? '') : null;
+}
+
+function parseDirectives(policy) {
+  const directives = new Map();
+  for (const rawPart of policy.split(';')) {
+    const trimmed = rawPart.trim();
+    if (!trimmed) continue;
+    const tokens = trimmed.split(/\s+/);
+    const name = tokens[0].toLowerCase();
+    directives.set(name, tokens.slice(1));
+  }
+  return directives;
 }
 
 function checkFile(filePath) {
@@ -59,9 +83,22 @@ function checkFile(filePath) {
 
   const assignsHtml = /\.html\s*=/.test(content);
   const isHtmlDoc = extname(filePath) === '.html' && /<html|<head|<body|<script/i.test(content);
-  const hasCsp = /http-equiv\s*=\s*["']Content-Security-Policy["']/i.test(content);
 
-  if ((assignsHtml || isHtmlDoc) && !hasCsp) {
+  const cspPolicies = [];
+  const metaRegex = /<meta\b[^>]*>/gi;
+  let metaMatch;
+  while ((metaMatch = metaRegex.exec(content)) !== null) {
+    const tag = metaMatch[0];
+    const httpEquiv = extractAttr(tag, 'http-equiv');
+    if (httpEquiv && httpEquiv.trim().toLowerCase() === 'content-security-policy') {
+      const cspContent = extractAttr(tag, 'content');
+      if (cspContent !== null) {
+        cspPolicies.push(cspContent);
+      }
+    }
+  }
+
+  if ((assignsHtml || isHtmlDoc) && cspPolicies.length === 0) {
     errors.push(
       `${filePath}: webview HTML is missing a Content-Security-Policy meta tag.`
     );
@@ -76,18 +113,36 @@ function checkFile(filePath) {
     );
   }
 
-  const cspContentRegex = /http-equiv\s*=\s*["']Content-Security-Policy["'][^>]*content\s*=\s*["'`]([^"'`]+)["'`]/gi;
-  let match;
-  while ((match = cspContentRegex.exec(content)) !== null) {
-    const policy = match[1];
-    if (/script-src[^;]*'unsafe-inline'/i.test(policy)) {
-      errors.push(`${filePath}: webview CSP script-src must not allow 'unsafe-inline'.`);
+  for (const policy of cspPolicies) {
+    const directives = parseDirectives(policy);
+    const effectiveName = directives.has('script-src') ? 'script-src' : 'default-src';
+    const sources = directives.get(effectiveName);
+
+    if (!sources || sources.length === 0) {
+      errors.push(
+        `${filePath}: webview CSP must define script-src or default-src.`
+      );
+      continue;
     }
-    if (/script-src[^;]*'unsafe-eval'/i.test(policy)) {
-      errors.push(`${filePath}: webview CSP script-src must not allow 'unsafe-eval'.`);
-    }
-    if (/script-src[^;]*(?:https?:\/\/|https:|http:)/i.test(policy)) {
-      errors.push(`${filePath}: webview CSP script-src must not allow remote HTTP(S) origins.`);
+
+    for (const src of sources) {
+      const lower = src.toLowerCase();
+      if (lower === "'unsafe-inline'") {
+        errors.push(`${filePath}: webview CSP ${effectiveName} must not allow 'unsafe-inline'.`);
+      } else if (lower === "'unsafe-eval'") {
+        errors.push(`${filePath}: webview CSP ${effectiveName} must not allow 'unsafe-eval'.`);
+      } else if (lower === '*') {
+        errors.push(`${filePath}: webview CSP ${effectiveName} must not allow wildcard '*'.`);
+      } else if (lower === 'data:' || lower.startsWith('data:')) {
+        errors.push(`${filePath}: webview CSP ${effectiveName} must not allow data: scripts.`);
+      } else if (
+        lower === 'http:' ||
+        lower === 'https:' ||
+        lower.startsWith('http://') ||
+        lower.startsWith('https://')
+      ) {
+        errors.push(`${filePath}: webview CSP ${effectiveName} must not allow remote HTTP(S) origins.`);
+      }
     }
   }
 

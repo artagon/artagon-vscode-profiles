@@ -31,6 +31,15 @@ function parseArgs(argv) {
   return opts;
 }
 
+function isSafeRelativeSkillPath(p) {
+  if (typeof p !== 'string' || !p.trim()) return false;
+  if (p.includes('\0')) return false;
+  if (p.startsWith('/') || p.startsWith('\\')) return false;
+  if (/^[A-Za-z]:/.test(p)) return false;
+  const segments = p.split(/[/\\]/);
+  return !segments.some((seg) => seg === '..');
+}
+
 function checkManifest(manifest, opts) {
   const errors = [];
   const contributes =
@@ -126,9 +135,9 @@ function checkManifest(manifest, opts) {
         const p = skill && skill.path;
         if (typeof p !== 'string' || !p.trim()) {
           errors.push(`chatSkills[${idx}]: missing required "path".`);
-        } else if (p.includes('..') || p.startsWith('/')) {
+        } else if (!isSafeRelativeSkillPath(p)) {
           errors.push(
-            `chatSkills[${idx}] ("${p}"): path must be extension-relative without ".." or leading "/".`
+            `chatSkills[${idx}] ("${p}"): path must be extension-relative without "..", leading "/" or "\\", drive prefixes, or NUL bytes.`
           );
         }
       }

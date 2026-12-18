@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 
 const SECRET_PATTERNS = [
@@ -21,12 +21,11 @@ function parseArgs(argv) {
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--current') {
-      opts.current = argv[++i];
-    } else if (arg === '--previous') {
-      opts.previous = argv[++i];
-    } else if (arg === '--dir') {
-      opts.dir = argv[++i];
+    if (arg === '--current' || arg === '--previous' || arg === '--dir') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+        throw new Error(`${arg} requires a value`);
+      }
+      opts[arg.slice(2)] = argv[++i];
     } else if (arg === '--json') {
       opts.json = true;
     } else if (arg === '-h' || arg === '--help') {
@@ -61,19 +60,23 @@ function readListing(filePath) {
 
 function walkDir(rootDir) {
   const root = resolve(rootDir);
+  const rootStat = lstatSync(root);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`Not a non-symlink directory: ${root}`);
+  }
   const files = [];
   function visit(dir) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Symlink not allowed inside VSIX directory: ${full}`);
+      }
       if (entry.isDirectory()) {
         visit(full);
       } else {
         files.push(relative(root, full).replace(/\\/g, '/'));
       }
     }
-  }
-  if (!statSync(root).isDirectory()) {
-    throw new Error(`Not a directory: ${root}`);
   }
   visit(root);
   return files.sort();
