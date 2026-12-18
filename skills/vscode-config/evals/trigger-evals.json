@@ -1,0 +1,18 @@
+[
+  {"query": "Where does VS Code store user settings.json on macOS?", "should_trigger": true},
+  {"query": "Where does Cursor store keybindings.json on Linux?", "should_trigger": true},
+  {"query": "Why is my workspace .vscode/settings.json telemetry setting ignored?", "should_trigger": true},
+  {"query": "How do I migrate VSCodium settings and extensions to VS Code Insiders?", "should_trigger": true},
+  {"query": "Where does argv.json live on Windows for VS Code?", "should_trigger": true},
+  {"query": "Why does VS Code ignore a machine-scoped setting in .code-workspace?", "should_trigger": true},
+  {"query": "How do named profiles store their settings.json under User/profiles/?", "should_trigger": true},
+  {"query": "Why does CI reject trailing commas in .vscode/tasks.json when VS Code accepts them?", "should_trigger": true},
+  {"query": "Write a .prompt.md file for Copilot agent customization.", "should_trigger": false},
+  {"query": "Create a .instructions.md file for repository code review.", "should_trigger": false},
+  {"query": "Author a new SKILL.md and apm.yml package.", "should_trigger": false},
+  {"query": "Add a setting to packs/rust.jsonc and regenerate v2_1_golden_sha256.json.", "should_trigger": false},
+  {"query": "Declare contributes.configuration in my VS Code extension package.json.", "should_trigger": false},
+  {"query": "Build a sidebar TreeView in a VS Code extension.", "should_trigger": false},
+  {"query": "Configure @vscode/test-cli with xvfb-run in GitHub Actions.", "should_trigger": false},
+  {"query": "Register a languageModelTools entry in package.json.", "should_trigger": false}
+]

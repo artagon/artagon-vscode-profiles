@@ -1,0 +1,18 @@
+[
+  {"query": "Add a sidebar TreeView using TreeDataProvider in my VS Code extension.", "should_trigger": true},
+  {"query": "How do I write a strict Content-Security-Policy with a nonce for a WebviewPanel?", "should_trigger": true},
+  {"query": "How do I restrict localResourceRoots and use webview.asWebviewUri?", "should_trigger": true},
+  {"query": "Should I use createQuickPick or a Webview for a two-step command picker?", "should_trigger": true},
+  {"query": "How do I implement a CustomTextEditorProvider for a custom file format?", "should_trigger": true},
+  {"query": "How do I add a StatusBarItem with a command and tooltip?", "should_trigger": true},
+  {"query": "How do I build a NotebookSerializer and NotebookController?", "should_trigger": true},
+  {"query": "How do I declare an onboarding walkthrough in contributes.walkthroughs?", "should_trigger": true},
+  {"query": "How do I configure activationEvents and esbuild bundling in package.json?", "should_trigger": false},
+  {"query": "How do I localize command titles with package.nls.json?", "should_trigger": false},
+  {"query": "How do I consume rust-analyzer document symbols with executeDocumentSymbolProvider?", "should_trigger": false},
+  {"query": "How do I run @vscode/test-cli tests under xvfb-run in CI?", "should_trigger": false},
+  {"query": "How do I register an MCP server with mcpServerDefinitionProviders?", "should_trigger": false},
+  {"query": "Where does Cursor store settings.json on macOS?", "should_trigger": false},
+  {"query": "Write a .prompt.md file for PR review.", "should_trigger": false},
+  {"query": "Author a SKILL.md for a custom agent skill.", "should_trigger": false}
+]
