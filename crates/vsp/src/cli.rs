@@ -24,7 +24,7 @@ use crate::dev_ops::{
 use crate::doctor::{
     audit_user_config, audit_user_config_error, run_doctor_with_options, CheckSeverity,
 };
-use crate::exit_codes::{ExitCode, VspError, VspResult};
+use crate::exit_codes::{write_stdout, write_stdout_bytes, ExitCode, VspError, VspResult};
 use crate::model::{
     AiMode, ModuleExtensions, ModuleKind, UxPreset, WorkspaceCatalog, LEGACY_BUNDLE_ALIASES,
 };
@@ -1547,24 +1547,6 @@ fn dispatch_command(
             ctx,
         ),
         Command::Dev { command } => run_dev(catalog_override, config_override, ctx, command),
-    }
-}
-
-/// Writes UTF-8 text to stdout, treating `BrokenPipe` as clean exit `0` with empty stderr.
-fn write_stdout(text: &str) -> VspResult<()> {
-    write_stdout_bytes(text.as_bytes())
-}
-
-/// Writes raw bytes to stdout, treating `BrokenPipe` as clean exit `0` with empty stderr.
-fn write_stdout_bytes(bytes: &[u8]) -> VspResult<()> {
-    let stdout = io::stdout();
-    let mut handle = stdout.lock();
-    match handle.write_all(bytes).and_then(|()| handle.flush()) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(err) => Err(VspError::Operational(format!(
-            "failed to write to stdout: {err}"
-        ))),
     }
 }
 

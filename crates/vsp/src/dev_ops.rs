@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
-use crate::exit_codes::{ExitCode, VspError, VspResult};
+use crate::exit_codes::{write_stdout, write_stdout_line, ExitCode, VspError, VspResult};
 use crate::marketplace::{
     post_extension_query, ExtensionQueryRequest, MarketplaceExtension, FLAGS_COMPAT_ALL_VERSIONS,
     FLAGS_COMPAT_LATEST,
@@ -500,7 +500,7 @@ fn refresh_tier1_universal(
     )?;
     let sha256 = Sha256Hex::try_new(sha_raw)?;
     if ctx.emit_stdout {
-        println!("pinned {ext_id}@{version} ({sha256})");
+        write_stdout_line(&format!("pinned {ext_id}@{version} ({sha256})"))?;
     }
     match validated_url {
         RefreshVsixUrl::Marketplace(vsix_url) => Ok(RefreshedLockEntry::Domain(LockEntry::Tier1(
@@ -582,7 +582,7 @@ fn refresh_tier1_platform(
         return Ok(None);
     };
     if ctx.emit_stdout {
-        println!("pinned native {ext_id}@{version}");
+        write_stdout_line(&format!("pinned native {ext_id}@{version}"))?;
     }
 
     let all_marketplace = matched_targets
@@ -720,7 +720,7 @@ fn refresh_lockfile_with_request(req: &RefreshLockfileRequest<'_>) -> VspResult<
                     .find_map(|v| SemverVersion::parse(&v.version).ok())
                 {
                     if ctx.emit_stdout {
-                        println!("locked Tier 2 {ext_id}@{parsed_ver}");
+                        write_stdout_line(&format!("locked Tier 2 {ext_id}@{parsed_ver}"))?;
                     }
                     refreshed_t2.push(ext_id.clone());
                     LockEntry::Tier2(Tier2Lock::Verified {
@@ -803,17 +803,17 @@ fn refresh_lockfile_with_request(req: &RefreshLockfileRequest<'_>) -> VspResult<
             strict_release_gate: None,
             verified: None,
         };
-        print!("{}", to_canonical_json_string(&payload)?);
+        write_stdout(&to_canonical_json_string(&payload)?)?;
     } else if !req.quiet {
         let verb = if req.dry_run { "Would write" } else { "Wrote" };
-        println!(
+        write_stdout_line(&format!(
             "{verb} {} ({} Tier 1 universal, {} Tier 1 platform-specific, {} Tier 2 refreshed; {} platform-specific unchanged)",
             req.lock_path.display(),
             refreshed_t1_universal.len(),
             refreshed_t1_native.len(),
             refreshed_t2.len(),
             skipped_native.len()
-        );
+        ))?;
     }
     Ok(ExitCode::Ok)
 }
@@ -938,7 +938,12 @@ pub fn run_dev_pins_with_action(
                 pin.sha256 = Some(sha);
                 pin.verified_at = Some(now);
                 if !quiet && !json {
-                    println!("pinned {}@{} ({})", ext_id, pin.version, pin.sha256_str());
+                    write_stdout_line(&format!(
+                        "pinned {}@{} ({})",
+                        ext_id,
+                        pin.version,
+                        pin.sha256_str()
+                    ))?;
                 }
                 pins.insert(ext_id.clone(), pin);
             }
@@ -981,10 +986,10 @@ pub fn run_dev_pins_with_action(
                     strict_release_gate: None,
                     verified: None,
                 };
-                print!("{}", to_canonical_json_string(&payload)?);
+                write_stdout(&to_canonical_json_string(&payload)?)?;
             } else if !quiet {
                 let verb = if dry_run { "Would write" } else { "Wrote" };
-                println!("{verb} {}", pins_path.display());
+                write_stdout_line(&format!("{verb} {}", pins_path.display()))?;
             }
             Ok(ExitCode::Ok)
         }
@@ -1044,13 +1049,13 @@ pub fn run_dev_pins_with_action(
                             strict_release_gate: None,
                             verified: None,
                         };
-                        print!("{}", to_canonical_json_string(&payload)?);
+                        write_stdout(&to_canonical_json_string(&payload)?)?;
                     } else if passed {
                         if !quiet {
-                            println!(
+                            write_stdout_line(&format!(
                                 "{source_label}: {} valid pinned extension(s)",
                                 manifest.pins.len()
-                            );
+                            ))?;
                         }
                     } else {
                         for e in &errors {
@@ -1145,13 +1150,13 @@ fn check_v2_lockfile(
             strict_release_gate: Some(strict_release_gate),
             verified: Some(verified_count),
         };
-        print!("{}", to_canonical_json_string(&payload)?);
+        write_stdout(&to_canonical_json_string(&payload)?)?;
     } else if passed {
         if !quiet {
-            println!(
+            write_stdout_line(&format!(
                 "vsp.lock.json: {} valid lock entry(ies) ({verified_count} verified, {pending_t1} pending Tier 1, {pending_t2} pending Tier 2)",
                 lockfile.extensions.len()
-            );
+            ))?;
         }
     } else {
         for e in &errors {
@@ -1422,16 +1427,16 @@ pub fn run_dev_compat(
     };
 
     if json {
-        print!("{}", to_canonical_json_string(&report)?);
+        write_stdout(&to_canonical_json_string(&report)?)?;
     } else if !quiet {
-        println!(
+        write_stdout_line(&format!(
             "VS Code version: {} | total={} compatible={} incompatible={} not_found={}",
             report.vscode_version,
             report.summary.total,
             report.summary.compatible,
             report.summary.incompatible,
             report.summary.not_found
-        );
+        ))?;
         for item in &report.extensions {
             if item.status != CompatStatus::Compatible {
                 eprintln!(
@@ -1852,18 +1857,18 @@ pub fn run_dev_docs_with_action(
             mode: mode_label.to_string(),
             updated,
         };
-        print!("{}", to_canonical_json_string(&payload)?);
+        write_stdout(&to_canonical_json_string(&payload)?)?;
     } else if !quiet {
         if write_mode {
             if updated.is_empty() {
-                println!("ok: all docs already in sync");
+                write_stdout_line("ok: all docs already in sync")?;
             } else if dry_run {
-                println!("would update: {}", updated.join(", "));
+                write_stdout_line(&format!("would update: {}", updated.join(", ")))?;
             } else {
-                println!("updated: {}", updated.join(", "));
+                write_stdout_line(&format!("updated: {}", updated.join(", ")))?;
             }
         } else if in_sync {
-            println!("ok: RUST-DOCS-POLICY and README.md matrix blocks are in sync");
+            write_stdout_line("ok: RUST-DOCS-POLICY and README.md matrix blocks are in sync")?;
         } else {
             for d in &drifts {
                 eprintln!("drift: {d}");
@@ -1875,16 +1880,6 @@ pub fn run_dev_docs_with_action(
         Ok(ExitCode::Ok)
     } else {
         Ok(ExitCode::Operational)
-    }
-}
-
-fn write_stdout_line_checked(text: &str) -> VspResult<()> {
-    match io::stdout().write_all(text.as_bytes()) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(err) => Err(VspError::Operational(format!(
-            "failed to write to stdout: {err}"
-        ))),
     }
 }
 
@@ -2282,7 +2277,7 @@ pub fn run_dev_golden_with_action(
             preset_diffs: diff_report.preset_diffs,
             updated,
         };
-        write_stdout_line_checked(&to_canonical_json_string(&payload)?)?;
+        write_stdout(&to_canonical_json_string(&payload)?)?;
     } else if !quiet {
         if write_mode {
             let mut out = String::new();
@@ -2317,9 +2312,9 @@ pub fn run_dev_golden_with_action(
             } else {
                 let _ = writeln!(out, "updated: {}", updated.join(", "));
             }
-            write_stdout_line_checked(&out)?;
+            write_stdout(&out)?;
         } else if in_sync {
-            write_stdout_line_checked(&format!(
+            write_stdout(&format!(
                 "ok: golden fixture is in sync ({} canonical presets, {} legacy aliases, {} dist digests)\n",
                 compiled.fixture.counts.canonical_bundles,
                 compiled.fixture.counts.legacy_aliases,
@@ -2623,9 +2618,11 @@ pub fn run_dev_hooks_with_options(repo_root: &Path, opts: DevHooksOptions) -> Vs
                 hooks_path: target.to_string(),
                 status: "dry_run".to_string(),
             };
-            print!("{}", to_canonical_json_string(&payload)?);
+            write_stdout(&to_canonical_json_string(&payload)?)?;
         } else if !opts.quiet {
-            println!("vsp dev hooks (dry-run): would set core.hooksPath = {target}");
+            write_stdout_line(&format!(
+                "vsp dev hooks (dry-run): would set core.hooksPath = {target}"
+            ))?;
         }
         return Ok(ExitCode::Ok);
     }
@@ -2664,9 +2661,9 @@ pub fn run_dev_hooks_with_options(repo_root: &Path, opts: DevHooksOptions) -> Vs
                 hooks_path: target.to_string(),
                 status: "installed".to_string(),
             };
-            print!("{}", to_canonical_json_string(&payload)?);
+            write_stdout(&to_canonical_json_string(&payload)?)?;
         } else if !opts.quiet {
-            println!("vsp dev hooks: set core.hooksPath = {target}");
+            write_stdout_line(&format!("vsp dev hooks: set core.hooksPath = {target}"))?;
         }
         return Ok(ExitCode::Ok);
     }
@@ -2678,9 +2675,11 @@ pub fn run_dev_hooks_with_options(repo_root: &Path, opts: DevHooksOptions) -> Vs
                 hooks_path: target.to_string(),
                 status: "already_installed".to_string(),
             };
-            print!("{}", to_canonical_json_string(&payload)?);
+            write_stdout(&to_canonical_json_string(&payload)?)?;
         } else if !opts.quiet {
-            println!("vsp dev hooks: already installed (core.hooksPath = {target})");
+            write_stdout_line(&format!(
+                "vsp dev hooks: already installed (core.hooksPath = {target})"
+            ))?;
         }
         return Ok(ExitCode::Ok);
     }

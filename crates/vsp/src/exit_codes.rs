@@ -11,6 +11,7 @@
 //! - `7`: Incomplete observation or verification unavailable
 
 use std::fmt;
+use std::io;
 use thiserror::Error;
 
 /// Canonical process exit codes returned by the `vsp` CLI.
@@ -113,3 +114,175 @@ impl VspError {
 
 /// Convenience result alias used throughout `vsp`.
 pub type VspResult<T> = Result<T, VspError>;
+
+/// Writes raw `bytes` to `writer` and flushes it, treating [`io::ErrorKind::BrokenPipe`] as a
+/// clean `Ok(())` while propagating all other I/O errors as [`VspError::Operational`].
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] (exit `1`) on any non-`BrokenPipe` write or flush failure.
+pub fn write_bytes_broken_pipe_safe<W: io::Write>(writer: &mut W, bytes: &[u8]) -> VspResult<()> {
+    match writer.write_all(bytes).and_then(|()| writer.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(VspError::Operational(format!(
+            "failed to write to stdout: {err}"
+        ))),
+    }
+}
+
+/// Writes a single UTF-8 `line` followed by `\n` to `writer` and flushes it, treating
+/// [`io::ErrorKind::BrokenPipe`] as a clean `Ok(())` while propagating all other I/O errors as
+/// [`VspError::Operational`].
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] (exit `1`) on any non-`BrokenPipe` write or flush failure.
+pub fn write_line_broken_pipe_safe<W: io::Write>(writer: &mut W, line: &str) -> VspResult<()> {
+    match writer
+        .write_all(line.as_bytes())
+        .and_then(|()| writer.write_all(b"\n"))
+        .and_then(|()| writer.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(VspError::Operational(format!(
+            "failed to write to stdout: {err}"
+        ))),
+    }
+}
+
+/// Writes raw bytes to process stdout and flushes, treating [`io::ErrorKind::BrokenPipe`] as
+/// clean `Ok(())` while propagating all other I/O errors as [`VspError::Operational`].
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] (exit `1`) on any non-`BrokenPipe` write or flush failure.
+pub fn write_stdout_bytes(bytes: &[u8]) -> VspResult<()> {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    write_bytes_broken_pipe_safe(&mut handle, bytes)
+}
+
+/// Writes UTF-8 text to process stdout and flushes, treating [`io::ErrorKind::BrokenPipe`] as
+/// clean `Ok(())` while propagating all other I/O errors as [`VspError::Operational`].
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] (exit `1`) on any non-`BrokenPipe` write or flush failure.
+pub fn write_stdout(text: &str) -> VspResult<()> {
+    write_stdout_bytes(text.as_bytes())
+}
+
+/// Writes a single UTF-8 line terminated with `\n` to process stdout and flushes, treating
+/// [`io::ErrorKind::BrokenPipe`] as clean `Ok(())` while propagating all other I/O errors as
+/// [`VspError::Operational`].
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] (exit `1`) on any non-`BrokenPipe` write or flush failure.
+pub fn write_stdout_line(line: &str) -> VspResult<()> {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    write_line_broken_pipe_safe(&mut handle, line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingWriter {
+        write_err: Option<io::ErrorKind>,
+        flush_err: Option<io::ErrorKind>,
+    }
+
+    impl io::Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(kind) = self.write_err {
+                return Err(io::Error::new(kind, "injected write error"));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if let Some(kind) = self.flush_err {
+                return Err(io::Error::new(kind, "injected flush error"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn broken_pipe_safe_writers_emit_exact_bytes_on_success() {
+        let mut buf = Vec::new();
+        write_bytes_broken_pipe_safe(&mut buf, b"hello").expect("write bytes");
+        write_line_broken_pipe_safe(&mut buf, " world").expect("write line");
+        assert_eq!(buf, b"hello world\n");
+    }
+
+    #[test]
+    fn broken_pipe_on_write_or_flush_returns_ok_without_panicking() {
+        let mut on_write = FailingWriter {
+            write_err: Some(io::ErrorKind::BrokenPipe),
+            flush_err: None,
+        };
+        write_bytes_broken_pipe_safe(&mut on_write, b"payload").expect("broken pipe on write");
+        write_line_broken_pipe_safe(&mut on_write, "payload").expect("broken pipe line on write");
+
+        let mut on_flush = FailingWriter {
+            write_err: None,
+            flush_err: Some(io::ErrorKind::BrokenPipe),
+        };
+        write_bytes_broken_pipe_safe(&mut on_flush, b"payload").expect("broken pipe on flush");
+        write_line_broken_pipe_safe(&mut on_flush, "payload").expect("broken pipe line on flush");
+    }
+
+    #[test]
+    fn non_broken_pipe_errors_propagate_as_operational() {
+        let mut perm_denied = FailingWriter {
+            write_err: Some(io::ErrorKind::PermissionDenied),
+            flush_err: None,
+        };
+        let err = write_bytes_broken_pipe_safe(&mut perm_denied, b"payload")
+            .expect_err("permission denied must propagate");
+        assert_eq!(err.exit_code(), ExitCode::Operational);
+        assert!(err.to_string().contains("failed to write to stdout"));
+
+        let line_err = write_line_broken_pipe_safe(&mut perm_denied, "payload")
+            .expect_err("line permission denied must propagate");
+        assert_eq!(line_err.exit_code(), ExitCode::Operational);
+
+        let mut flush_zero = FailingWriter {
+            write_err: None,
+            flush_err: Some(io::ErrorKind::WriteZero),
+        };
+        let err = write_bytes_broken_pipe_safe(&mut flush_zero, b"payload")
+            .expect_err("flush write zero must propagate");
+        assert_eq!(err.exit_code(), ExitCode::Operational);
+
+        let line_flush_err = write_line_broken_pipe_safe(&mut flush_zero, "payload")
+            .expect_err("line flush write zero must propagate");
+        assert_eq!(line_flush_err.exit_code(), ExitCode::Operational);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_closed_os_pipe_returns_ok_without_panicking() {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+
+        let (mut writer, reader) = UnixStream::pair().expect("unix stream pair");
+        drop(reader);
+
+        // Confirm the OS returns EPIPE / BrokenPipe on a raw write before exercising the helpers.
+        let raw_err = writer
+            .write_all(b"probe")
+            .expect_err("closed peer must return broken pipe");
+        assert_eq!(raw_err.kind(), io::ErrorKind::BrokenPipe);
+
+        write_bytes_broken_pipe_safe(&mut writer, b"closed pipe bytes")
+            .expect("broken pipe bytes must return Ok");
+        write_line_broken_pipe_safe(&mut writer, "closed pipe line")
+            .expect("broken pipe line must return Ok");
+    }
+}

@@ -5,7 +5,7 @@
 //!
 //! # Architecture
 //!
-//! - [`exit_codes`]: Canonical exit codes (`0..=7`) and structured [`VspError`](exit_codes::VspError).
+//! - [`exit_codes`]: Canonical exit codes (`0..=7`), structured [`VspError`](exit_codes::VspError), and shared `BrokenPipe`-safe stdout writers.
 //! - [`types`]: Validated domain newtypes (`nutype` + thin wrappers), [`SecretString`](types::SecretString) + URL userinfo redaction, RFC 3339 timestamps, and Draft 2020-12 JSON Schema support.
 //! - [`validation`]: Path-indexed multi-error validation diagnostics bridging `serde_path_to_error` and `garde::Report` with `Safety(5) > Config(4) > Operational(1)` precedence.
 //! - [`settings`]: Typed `envconfig`-backed [`RuntimeSettings`](settings::RuntimeSettings) consolidating all 21 runtime environment variables.

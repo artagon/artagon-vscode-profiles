@@ -944,3 +944,125 @@ fn dev_golden_cli_guardrails_diff_unit_matrix_and_draft_2020_12_json_schemas() {
     };
     assert_eq!(enum_values, BTreeSet::from(["added", "changed", "removed"]));
 }
+
+#[cfg(unix)]
+#[test]
+fn shared_stdout_writer_handles_closed_pipe_and_propagates_non_pipe_errors() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    let sb = TempDir::new().expect("sandbox");
+    let root = repo_root();
+    let root_str = root.to_str().expect("utf8");
+
+    // 1. Real closed peer stdout (kernel EPIPE / BrokenPipe) exits 0 with empty stderr across
+    //    dev_ops (`dev golden`, `dev docs`), `open --dry-run`, and `compat_vspcli` (`--help`).
+    //    Must use `spawn()` + `wait_with_output()` because `Command::output()` overrides `.stdout()`.
+    for args in [
+        vec!["--catalog", root_str, "dev", "golden", "--check"],
+        vec!["--catalog", root_str, "dev", "docs", "--check"],
+        vec!["open", "--dry-run", "-p", "rust"],
+        vec!["compat-vspcli", "--help"],
+    ] {
+        let (writer, reader) = UnixStream::pair().expect("unix stream pair");
+        drop(reader);
+        let child = hermetic_vsp(sb.path())
+            .args(&args)
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {args:?} on closed pipe: {e}"));
+        let out = child
+            .wait_with_output()
+            .unwrap_or_else(|e| panic!("wait {args:?} on closed pipe: {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "closed stdout pipe for {args:?} must exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "closed stdout pipe for {args:?} must leave stderr empty, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Library-level verification: non-BrokenPipe write/flush errors propagate as ExitCode::Operational,
+    //    while genuine OS BrokenPipe returns Ok(()).
+    {
+        use std::io;
+        use vsp::exit_codes::{write_bytes_broken_pipe_safe, write_line_broken_pipe_safe};
+
+        struct ErrWriter(io::ErrorKind);
+        impl io::Write for ErrWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "injected write error"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (mut closed_writer, reader) = UnixStream::pair().expect("unix stream pair");
+        drop(reader);
+        write_bytes_broken_pipe_safe(&mut closed_writer, b"probe")
+            .expect("OS BrokenPipe bytes must return Ok");
+        write_line_broken_pipe_safe(&mut closed_writer, "probe")
+            .expect("OS BrokenPipe line must return Ok");
+
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::WriteZero,
+            io::ErrorKind::Other,
+        ] {
+            let mut w = ErrWriter(kind);
+            let err = write_bytes_broken_pipe_safe(&mut w, b"probe")
+                .expect_err("non-BrokenPipe write error must propagate");
+            assert_eq!(err.exit_code(), ExitCode::Operational);
+            assert!(err.to_string().contains("failed to write to stdout"));
+
+            let line_err = write_line_broken_pipe_safe(&mut w, "probe")
+                .expect_err("non-BrokenPipe line error must propagate");
+            assert_eq!(line_err.exit_code(), ExitCode::Operational);
+        }
+    }
+
+    // 3. On Linux/hosts providing `/dev/full`, verify kernel ENOSPC on stdout propagates as exit 1.
+    //    (Note: Rust's Unix `std::io::Stdout` intentionally ignores `EBADF` on closed/O_RDONLY fd 1,
+    //    whereas `ENOSPC` surfaces to `write_stdout` and must propagate.)
+    if Path::new("/dev/full").exists() {
+        for args in [
+            vec!["--catalog", root_str, "dev", "golden", "--check"],
+            vec!["--catalog", root_str, "dev", "docs", "--check"],
+            vec!["open", "--dry-run", "-p", "rust"],
+            vec!["compat-vspcli", "--help"],
+        ] {
+            let dev_full = fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .expect("open /dev/full");
+            let child = hermetic_vsp(sb.path())
+                .args(&args)
+                .stdout(Stdio::from(dev_full))
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|e| panic!("spawn {args:?} on /dev/full: {e}"));
+            let out = child
+                .wait_with_output()
+                .unwrap_or_else(|e| panic!("wait {args:?} on /dev/full: {e}"));
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "ENOSPC stdout failure for {args:?} must propagate as exit 1, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("failed to write to stdout"),
+                "expected operational stdout write error on stderr for {args:?}, got: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
