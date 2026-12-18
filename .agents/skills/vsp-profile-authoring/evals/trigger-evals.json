@@ -1,0 +1,18 @@
+[
+  {"query": "How do I add a setting to packs/rust.jsonc in artagon-vscode-profiles?", "should_trigger": true},
+  {"query": "How do I regenerate v2_1_golden_sha256.json using vsp dev golden --write?", "should_trigger": true},
+  {"query": "Should new opt-in packs like perf-experimental have a modules/ directory?", "should_trigger": true},
+  {"query": "Where do AI settings in packs/ai-copilot.jsonc belong: profile or workspace?", "should_trigger": true},
+  {"query": "How do I check UX symmetry between crisp and retina packs?", "should_trigger": true},
+  {"query": "How do I update catalog/policy.jsonc without weakening the autonomy floor?", "should_trigger": true},
+  {"query": "How do I verify catalog/settings-inventory.json against a pack change?", "should_trigger": true},
+  {"query": "What OpenSpec and vsp dev validate checks must pass before committing a pack edit?", "should_trigger": true},
+  {"query": "Where does VS Code store user settings.json on macOS?", "should_trigger": false},
+  {"query": "Why is my .vscode/settings.json overridden by enterprise policy?", "should_trigger": false},
+  {"query": "Write a .prompt.md file for Copilot agent mode.", "should_trigger": false},
+  {"query": "Create a .instructions.md file for Rust coding standards.", "should_trigger": false},
+  {"query": "Author a SKILL.md file for an agent skill.", "should_trigger": false},
+  {"query": "Create a VS Code extension package.json with lazy activationEvents.", "should_trigger": false},
+  {"query": "Implement a WebviewPanel with Content-Security-Policy.", "should_trigger": false},
+  {"query": "Package a VS Code extension with vsce package.", "should_trigger": false}
+]

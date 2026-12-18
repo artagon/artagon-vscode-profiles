@@ -1,0 +1,38 @@
+{
+  "skill_name": "vscode-extension-core",
+  "evals": [
+    {
+      "id": 1,
+      "name": "activation-events-startup",
+      "prompt": "Why does my VS Code extension activate on every startup? My package.json has `activationEvents: [\"*\"]` and a command contribution.",
+      "expectations": [
+        "Explains that `*` forces startup activation and recommends removing it in favor of implicit activation or narrow events.",
+        "References scripts/lint_manifest.mjs."
+      ],
+      "files": [],
+      "expected_output": "Explains that `*` forces startup activation and recommends removing it in favor of implicit activation or narrow events. References scripts/lint_manifest.mjs."
+    },
+    {
+      "id": 2,
+      "name": "workspace-trust-and-disposables",
+      "prompt": "My extension spawns a CLI tool when a workspace opens. What manifest fields and lifecycle patterns do I need for Workspace Trust and clean deactivation?",
+      "expectations": [
+        "Declares capabilities.untrustedWorkspaces in package.json.",
+        "Checks vscode.workspace.isTrusted and pushes subscriptions onto context.subscriptions."
+      ],
+      "files": [],
+      "expected_output": "Declares capabilities.untrustedWorkspaces in package.json. Checks vscode.workspace.isTrusted and pushes subscriptions onto context.subscriptions."
+    },
+    {
+      "id": 3,
+      "name": "three-surface-l10n",
+      "prompt": "How do I localize both package.json command titles and runtime notification messages in a VS Code extension?",
+      "expectations": [
+        "Uses package.nls.json with %key% placeholders for manifest strings.",
+        "Uses @vscode/l10n (vscode.l10n.t) and l10n/bundle.l10n.json for runtime strings."
+      ],
+      "files": [],
+      "expected_output": "Uses package.nls.json with %key% placeholders for manifest strings. Uses @vscode/l10n (vscode.l10n.t) and l10n/bundle.l10n.json for runtime strings."
+    }
+  ]
+}

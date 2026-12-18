@@ -1,0 +1,39 @@
+{
+  "skill_name": "vsp-profile-authoring",
+  "evals": [
+    {
+      "id": 1,
+      "name": "pack-edit-golden-parity",
+      "prompt": "I want to add a new editor setting to packs/rust.jsonc in artagon-vscode-profiles. What invariants and verification commands do I need to run before committing?",
+      "expectations": [
+        "Mentions checking catalog/settings-inventory.json for key validity.",
+        "Instructs running vsp dev golden --write instead of hand-computing SHA-256 digests.",
+        "Lists vsp --catalog . dev validate and cargo test --locked --workspace --all-features."
+      ],
+      "files": [],
+      "expected_output": "Mentions checking catalog/settings-inventory.json for key validity. Instructs running vsp dev golden --write instead of hand-computing SHA-256 digests. Lists vsp --catalog . dev validate and cargo test --locked --workspace --all-features."
+    },
+    {
+      "id": 2,
+      "name": "ai-pack-layer-placement",
+      "prompt": "Should new Copilot agent settings in packs/ai-copilot.jsonc go in the workspace block or the profile block?",
+      "expectations": [
+        "Specifies the profile block only due to the zero AI workspace leakage invariant.",
+        "References the autonomy safety floor in catalog/policy.jsonc and crates/vsp/src/policy.rs."
+      ],
+      "files": [],
+      "expected_output": "Specifies the profile block only due to the zero AI workspace leakage invariant. References the autonomy safety floor in catalog/policy.jsonc and crates/vsp/src/policy.rs."
+    },
+    {
+      "id": 3,
+      "name": "new-opt-in-pack-modules-rule",
+      "prompt": "I am adding a new opt-in pack `perf-experimental` to presets.jsonc. Do I need to create a corresponding directory under modules/?",
+      "expectations": [
+        "States that new opt-in packs are Rust-only and must not add new directories under modules/.",
+        "Clarifies that only the existing 15 presets maintain legacy modules/ mirrors."
+      ],
+      "files": [],
+      "expected_output": "States that new opt-in packs are Rust-only and must not add new directories under modules/. Clarifies that only the existing 15 presets maintain legacy modules/ mirrors."
+    }
+  ]
+}
