@@ -146,4 +146,3 @@ Moved to [`openspec/changes/add-rust-semantic-explorer/`](../add-rust-semantic-e
 
 - Archive this change after `unify-vsp-cli-and-composition`, so the lock-tier requirements it extends are already in `openspec/specs/`.
 - One minor release after the migration lands, stop accepting the legacy `extensions.autoUpdate` value.
-- Decide whether the explorer moves to its own repository before any public release.

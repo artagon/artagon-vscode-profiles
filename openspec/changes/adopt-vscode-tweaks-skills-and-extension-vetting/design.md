@@ -37,7 +37,7 @@ See [proposal.md](proposal.md) for motivation and [research/README.md](research/
 
 The work ships in three phases: adopt now (policy, deny-list, verified settings), validate then adopt (Tombi, nextest, experimental rendering, unverified keys), and build (keybindings and skills). Each phase lands its own tests and documentation.
 
-*Alternative:* eight changes, one per capability. Rejected because the phases share one digest re-baseline and one baseline bump, and splitting would re-baseline the same presets several times.
+*Alternative:* seven changes, one per capability. Rejected because the phases share one digest re-baseline and one baseline bump, and splitting would re-baseline the same presets several times.
 
 ### D2. A checked-in settings inventory decides whether a key is real
 
