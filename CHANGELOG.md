@@ -12,6 +12,12 @@ Release target. See the [cutover checklist](openspec/changes/unify-vsp-cli-and-c
 - Use the native v3.0.0 binary for `brew install artagon/aitools/vsp` and source installs via `cargo build --release` and `vsp self install`. The tag release workflow targets macOS arm64, macOS x64, and Linux x64, with GitHub Release archives, `SHA256SUMS`, and signed build provenance.
 - Keep personal composition at `~/.config/vsp/config.jsonc` (or under `XDG_CONFIG_HOME`) in the v3 design. Use explicit selectors and standard VS Code workspace files for repository configuration. Repository-local `.vsp.toml` is unsupported.
 
+### Changed
+
+- Tune the `rust` pack for symbol navigation. Workspace settings hide re-exports from workspace symbol search, hide import sites from Find All References, omit a type's own `#[derive]` impls from Go to Implementations, and analyze with all Cargo features to match the pack's `--all-features` doc tasks. Profile settings peek multiple implementations instead of jumping to the first, include symbols in Quick Open, start the Outline collapsed, and sort breadcrumb symbols by type.
+- Add profile scope entries for `search.quickOpen.includeSymbols`, `outline.collapseItems`, and `breadcrumbs.symbolSortOrder`.
+- Re-baseline the `rust` digests in the golden SHA-256 oracle for the pack change. The other 14 canonical recipes and their legacy aliases still match the frozen v2.1 checksums.
+
 ## [2.2.0]
 
 ### Added

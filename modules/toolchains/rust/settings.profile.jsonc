@@ -1,4 +1,5 @@
-// Rust profile-scoped extension host affinity and semantic token styling.
+// Rust profile-scoped extension host affinity, semantic token styling, and symbol
+// navigation views (implementation peek, symbols in Quick Open, collapsed Outline).
 {
   "extensions.experimental.affinity": {
     "rust-lang.rust-analyzer": 1
@@ -11,5 +12,10 @@
         "*.consuming": { "fontStyle": "italic" }
       }
     }
-  }
+  },
+
+  "editor.gotoLocation.multipleImplementations": "peek",
+  "search.quickOpen.includeSymbols": true,
+  "outline.collapseItems": "alwaysCollapse",
+  "breadcrumbs.symbolSortOrder": "type"
 }

@@ -456,6 +456,20 @@
       "type": "boolean",
       "scope": "profile"
     },
+    "search.quickOpen.includeSymbols": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "outline.collapseItems": {
+      "type": "string",
+      "enum": ["alwaysCollapse", "alwaysExpand"],
+      "scope": "profile"
+    },
+    "breadcrumbs.symbolSortOrder": {
+      "type": "string",
+      "enum": ["position", "name", "type"],
+      "scope": "profile"
+    },
     "scm.defaultViewMode": {
       "type": "string",
       "enum": ["tree", "list"],
