@@ -113,14 +113,17 @@ jobs:
 
       - name: PR resolved-profile diff summary
         if: github.event_name == 'pull_request'
+        shell: bash
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
+          set -euo pipefail
           VSP_BIN="$(pwd -P)/target/release/vsp"
           PR_DIST="$(mktemp -d)"
           BASE_WORK="$(mktemp -d)"
           BASE_DIST="$(mktemp -d)"
-          trap 'rm -rf "${PR_DIST}" "${BASE_WORK}" "${BASE_DIST}"' EXIT
+          DIFF_OUT="$(mktemp)"
+          trap 'rm -rf "${PR_DIST}" "${BASE_WORK}" "${BASE_DIST}" "${DIFF_OUT}"' EXIT
           "${VSP_BIN}" dev dist --out "${PR_DIST}"
           {
             echo "## Resolved vsp Profile Bundles Summary"
@@ -131,21 +134,45 @@ jobs:
             cat "${PR_DIST}/SHA256SUMS"
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
-          if git fetch --depth=1 origin "${BASE_REF}" >/dev/null 2>&1; then
-            git archive "origin/${BASE_REF}" | tar -x -C "${BASE_WORK}"
-            if "${VSP_BIN}" --catalog "${BASE_WORK}" dev dist --out "${BASE_DIST}" >/dev/null 2>&1; then
+
+          print_base_unavailable() {
+            local reason="${1}"
+            printf 'Notice: base comparison unavailable vs %s (%s)\n' "${BASE_REF}" "${reason}" >&2
+            {
+              echo ""
+              echo "### SHA256SUMS diff vs \`${BASE_REF}\`"
+              echo ""
+              echo "> **Note:** base comparison unavailable (${reason})."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          }
+
+          if ! git fetch --no-tags --depth=1 origin "${BASE_REF}" >/dev/null 2>&1; then
+            print_base_unavailable "git fetch of base ref '${BASE_REF}' failed"
+          elif ! (git archive FETCH_HEAD | tar -x -C "${BASE_WORK}") >/dev/null 2>&1; then
+            print_base_unavailable "extracting base ref '${BASE_REF}' failed"
+          elif ! "${VSP_BIN}" --catalog "${BASE_WORK}" dev dist --out "${BASE_DIST}" >/dev/null 2>&1; then
+            print_base_unavailable "building resolved profile bundles for base ref '${BASE_REF}' failed"
+          else
+            diff_rc=0
+            diff -u "${BASE_DIST}/SHA256SUMS" "${PR_DIST}/SHA256SUMS" > "${DIFF_OUT}" || diff_rc=$?
+            if [[ "${diff_rc}" -eq 0 ]]; then
+              {
+                echo ""
+                echo "### SHA256SUMS diff vs \`${BASE_REF}\`"
+                echo ""
+                echo "No resolved bundle changes vs \`${BASE_REF}\`."
+              } >> "${GITHUB_STEP_SUMMARY}"
+            elif [[ "${diff_rc}" -eq 1 ]]; then
               {
                 echo ""
                 echo "### SHA256SUMS diff vs \`${BASE_REF}\`"
                 echo ""
                 echo '```diff'
-                if ! diff -u "${BASE_DIST}/SHA256SUMS" "${PR_DIST}/SHA256SUMS"; then
-                  :
-                else
-                  echo "No resolved bundle changes vs ${BASE_REF}."
-                fi
+                cat "${DIFF_OUT}"
                 echo '```'
               } >> "${GITHUB_STEP_SUMMARY}"
+            else
+              print_base_unavailable "diff failed with exit code ${diff_rc}"
             fi
           fi
 

@@ -13,34 +13,34 @@
 # refuses to install until a tagged release populates real digests.
 class Vsp < Formula
   desc "Unified CLI and deterministic profile compiler for Artagon VS Code profiles"
-  homepage "https://github.com/trumpyla/artagon-vscode-profiles"
+  homepage "https://github.com/Artagon/artagon-vscode-profiles"
   version "3.0.0"
-  # This value mirrors `license` in the `[workspace.package]` table of `Cargo.toml`, which
-  # is the only license statement in the repository. The source tree has no `LICENSE`
-  # file, so this formula installs none. Keep the two values the same.
+  # This value mirrors the root MIT `LICENSE` file and `license` in `[workspace.package]`
+  # of `Cargo.toml`. Release tarballs bundle `LICENSE` at the archive root, where Homebrew
+  # installs it automatically. Keep `LICENSE`, `Cargo.toml`, and this value aligned.
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/trumpyla/artagon-vscode-profiles/releases/download/v#{version}/vsp-v#{version}-aarch64-apple-darwin.tar.gz"
+      url "https://github.com/Artagon/artagon-vscode-profiles/releases/download/v#{version}/vsp-v#{version}-aarch64-apple-darwin.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
 
     on_intel do
-      url "https://github.com/trumpyla/artagon-vscode-profiles/releases/download/v#{version}/vsp-v#{version}-x86_64-apple-darwin.tar.gz"
+      url "https://github.com/Artagon/artagon-vscode-profiles/releases/download/v#{version}/vsp-v#{version}-x86_64-apple-darwin.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/trumpyla/artagon-vscode-profiles/releases/download/v#{version}/vsp-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/Artagon/artagon-vscode-profiles/releases/download/v#{version}/vsp-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
 
   head do
-    url "https://github.com/trumpyla/artagon-vscode-profiles.git", branch: "main"
+    url "https://github.com/Artagon/artagon-vscode-profiles.git", branch: "main"
     depends_on "rust" => :build
   end
 

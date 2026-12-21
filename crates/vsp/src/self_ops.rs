@@ -37,7 +37,7 @@ pub const VSPCLI_LINK_NAME: &str = "vspcli";
 pub const HOMEBREW_UPGRADE_COMMAND: &str = "brew upgrade artagon/aitools/vsp";
 
 /// GitHub Releases page with signed release archives.
-pub const RELEASES_URL: &str = "https://github.com/trumpyla/artagon-vscode-profiles/releases";
+pub const RELEASES_URL: &str = "https://github.com/Artagon/artagon-vscode-profiles/releases";
 
 /// What `vsp self install` or `vsp self uninstall` did (or would do) to one link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -756,6 +756,10 @@ mod tests {
     fn update_guidance_reports_version_without_network() {
         let guidance = update_guidance();
         assert_eq!(guidance.current_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            guidance.releases_url,
+            "https://github.com/Artagon/artagon-vscode-profiles/releases"
+        );
         assert!(!guidance.network_used);
         let text = format_update_guidance(&guidance);
         assert!(text.contains(HOMEBREW_UPGRADE_COMMAND));

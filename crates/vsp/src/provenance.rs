@@ -405,14 +405,41 @@ fn prune_backups_in(parent: &Path, base: &str, keep: usize) -> VspResult<()> {
 /// Atomically writes `bytes` to `dest` via a sibling temporary file and `rename`.
 ///
 /// - When `no_follow` is `true`, refuses to write through a symlink at `dest` (exit `5`).
-/// - Sets file permissions to `mode` (e.g. `0o600` or `0o644`) on Unix before renaming.
-/// - Cleans up temporary staging files on any error.
+/// - Opens the sibling staging file with `create_new(true)` outside the cleanup scope so an
+///   `EEXIST` collision never unlinks a pre-existing file this process did not create.
+/// - Sets file permissions to `mode` (e.g. `0o600` or `0o644`) on the open file handle before
+///   syncing and renaming on Unix.
+/// - Cleans up owned temporary staging files on any post-creation error.
 ///
 /// # Errors
 ///
 /// Returns [`VspError::SafetyRefusal`] if `no_follow` is set and `dest` is a symlink,
 /// or [`VspError::Operational`] on filesystem errors.
 pub fn write_file_atomic(dest: &Path, bytes: &[u8], mode: u32, no_follow: bool) -> VspResult<()> {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    write_file_atomic_with_seq(dest, bytes, mode, no_follow, seq)
+}
+
+struct OwnedTempCleanup<'a> {
+    path: &'a Path,
+    owned: bool,
+}
+
+impl Drop for OwnedTempCleanup<'_> {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+fn write_file_atomic_with_seq(
+    dest: &Path,
+    bytes: &[u8],
+    mode: u32,
+    no_follow: bool,
+    seq: u64,
+) -> VspResult<()> {
     if no_follow && dest.is_symlink() {
         return Err(VspError::SafetyRefusal(format!(
             "refusing to write through symlink: {}",
@@ -439,31 +466,47 @@ pub fn write_file_atomic(dest: &Path, bytes: &[u8], mode: u32, no_follow: bool) 
         ))
     })?;
 
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let tmp_path = dir.join(format!(".vsp.tmp.{pid}.{seq}"));
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
-        }
-        let mut file = opts.open(&tmp_path)?;
+    // Declared before `file` so `file` always drops first, while `owned` remains `false`
+    // until `OpenOptions::create_new` succeeds so `EEXIST` never unlinks pre-existing files.
+    let mut cleanup = OwnedTempCleanup {
+        path: &tmp_path,
+        owned: false,
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut file = opts.open(&tmp_path).map_err(|err| {
+        VspError::Operational(format!(
+            "failed to stage atomic write for {}: {err}",
+            write_path.display()
+        ))
+    })?;
+    cleanup.owned = true;
+
+    let stage_res = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
-        file.sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
+        file.sync_all()?;
         Ok(())
     })();
+    drop(file);
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = stage_res {
         return Err(VspError::Operational(format!(
             "failed to stage atomic write for {}: {err}",
             write_path.display()
@@ -471,13 +514,13 @@ pub fn write_file_atomic(dest: &Path, bytes: &[u8], mode: u32, no_follow: bool) 
     }
 
     if let Err(err) = fs::rename(&tmp_path, &write_path) {
-        let _ = fs::remove_file(&tmp_path);
         return Err(VspError::Operational(format!(
             "failed to publish atomic write to {}: {err}",
             write_path.display()
         )));
     }
 
+    cleanup.owned = false;
     Ok(())
 }
 
@@ -723,6 +766,105 @@ mod tests {
         assert_eq!(
             format_unix_secs_rfc3339(1_700_000_000),
             "2023-11-14T22:13:20Z"
+        );
+    }
+
+    #[test]
+    fn write_file_atomic_preserves_preexisting_temp_file_on_eexist() {
+        let tmp = TempDir::new().expect("tmp");
+        let dest = tmp.path().join("settings.json");
+        fs::write(&dest, b"original-dest").expect("write original dest");
+
+        let seq = 900_000_001_u64;
+        let pid = std::process::id();
+        let colliding_tmp = tmp.path().join(format!(".vsp.tmp.{pid}.{seq}"));
+        fs::write(&colliding_tmp, b"pre-existing-sentinel").expect("pre-create temp file");
+
+        let err = write_file_atomic_with_seq(&dest, b"new-payload", 0o600, true, seq)
+            .expect_err("pre-existing staging path must fail with EEXIST");
+        assert_eq!(err.exit_code().as_i32(), 1);
+        assert!(
+            colliding_tmp.exists(),
+            "EEXIST failure must never unlink pre-existing file {}",
+            colliding_tmp.display()
+        );
+        assert_eq!(
+            fs::read(&colliding_tmp).expect("read surviving temp file"),
+            b"pre-existing-sentinel"
+        );
+        assert_eq!(
+            fs::read(&dest).expect("read untouched dest"),
+            b"original-dest"
+        );
+
+        #[cfg(unix)]
+        {
+            let victim = tmp.path().join("victim.txt");
+            fs::write(&victim, b"victim-data").expect("write victim");
+            let seq_link = 900_000_002_u64;
+            let colliding_link = tmp.path().join(format!(".vsp.tmp.{pid}.{seq_link}"));
+            std::os::unix::fs::symlink(&victim, &colliding_link).expect("symlink colliding temp");
+
+            let err_link = write_file_atomic_with_seq(&dest, b"overwrite", 0o600, true, seq_link)
+                .expect_err("symlink at staging path must fail with EEXIST");
+            assert_eq!(err_link.exit_code().as_i32(), 1);
+            assert!(fs::symlink_metadata(&colliding_link)
+                .expect("symlink must survive")
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read(&victim).expect("read victim"), b"victim-data");
+        }
+    }
+
+    #[test]
+    fn write_file_atomic_applies_handle_permissions_and_cleans_owned_temp_on_failure() {
+        let tmp = TempDir::new().expect("tmp");
+
+        for (name, mode, payload) in [
+            ("secret.json", 0o600_u32, b"secret-bytes".as_slice()),
+            ("public.json", 0o644_u32, b"public-bytes".as_slice()),
+            ("group.json", 0o664_u32, b"group-bytes".as_slice()),
+        ] {
+            let dest = tmp.path().join(name);
+            write_file_atomic(&dest, payload, mode, true).expect("atomic write");
+            assert_eq!(fs::read(&dest).expect("read dest"), payload);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let actual_mode = fs::metadata(&dest).expect("meta").permissions().mode() & 0o777;
+                assert_eq!(
+                    actual_mode, mode,
+                    "handle fchmod must set exact mode {mode:#o} for {name}"
+                );
+            }
+        }
+
+        // Verify post-open cleanup removes owned temp file when rename fails.
+        let dir_dest = tmp.path().join("existing-dir");
+        fs::create_dir(&dir_dest).expect("mkdir dest");
+        let seq_fail = 900_000_003_u64;
+        let pid = std::process::id();
+        let owned_tmp = tmp.path().join(format!(".vsp.tmp.{pid}.{seq_fail}"));
+
+        let err = write_file_atomic_with_seq(&dir_dest, b"payload", 0o600, true, seq_fail)
+            .expect_err("renaming regular file over directory must fail");
+        assert_eq!(err.exit_code().as_i32(), 1);
+        assert!(dir_dest.is_dir());
+        assert!(
+            !owned_tmp.exists(),
+            "owned temp file {} must be cleaned up on post-open failure",
+            owned_tmp.display()
+        );
+
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .expect("ls")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".vsp.tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staging files should remain: {leftovers:?}"
         );
     }
 }
