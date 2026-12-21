@@ -1690,3 +1690,61 @@ fn regression_fix6_when_parser_parentheses_empty_or_branches_and_negation() {
         );
     }
 }
+
+#[test]
+fn regression_user_sync_preserves_both_keybinding_conflict_and_perf_experimental_warnings() {
+    let sb = CliSandbox::new();
+    let user_dir = sb.data_dir.join("User");
+    fs::create_dir_all(&user_dir).expect("mkdir User");
+    fs::write(
+        user_dir.join("keybindings.json"),
+        r#"[
+  // User owns ctrl+alt+r e
+  {
+    "key": "ctrl+alt+r e",
+    "command": "my.custom.action",
+    "when": "editorTextFocus && editorLangId == rust"
+  }
+]
+"#,
+    )
+    .expect("seed conflicting default-user keybindings.json");
+
+    let out = sb.run_vsp(
+        None,
+        &[
+            "sync",
+            "--user",
+            "--preset",
+            "rust",
+            "--with",
+            "perf-experimental",
+            "--no-rtk",
+            "--json",
+        ],
+    );
+    assert_exit(
+        &out,
+        0,
+        "non-strict user sync with conflict and perf-experimental",
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).expect("parse sync report json");
+    let warnings: Vec<&str> = report["warnings"]
+        .as_array()
+        .expect("warnings array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("rust-analyzer.expandMacro") && w.contains("my.custom.action")),
+        "SyncReport.warnings must retain keybinding conflict warning; got: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("perf-experimental") && w.contains("Reload Window")),
+        "SyncReport.warnings must retain perf-experimental reload notice; got: {warnings:?}"
+    );
+}

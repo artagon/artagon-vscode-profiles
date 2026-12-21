@@ -1133,8 +1133,6 @@ fn run_user_default_sync(
     for conflict in &prepared_kb.conflicts {
         warnings.push(conflict.message.clone());
     }
-
-    let mut warnings = req.user_overlay.warnings.clone();
     if resolved_modules.iter().any(|m| m == "perf-experimental") {
         warnings.push(
             "perf-experimental: window reload required (Developer: Reload Window) for editor.textMateWebAssembly and editor.experimentalGpuAcceleration to take effect".to_string(),
