@@ -112,6 +112,9 @@
       "[properties]": {
         "editor.tabSize": 2,
         "editor.insertSpaces": true
+      },
+      "[diff]": {
+        "files.trimTrailingWhitespace": false
       }
     },
     // Core profile/user ergonomics (disjoint from the 15 symmetric UX keys in modules/ux/).
@@ -238,7 +241,7 @@
       "editor.suggest.localityBonus": true,
       "editor.suggest.shareSuggestSelections": true,
       "editor.stickyTabStops": true,
-      "editor.accessibilitySupport": "off",
+      "editor.accessibilitySupport": "auto",
 
       "debug.inlineValues": "on",
       "search.smartCase": true,

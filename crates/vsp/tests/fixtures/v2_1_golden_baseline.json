@@ -7,6 +7,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -151,7 +154,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -497,6 +500,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -625,7 +631,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -968,6 +974,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[dockerfile]": {
           "editor.insertSpaces": true,
           "editor.tabSize": 2
@@ -1129,7 +1138,7 @@
         "docker.languageserver.formatter.ignoreMultilineInstructions": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -1546,6 +1555,9 @@
           "editor.defaultFormatter": "esbenp.prettier-vscode",
           "editor.formatOnSave": true
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -1725,7 +1737,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -2160,6 +2172,9 @@
           ],
           "editor.tabSize": 4
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -2335,7 +2350,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -2735,6 +2750,9 @@
           ],
           "editor.tabSize": 4
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -2894,7 +2912,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -3256,6 +3274,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -3400,7 +3421,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -3746,6 +3767,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -3840,7 +3864,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -4166,6 +4190,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -4316,7 +4343,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -4679,6 +4706,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -4844,7 +4874,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -5315,6 +5345,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -5471,7 +5504,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -5937,6 +5970,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -6103,7 +6139,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -6589,6 +6625,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -6760,7 +6799,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -7145,6 +7184,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -7308,7 +7350,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
@@ -7729,6 +7771,9 @@
           "editor.insertSpaces": true,
           "editor.tabSize": 2
         },
+        "[diff]": {
+          "files.trimTrailingWhitespace": false
+        },
         "[fish]": {
           "editor.defaultFormatter": "bmalehorn.vscode-fish",
           "editor.formatOnSave": true,
@@ -7873,7 +7918,7 @@
         "diffEditor.useInlineViewWhenSpaceIsLimited": true,
         "editor.acceptSuggestionOnCommitCharacter": true,
         "editor.acceptSuggestionOnEnter": "smart",
-        "editor.accessibilitySupport": "off",
+        "editor.accessibilitySupport": "auto",
         "editor.bracketPairColorization.enabled": true,
         "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
         "editor.codeLens": true,
