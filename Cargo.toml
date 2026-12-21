@@ -9,9 +9,56 @@ resolver = "2"
 [workspace.package]
 version = "3.0.0"
 edition = "2021"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/trumpyla/artagon-vscode-profiles"
 description = "Unified CLI and deterministic profile compiler for Artagon VS Code profiles"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive", "string"] }
+clap_complete = "4"
+envconfig = "0.11"
+fs4 = "0.13"
+garde = { version = "0.23", default-features = false, features = ["derive"] }
+jsonc-parser = { version = "0.26", features = ["serde", "cst"] }
+nutype = { version = "0.8", features = ["serde"] }
+rustix = { version = "1", features = ["process"] }
+schemars = { version = "1", features = ["derive", "semver1"] }
+secrecy = "0.10"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+serde_with = { version = "3", default-features = false, features = ["std", "macros", "schemars_1"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", default-features = false, features = ["std", "parsing", "formatting"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "json"] }
+url = "2"
+which = "7"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+ambiguous_glob_reexports = "deny"
+hidden_glob_reexports = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "warn"
+
+# Fast edit-build-test loop: line tables only for workspace code, and optimized
+# debug-free dependencies (cached once by kache / CI rust-cache). Inherited by
+# `[profile.test]`; keeps Cargo's platform-native `split-debuginfo` default
+# (`unpacked` on macOS).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
 
 [profile.release]
 lto = "thin"
@@ -19,3 +66,9 @@ codegen-units = 1
 strip = "symbols"
 # Keep default `panic = "unwind"` because `crates/vsp/src/vsix.rs` relies on
 # scoped worker thread panic isolation without aborting the process.
+
+# Release optimizations with line-table symbols for profilers (`samply`, `perf`, Instruments).
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"

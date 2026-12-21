@@ -1,0 +1,16 @@
+# Repository Cargo settings.
+#
+# Build caching (`kache`) is a per-machine setting: `kache init` configures
+# `rustc-wrapper = "kache"` in your user Cargo config (`~/.cargo/config.toml`),
+# not in this committed file, so CI and machines without `kache` build cleanly.
+# Do not set `CARGO_INCREMENTAL=0` or warning-denying `RUSTFLAGS` here: kache 2.x
+# uses adaptive incremental compilation and keys cache entries on `RUSTFLAGS`.
+# See CONTRIBUTING.md for setup and cache diagnostics.
+
+[alias]
+xcheck = "check --workspace --all-targets --all-features"
+xclippy = "clippy --workspace --all-targets --all-features -- -D warnings"
+xtest = "test --workspace --all-features"
+xnextest = "nextest run --workspace --all-features"
+xdoc = "doc --workspace --all-features --no-deps"
+xvalidate = "run --quiet --bin vsp -- --catalog . dev validate"
