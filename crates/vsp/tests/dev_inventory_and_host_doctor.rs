@@ -1,7 +1,7 @@
 //! Integration and contract tests for `vsp dev inventory` (Tasks 1.3–1.5, 1.8) and
 //! `vsp doctor` host version-skew & OS-support checks (Tasks 1.6–1.7).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,10 +19,9 @@ use vsp::exit_codes::ExitCode;
 use vsp::policy::{audit_settings_inventory, validate_repository};
 use vsp::schema_loader::{
     embedded_snapshot_files, load_embedded, load_from_dir, load_from_snapshot,
-    parse_settings_inventory_bytes, InventoryExtensionRecord, SettingsInventoryManifest,
+    parse_settings_inventory_bytes, SettingsInventoryManifest, UncoveredExtensionRecord,
     SETTINGS_INVENTORY_REL_PATH, SETTINGS_INVENTORY_SCHEMA_VERSION,
 };
-use vsp::types::Sha256Hex;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -529,15 +528,35 @@ fn dev_validate_unknown_pack_key_warns_when_incomplete_and_fails_when_complete()
     );
     fs::write(&rust_pack_path, mutated_rust).expect("write mutated rust pack");
 
-    let mut catalog = load_from_dir(tmp.path()).expect("load temp catalog");
+    let catalog = load_from_dir(tmp.path()).expect("load temp catalog");
     let inv = catalog
         .settings_inventory
         .clone()
         .expect("settings inventory loaded");
 
-    // 1. Incomplete coverage (default repo has 1 unlocked Tier 3 uncovered extension):
+    // 1. Incomplete coverage (simulate 1 uncovered pack extension in memory):
     //    unknown pack key produces a warning, not a failure.
-    let incomplete_audit = audit_settings_inventory(&catalog, &inv);
+    let mut incomplete_inv = inv.clone();
+    assert!(
+        incomplete_inv
+            .extensions
+            .remove("k--kato.intellij-idea-keybindings")
+            .is_some(),
+        "shipped inventory covers k--kato.intellij-idea-keybindings"
+    );
+    incomplete_inv.uncovered_extensions.insert(
+        "k--kato.intellij-idea-keybindings".to_string(),
+        UncoveredExtensionRecord {
+            locked_version: None,
+            reason: "unlocked_tier3_not_cached".to_string(),
+            tier: 3,
+        },
+    );
+    incomplete_inv
+        .seal_content_sha256()
+        .expect("reseal incomplete digest");
+
+    let incomplete_audit = audit_settings_inventory(&catalog, &incomplete_inv);
     assert!(!incomplete_audit.pack_coverage_complete);
     assert!(
         incomplete_audit.violations.is_empty(),
@@ -552,40 +571,19 @@ fn dev_validate_unknown_pack_key_warns_when_incomplete_and_fails_when_complete()
         incomplete_audit.warnings
     );
 
-    // 2. Complete coverage: cover every remaining pack extension in memory, reseal digest,
-    //    and confirm the exact same unknown key becomes a hard validation failure.
-    let mut complete_inv = inv;
-    let pack_ext_ids: BTreeSet<String> = catalog
-        .modules
-        .values()
-        .flat_map(|m| {
-            m.manifest
-                .extensions
-                .workspace
-                .iter()
-                .chain(m.manifest.extensions.profile.iter())
-        })
-        .map(|id| id.to_ascii_lowercase())
-        .collect();
-    let stub_sha = Sha256Hex::try_new("a".repeat(64)).expect("valid sha256");
-    for ext_id in &pack_ext_ids {
-        if !complete_inv.extensions.contains_key(ext_id) {
-            complete_inv.uncovered_extensions.remove(ext_id);
-            complete_inv.extensions.insert(
-                ext_id.clone(),
-                InventoryExtensionRecord {
-                    keybinding_commands: Vec::new(),
-                    manifest_sha256: stub_sha.clone(),
-                    settings: BTreeMap::new(),
-                    source: "installed-extension".to_string(),
-                    tier: 3,
-                    version: "1.0.0".to_string(),
-                },
-            );
-        }
-    }
-    complete_inv.seal_content_sha256().expect("reseal digest");
-    catalog.settings_inventory = Some(complete_inv);
+    // 2. Complete coverage (default shipped inventory is 103/103 with 0 uncovered extensions):
+    //    the exact same unknown key becomes a hard validation failure.
+    assert!(
+        inv.uncovered_extensions.is_empty(),
+        "shipped inventory must have 0 uncovered extensions; got: {:?}",
+        inv.uncovered_extensions
+    );
+    let complete_audit = audit_settings_inventory(&catalog, &inv);
+    assert!(
+        complete_audit.pack_coverage_complete,
+        "shipped inventory must achieve complete pack coverage ({}/{})",
+        complete_audit.covered_pack_extensions, complete_audit.total_pack_extensions
+    );
 
     let full_report = validate_repository(&catalog);
     assert!(

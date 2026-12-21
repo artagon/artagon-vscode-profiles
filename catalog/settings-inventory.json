@@ -3,8 +3,8 @@
   "baselineVersion": "1.151.0",
   "baselineCommit": "b0a88f1ae0e77a6c2f8c67a67ff4f514ab307a97",
   "platform": "darwin-arm64",
-  "source": "vscode-app-bundle+locked-manifests",
-  "contentSha256": "cb99925c1aeb94d1c6721b436a44aa133f12c5679e9d698b952f7cebfe0dde5b",
+  "source": "vscode-app-bundle+locked-manifests+marketplace-manifest",
+  "contentSha256": "db1671eeaea6bdec5c00049f0dc6a169fe195148783c4ad783710a1c1feace1d",
   "builtinLanguages": [
     "bat",
     "bibtex",
@@ -16957,7 +16957,7 @@
           "type": "boolean"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 1,
       "version": "2.1.332"
     },
@@ -17086,7 +17086,7 @@
           "type": "string"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "2026.116.0"
     },
@@ -17346,7 +17346,7 @@
           "type": "boolean"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "2026.11.20920"
     },
@@ -17591,7 +17591,7 @@
           "type": "string"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "0.17.0"
     },
@@ -18134,7 +18134,7 @@
           "type": "string"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 1,
       "version": "0.63.1"
     },
@@ -22290,7 +22290,7 @@
           "type": "boolean"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "2026.11.260409"
     },
@@ -24192,7 +24192,7 @@
           "type": "string"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 1,
       "version": "0.48.1"
     },
@@ -24833,7 +24833,7 @@
           "type": "number"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "0.183.2026112715"
     },
@@ -25099,7 +25099,7 @@
           "type": "number"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "1.19.261126067"
     },
@@ -25321,6 +25321,190 @@
       "source": "installed-extension",
       "tier": 2,
       "version": "4.5.1"
+    },
+    "k--kato.intellij-idea-keybindings": {
+      "keybindingCommands": [
+        "-editor.action.outdentLines",
+        "-editor.action.rename",
+        "-workbench.action.moveEditorToNextGroup",
+        "-workbench.action.moveEditorToPreviousGroup",
+        "acceptAlternativeSelectedSuggestion",
+        "acceptSelectedSuggestion",
+        "breadcrumbs.focusAndSelect",
+        "compareSelected",
+        "copyFilePath",
+        "cursorBottom",
+        "cursorTop",
+        "cursorUndo",
+        "cursorWordLeft",
+        "cursorWordLeftSelect",
+        "cursorWordPartRight",
+        "cursorWordPartRightSelect",
+        "cursorWordPartStartLeft",
+        "cursorWordPartStartLeftSelect",
+        "cursorWordRight",
+        "cursorWordRightSelect",
+        "dart.goToSuper",
+        "deleteWordLeft",
+        "deleteWordPartLeft",
+        "deleteWordPartRight",
+        "deleteWordRight",
+        "editor.action.addSelectionToNextFindMatch",
+        "editor.action.blockComment",
+        "editor.action.changeAll",
+        "editor.action.clipboardCutAction",
+        "editor.action.codeAction",
+        "editor.action.commentLine",
+        "editor.action.copyLinesDownAction",
+        "editor.action.deleteLines",
+        "editor.action.duplicateSelection",
+        "editor.action.fontZoomIn",
+        "editor.action.fontZoomOut",
+        "editor.action.formatDocument",
+        "editor.action.formatDocument.none",
+        "editor.action.formatSelection",
+        "editor.action.goToDeclaration",
+        "editor.action.goToImplementation",
+        "editor.action.goToTypeDefinition",
+        "editor.action.insertLineAfter",
+        "editor.action.insertLineBefore",
+        "editor.action.joinLines",
+        "editor.action.jumpToBracket",
+        "editor.action.marker.next",
+        "editor.action.marker.prev",
+        "editor.action.moveLinesDownAction",
+        "editor.action.moveLinesUpAction",
+        "editor.action.nextMatchFindAction",
+        "editor.action.organizeImports",
+        "editor.action.previewDeclaration",
+        "editor.action.previousMatchFindAction",
+        "editor.action.quickFix",
+        "editor.action.refactor",
+        "editor.action.referenceSearch.trigger",
+        "editor.action.rename",
+        "editor.action.selectHighlights",
+        "editor.action.showHover",
+        "editor.action.smartSelect.grow",
+        "editor.action.smartSelect.shrink",
+        "editor.action.sourceAction",
+        "editor.action.startFindReplaceAction",
+        "editor.action.toggleColumnSelection",
+        "editor.action.triggerParameterHints",
+        "editor.action.wordHighlight.next",
+        "editor.action.wordHighlight.prev",
+        "editor.debug.action.runToCursor",
+        "editor.debug.action.selectionToRepl",
+        "editor.debug.action.toggleBreakpoint",
+        "editor.fold",
+        "editor.foldAll",
+        "editor.foldRecursively",
+        "editor.toggleFold",
+        "editor.unfold",
+        "editor.unfoldAll",
+        "editor.unfoldRecursively",
+        "explorer.openAndPassFocus",
+        "filesExplorer.findInFolder",
+        "git.commitAll",
+        "git.openFile",
+        "git.pushTo",
+        "git.revertSelectedRanges",
+        "git.sync",
+        "go.test.previous",
+        "intellij.openInOppositeGroup",
+        "java.action.navigateToSuperImplementation",
+        "java.action.showTypeHierarchy",
+        "java.test.goToTest",
+        "lineBreakInsert",
+        "list.select",
+        "merge-conflict.next",
+        "merge-conflict.previous",
+        "notebook.cell.copyDown",
+        "notebook.cell.edit",
+        "notebook.cell.execute",
+        "notebook.cell.executeAndInsertBelow",
+        "notebook.cell.executeAndSelectBelow",
+        "notebook.cell.insertCodeCellAbove",
+        "notebook.cell.insertCodeCellBelow",
+        "notebook.cell.moveDown",
+        "notebook.cell.moveUp",
+        "notebook.cell.quitEdit",
+        "notebook.focusBottom",
+        "notebook.focusTop",
+        "notebook.format",
+        "notebook.formatCell",
+        "outline.focus",
+        "references-view.findReferences",
+        "references-view.showCallHierarchy",
+        "renameFile",
+        "runCommands",
+        "workbench.action.closeActiveEditor",
+        "workbench.action.compareEditor.focusOtherSide",
+        "workbench.action.compareEditor.nextChange",
+        "workbench.action.compareEditor.previousChange",
+        "workbench.action.debug.continue",
+        "workbench.action.debug.run",
+        "workbench.action.debug.stepInto",
+        "workbench.action.debug.stepOut",
+        "workbench.action.debug.stepOver",
+        "workbench.action.debug.stop",
+        "workbench.action.editor.nextChange",
+        "workbench.action.editor.previousChange",
+        "workbench.action.files.newUntitledFile",
+        "workbench.action.files.saveAll",
+        "workbench.action.findInFiles",
+        "workbench.action.focusNextGroup",
+        "workbench.action.focusPreviousGroup",
+        "workbench.action.gotoLine",
+        "workbench.action.gotoSymbol",
+        "workbench.action.navigateBack",
+        "workbench.action.navigateForward",
+        "workbench.action.navigateToLastEditLocation",
+        "workbench.action.nextEditor",
+        "workbench.action.openGlobalSettings",
+        "workbench.action.previousEditor",
+        "workbench.action.quickOpen",
+        "workbench.action.quickOpenNavigateNext",
+        "workbench.action.quickOpenNavigateNextInRecentFilesPicker",
+        "workbench.action.quickOpenNavigatePreviousInRecentFilesPicker",
+        "workbench.action.replaceInFiles",
+        "workbench.action.resetViewLocations",
+        "workbench.action.selectTheme",
+        "workbench.action.showAllSymbols",
+        "workbench.action.showCommands",
+        "workbench.action.showErrorsWarnings",
+        "workbench.action.tasks.build",
+        "workbench.action.tasks.configureTaskRunner",
+        "workbench.action.tasks.reRunTask",
+        "workbench.action.tasks.runTask",
+        "workbench.action.terminal.focus",
+        "workbench.action.terminal.focusNext",
+        "workbench.action.terminal.focusPrevious",
+        "workbench.action.terminal.toggleTerminal",
+        "workbench.action.toggleAuxiliaryBar",
+        "workbench.action.toggleFullScreen",
+        "workbench.action.toggleMaximizedPanel",
+        "workbench.action.togglePanel",
+        "workbench.action.toggleSidebarVisibility",
+        "workbench.actions.view.problems",
+        "workbench.debug.action.focusBreakpointsView",
+        "workbench.debug.action.toggleRepl",
+        "workbench.files.action.compareFileWith",
+        "workbench.view.debug",
+        "workbench.view.explorer",
+        "workbench.view.scm",
+        "workbench.view.search"
+      ],
+      "manifestSha256": "4a3cc3ed1fb8d6dbf57ae5d84996c5b9e25c0be9ecdb5d2e6e7e7721e339f83f",
+      "settings": {
+        "intellij-idea-keybindings.useCamelHumpsWords": {
+          "default": false,
+          "source": "extension:k--kato.intellij-idea-keybindings",
+          "type": "boolean"
+        }
+      },
+      "source": "installed-extension",
+      "tier": 3,
+      "version": "1.7.8"
     },
     "kherring.bats-test-runner": {
       "manifestSha256": "00eb22f937a3942f82ccbe403387cfb26833b15d7c5f24a764ea93d60e4bb0b5",
@@ -26332,7 +26516,7 @@
           "type": "boolean"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "2026.7.13291010"
     },
@@ -26634,7 +26818,7 @@
           "type": "string"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "2026.11.2026110601"
     },
@@ -26728,7 +26912,7 @@
           "type": "boolean"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "1.45.2026112601"
     },
@@ -27530,7 +27714,7 @@
           "type": "string"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "1.26.0"
     },
@@ -29188,7 +29372,7 @@
           "type": "boolean"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 1,
       "version": "26.51120.50957"
     },
@@ -30431,7 +30615,7 @@
           "type": "boolean"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "1.59.2026112708"
     },
@@ -30969,7 +31153,7 @@
           "type": "object"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 1,
       "version": "0.29.2026112708"
     },
@@ -31155,7 +31339,7 @@
           "type": "string"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 1,
       "version": "2.1.2026112008"
     },
@@ -32440,7 +32624,7 @@
           "type": "string"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "0.4.3134"
     },
@@ -36262,7 +36446,7 @@
           "type": "boolean"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "2.5.2026112600"
     },
@@ -36549,7 +36733,7 @@
           "type": "boolean"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "0.60.2026110205"
     },
@@ -36615,7 +36799,7 @@
           "type": "boolean"
         }
       },
-      "source": "installed-extension",
+      "source": "marketplace-manifest",
       "tier": 2,
       "version": "0.27.2026092100"
     },
@@ -37396,10 +37580,5 @@
       "version": "1.2.0"
     }
   },
-  "uncoveredExtensions": {
-    "k--kato.intellij-idea-keybindings": {
-      "reason": "unlocked_tier3_not_cached",
-      "tier": 3
-    }
-  }
+  "uncoveredExtensions": {}
 }
