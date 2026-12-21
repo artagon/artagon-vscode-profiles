@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 const REQUIRED_FILES: &[&str] = &[
     "catalog/extensions.jsonc",
     "catalog/policy.jsonc",
+    "catalog/settings-inventory.json",
     "presets.jsonc",
     "vsp.lock.json",
 ];

@@ -26,7 +26,7 @@
 //! - [`sync`]: Unified mutating `vsp sync` engine for profiles, workspaces, Default user settings, bundle imports, and emergency sweeps.
 //! - [`open`]: Single-window `--user-data-dir`-aware `vsp open` (alias `use`) launcher with `--sync` convergence.
 //! - [`doctor`]: Read-only environment, catalog, Default-profile security, provenance, user-config, and live VS Code auditor.
-//! - [`dev_ops`]: Maintainer workflows (`dev pins`, `dev compat`, `dev docs`, `dev golden`, `dev hooks`).
+//! - [`dev_ops`]: Maintainer workflows (`dev pins`, `dev compat`, `dev docs`, `dev golden`, `dev inventory`, `dev hooks`).
 //! - [`user_config`]: Personal `${XDG_CONFIG_HOME:-~/.config}/vsp/config.jsonc` loader (defaults, custom profiles, exact-ID extra extensions) and `vsp init` starter writer.
 //! - [`self_ops`]: `vsp self {path, install, uninstall, update}` symbolic-link installer and offline upgrade guidance.
 //! - [`compat_vspcli`]: Legacy `vspcli` command-line translation with legacy exit codes.

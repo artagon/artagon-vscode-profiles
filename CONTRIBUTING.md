@@ -12,6 +12,7 @@ Edit the canonical v3 source definitions below. Legacy `modules/`, `profiles/`, 
 | Profile recipe, legacy alias, or display preset | `presets.jsonc` |
 | Extension lifecycle status, catalog defaults, or publisher policy | `catalog/extensions.jsonc` |
 | Setting scopes, forbidden keys, or autonomy policy | `catalog/policy.jsonc` |
+| Primary-source VS Code and extension settings inventory | `catalog/settings-inventory.json` |
 | VSIX verification metadata | `vsp.lock.json` |
 | CLI, resolver, planner, or synchronization behavior | `crates/vsp/` |
 
@@ -30,11 +31,12 @@ cargo build --locked --release --bin vsp
 ./target/release/vsp --catalog . dev dist --out ./dist
 ./target/release/vsp --catalog . dev docs --check
 ./target/release/vsp --catalog . dev golden --check
+./target/release/vsp --catalog . dev inventory --check
 bash scripts/lib/apply-rust-policy.sh --check
 ruby -c Formula/vsp.rb
 ```
 
-The `vsp --catalog . dev validate` command checks the canonical catalog, packs, dependency graph, scope rules, and extension policy. The `vsp --catalog . dev docs --check` command verifies both the `README.md` matrix block and the `docs/rust.md` §12 policy blocks. The `vsp --catalog . dev golden --check` command verifies that all 15 canonical presets, 22 legacy aliases, and both aggregate `SHA256SUMS` digests match `crates/vsp/tests/fixtures/v2_1_golden_sha256.json`, printing exact per-preset setting and extension key diffs whenever a digest moves. Use `vsp dev dist` to render release bundles. For changes to composition or export, compare two distribution runs in separate directories and review `SHA256SUMS`. Also run validation with the embedded catalog for changes to the snapshot or its loader.
+The `vsp --catalog . dev validate` command checks the canonical catalog, packs, dependency graph, scope rules, settings inventory currency, and extension policy. The `vsp --catalog . dev docs --check` command verifies both the `README.md` matrix block and the `docs/rust.md` §12 policy blocks. The `vsp --catalog . dev golden --check` command verifies that all 15 canonical presets, 22 legacy aliases, and both aggregate `SHA256SUMS` digests match `crates/vsp/tests/fixtures/v2_1_golden_sha256.json`, printing exact per-preset setting and extension key diffs whenever a digest moves. The `vsp --catalog . dev inventory --check` command verifies `catalog/settings-inventory.json` offline against its `contentSha256` digest, policy `vscodeVersion` baseline, `vsp.lock.json` extension versions, and pack setting declarations. Use `vsp dev dist` to render release bundles. For changes to composition or export, compare two distribution runs in separate directories and review `SHA256SUMS`. Also run validation with the embedded catalog for changes to the snapshot or its loader.
 
 For changes under `packs/rtk-terminal/scripts/`, run:
 
@@ -54,7 +56,8 @@ fish -n packs/rtk-terminal/scripts/rtk-init.fish
 
 1. Stage source and test changes. Leave `_merged/`, `exports/`, `dist/`, and `profiles/*/{extensions,settings}.json` outside the commit.
 2. If a pack or preset change moves golden digests, inspect the per-preset key diff with `./target/release/vsp --catalog . dev golden --check` (or `cargo run --quiet --bin vsp -- --catalog . dev golden --check`), regenerate `crates/vsp/tests/fixtures/v2_1_golden_sha256.json` and `crates/vsp/tests/fixtures/v2_1_golden_baseline.json` atomically with `./target/release/vsp --catalog . dev golden --write`, re-run `--check`, and list the moved presets in `CHANGELOG.md`.
-3. If `dev docs --check` reports drift, regenerate the marked sections with `./target/release/vsp --catalog . dev docs --write` (or `cargo run --quiet --bin vsp -- --catalog . dev docs --write`) and re-run `--check`.
-4. Include relevant test results and any change to a CLI flag, generated bundle, or security policy in the pull request.
+3. If `catalog/policy.jsonc` (`vscodeVersion`) or any pinned version in `vsp.lock.json` changes, regenerate `catalog/settings-inventory.json` atomically from the baseline VS Code app bundle and locked extension manifests with `./target/release/vsp --catalog . dev inventory --write` (passing `--fetch-manifests` or `--extensions-dir <DIR>` when locked versions are not installed locally), re-run `./target/release/vsp --catalog . dev inventory --check`, and re-run `vsp dev validate` on both the on-disk (`--catalog .`) and embedded catalogs. Never hand-edit `catalog/settings-inventory.json`; both loaders reject tampered `contentSha256` digests offline.
+4. If `dev docs --check` reports drift, regenerate the marked sections with `./target/release/vsp --catalog . dev docs --write` (or `cargo run --quiet --bin vsp -- --catalog . dev docs --write`) and re-run `--check`.
+5. Include relevant test results and any change to a CLI flag, generated bundle, or security policy in the pull request.
 
 The optional `bash scripts/install-hooks.sh` command sets `core.hooksPath` to `scripts/git-hooks` when the setting is unset. The hook validates the repository and rejects staged generated profile artifacts.

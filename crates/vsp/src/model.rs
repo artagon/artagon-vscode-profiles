@@ -281,6 +281,10 @@ pub struct WorkspaceCatalog {
     /// Authoritative extension group display/install order from `catalog/extensions.jsonc`.
     /// Empty for the legacy repository layout, which falls back to [`GROUP_ORDER`].
     pub group_order: Vec<String>,
+    /// Verified primary-source VS Code + locked extension settings inventory parsed from
+    /// `catalog/settings-inventory.json` (`Some` when present in a v2.2 catalog; `None` for
+    /// legacy or minimal synthetic catalogs).
+    pub settings_inventory: Option<crate::schema_loader::SettingsInventoryManifest>,
 }
 
 /// Returns the lowercase publisher part of an extension ID (`publisher.name`).
