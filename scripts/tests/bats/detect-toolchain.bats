@@ -65,20 +65,26 @@ load test_helper
 
 @test "detect: both pom.xml + build.gradle without Spring prefers java-gradle (supersedes java-maven)" {
   ws="$(make_workspace dual-java pom.xml build.gradle)"
-  run --separate-stderr detect "${ws}"
+  run detect "${ws}"
   [[ "${status}" -eq 0 ]]
   [[ "${output}" = "java-gradle" ]]
-  [[ "${stderr}" == *"java-maven superseded by java-gradle"* ]]
+
+  run detect --explain "${ws}"
+  [[ "${status}" -eq 0 ]]
+  [[ "${output}" == *"java-maven"*"superseded by java-gradle"* ]]
 }
 
 @test "detect: both pom.xml + build.gradle WITH @SpringBootApplication layers 'java-gradle java-spring'" {
   ws="$(make_workspace dual-spring pom.xml build.gradle)"
   mkdir -p "${ws}/src/main/java/example"
   printf '@SpringBootApplication\npublic class App {}\n' > "${ws}/src/main/java/example/AppApplication.java"
-  run --separate-stderr detect "${ws}"
+  run detect "${ws}"
   [[ "${status}" -eq 0 ]]
   [[ "${output}" = "java-gradle java-spring" ]]
-  [[ "${stderr}" == *"java-maven superseded by java-gradle"* ]]
+
+  run detect --explain "${ws}"
+  [[ "${status}" -eq 0 ]]
+  [[ "${output}" == *"java-maven"*"superseded by java-gradle"* ]]
 }
 
 @test "detect: CMakeLists + .clangd emits 'cpp-clangd'; CMakeLists alone emits 'cpp-intellisense'" {
@@ -128,7 +134,7 @@ load test_helper
   [[ "${output}" = "rust astro" ]]
 }
 
-@test "detect: large match count (>1000 *Application.java files) never fails with SIGPIPE 141" {
+@test "detect: large match count (>300 *Application.java files) completes cleanly" {
   ws="$(make_workspace big-spring build.gradle)"
   mkdir -p "${ws}/src/main/java"
   i=1
@@ -154,7 +160,7 @@ load test_helper
   [[ "${output}" = "rust github-workflows" ]]
 }
 
-@test "detect: empty workspace exits 3; missing path exits 2; invalid/missing override exits 4" {
+@test "detect: empty workspace exits 3; missing path exits 2; unknown flags exit 4" {
   ws="$(make_workspace empty)"
   run detect "${ws}"
   [[ "${status}" -eq 3 ]]
@@ -170,17 +176,16 @@ load test_helper
   [[ "${status}" -eq 4 ]]
 }
 
-@test "detect: --toolchain override and --json output contract" {
+@test "detect: --json output contract and vspcli detect compatibility" {
   ws="$(make_workspace tauri Cargo.toml package.json astro.config.mjs)"
   run detect --json "${ws}"
   [[ "${status}" -eq 0 ]]
   [[ "$(printf '%s\n' "${output}" | jq -r '.toolchains | join(",")')" = "rust,astro" ]]
   [[ "$(printf '%s\n' "${output}" | jq -r '.signals.rust[0]')" = "Cargo.toml" ]]
 
-  run detect --json --toolchain rust "${ws}"
+  run vspcli detect --json "${ws}"
   [[ "${status}" -eq 0 ]]
-  [[ "$(printf '%s\n' "${output}" | jq -r '.override')" = "true" ]]
-  [[ "$(printf '%s\n' "${output}" | jq -r '.toolchains | join(",")')" = "rust" ]]
+  [[ "$(printf '%s\n' "${output}" | jq -r '.toolchains | join(",")')" = "rust,astro" ]]
 
   empty_ws="$(make_workspace empty2)"
   run --separate-stderr detect --json "${empty_ws}"

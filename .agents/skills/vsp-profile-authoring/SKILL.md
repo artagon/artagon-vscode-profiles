@@ -26,16 +26,15 @@ All canonical profile definitions live in JSONC sources and are compiled and ver
 | VSIX verification metadata | `vsp.lock.json` |
 | CLI, resolver, planner, or sync engine | `crates/vsp/` |
 
-### Legacy `modules/` and `profiles/` layout
+### Retired `modules/` and `profiles/` layout
 
-- Existing 15 canonical presets keep dual mirrors in `modules/` and `profiles/` for legacy BATS compatibility through `adopt-*`.
-- New opt-in packs (`rust-nextest`, `rust-deep-dive`, `perf-experimental`, `large-repo`) are Rust-only and MUST NOT add new `modules/` directories.
-- Never commit generated artifacts (`_merged/`, `exports/`, `dist/`, `profiles/*/{extensions,settings}.json`).
+- `packs/*.jsonc`, `presets.jsonc`, `catalog/`, and `vsp.lock.json` are the sole sources of truth; legacy `modules/` and `profiles/` mirrors have been retired and MUST NOT be recreated (CI and pre-commit reject tracked or staged files under `modules/` and `profiles/`).
+- Never commit generated artifacts (`_merged/`, `exports/`, `dist/`).
 
 ## Core repository invariants
 
 1. **Golden digest parity:**
-   - Embedded packs and legacy `modules/` mirrors for the 15 canonical presets and 22 aliases must compile to identical bytes.
+   - Embedded and on-disk `packs/` definitions for the 15 canonical presets and 22 aliases must compile to identical bytes matching `crates/vsp/tests/fixtures/v2_1_golden_sha256.json`.
    - Any pack edit must regenerate `crates/vsp/tests/fixtures/v2_1_golden_sha256.json` in the same commit:
      ```bash
      ./target/release/vsp --catalog . dev golden --check

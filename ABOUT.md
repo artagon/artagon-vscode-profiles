@@ -6,7 +6,7 @@
 
 ## Architecture
 
-Canonical v3 source definitions live in the paths below. Legacy `modules/`, `profiles/`, and `catalog/*.json` files remain in the repository strictly for legacy BATS compatibility suites.
+Canonical v3 source definitions live in the paths below. The legacy `modules/` and `profiles/` mirrors and standalone Bash compiler scripts have been retired.
 
 | Source | Role |
 | --- | --- |

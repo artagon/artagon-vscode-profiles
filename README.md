@@ -334,7 +334,7 @@ Both `sync` and `diff` require an explicit target selector. A missing selector e
 
 ## Migrating from v2
 
-The native binary enters compatibility mode when the basename of `argv[0]` is `vspcli` (or `vspcli.exe`, ignoring case), when `VSP_COMPAT_VSPCLI=1`, or when invoked as `vsp compat-vspcli …`. A source install can add the `vspcli` symlink with `vsp self install --with-vspcli`.
+The native binary enters compatibility mode when the basename of `argv[0]` is `vspcli` (or `vspcli.exe`, ignoring case), when `VSP_COMPAT_VSPCLI=1`, or when invoked as `vsp compat-vspcli …`. Both `scripts/vspcli` and `bin/vsp` are unconditional thin shims that delegate directly to the compiled Rust `vsp` binary (`VSP_BIN`, `target/{release,debug}/vsp`, or `vsp` on `PATH`); the legacy Bash compiler fallback (`VSP_USE_RUST_SHIM=0` / `VSP_FORCE_BASH=1`) has been retired. A source install can add the `vspcli` symlink with `vsp self install --with-vspcli`.
 
 In compatibility mode, `doctor`, `reconcile`, and `install-ext` map exits `5`, `6`, and `7` to `1`. All other exits pass through. Use the commands below to migrate, including replacing the retired `build` verb, which returns `4` in compatibility mode.
 
@@ -351,6 +351,6 @@ In compatibility mode, `doctor`, `reconcile`, and `install-ext` map exits `5`, `
 
 Move raw branch export downloads to the release profile archive. The archive materializes the 22 legacy bundle filenames. Both `ai-profile-crisp.code-profile` and `ai-profile-retina.code-profile` contain the Copilot-only bundle.
 
-The v3.0.0 workflow retires `scripts/.vspcli-completion.zsh` and `scripts/.vspcli-completion.fish` in favor of `vsp completions zsh` and `vsp completions fish`. It retires `scripts/setup-rust-toolchain.sh`, `scripts/setup-cpp-toolchain.sh`, and `profiles/rust/tasks.example.json` as setup entry points. Install language toolchains separately and use `vsp sync --workspace PATH` for workspace settings, extension recommendations, and Rust documentation tasks where applicable.
+The v3 workflow retires the legacy `modules/` and `profiles/` source mirrors, the standalone Bash compiler scripts (`scripts/compose-settings.sh`, `scripts/export-profiles.sh`, `scripts/detect-toolchain.sh`, `scripts/install-workspace.sh`, `scripts/install-extensions.sh`, `scripts/import-profile.sh`, `scripts/open-profiles.sh`, `scripts/migrate-catalog.sh`, `scripts/refresh-pins.sh`, `scripts/check-extension-compatibility.sh`, `scripts/setup-*-toolchain.sh`, and `scripts/lib/{compiler,module-resolver,compose-extensions}.sh`), and `scripts/.vspcli-completion.{zsh,fish}`. Passing `--catalog <dir>` pointing to a v2 `modules/`+`profiles/` checkout fails closed with exit `4` and directs callers to migrate to `packs/`, `presets.jsonc`, `catalog/`, and `vsp.lock.json`. Generate completions with `vsp completions {bash,zsh,fish}`, install language toolchains separately, and use `vsp sync --workspace PATH` for workspace settings, extension recommendations, and Rust documentation tasks where applicable.
 
 See [Contributing](CONTRIBUTING.md) for source paths and checks, [About](ABOUT.md) for architecture, and [Security](SECURITY.md) to report a vulnerability.

@@ -48,19 +48,21 @@ load test_helper
   [[ "${cov_cmd}" == "cargo llvm-cov --workspace --all-features --lcov --output-path target/lcov.info" ]]
 }
 
-@test "rust-docs: --rtk-in-workspace rewrites cargo doc and coverage tasks to rtk-prefixed commands" {
+@test "rust-docs: --rtk-in-workspace is rejected; profile sync installs RTK wrappers under XDG_CONFIG_HOME/vsp/rtk" {
   require_bin jq
   ws="$(make_workspace rust-rtk Cargo.toml)"
   run vspcli apply --target=workspace --rtk-in-workspace "${ws}"
-  [[ "${status}" -eq 0 ]]
-  [[ -f "${ws}/.vscode/tasks.json" ]]
+  [[ "${status}" -eq 4 ]]
+  [[ ! -d "${ws}/.vscode" ]]
 
-  doc_cmd="$(jq -r '.tasks[] | select(.label == "rust: doc") | .command' "${ws}/.vscode/tasks.json")"
-  [[ "${doc_cmd}" == "rtk cargo doc --workspace --all-features --no-deps" ]]
-  strict_cmd="$(jq -r '.tasks[] | select(.label == "rust: doc strict") | .command' "${ws}/.vscode/tasks.json")"
-  [[ "${strict_cmd}" == 'rtk env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps' ]]
-  cov_cmd="$(jq -r '.tasks[] | select(.label == "rust: coverage") | .command' "${ws}/.vscode/tasks.json")"
-  [[ "${cov_cmd}" == "rtk cargo llvm-cov --workspace --all-features --lcov --output-path target/lcov.info" ]]
+  # Profile sync with rtk-terminal installs shell wrappers under ${XDG_CONFIG_HOME}/vsp/rtk
+  # without mutating portable workspace tasks.
+  install_code_mock "${TEST_TMP}/bin"
+  run vsp_run sync -p rust-rtk --preset rust --with rtk-terminal --allow-unlocked
+  [[ "${status}" -eq 0 ]]
+  [[ -f "${XDG_CONFIG_HOME}/vsp/rtk/rtk-init.bash" ]]
+  [[ -f "${XDG_CONFIG_HOME}/vsp/rtk/rtk-init.zsh" ]]
+  [[ -f "${XDG_CONFIG_HOME}/vsp/rtk/rtk-init.fish" ]]
 }
 
 @test "rust-docs: non-rust workspace omits rust-analyzer keys and tasks.json" {

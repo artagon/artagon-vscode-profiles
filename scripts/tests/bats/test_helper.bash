@@ -7,11 +7,32 @@ SCRIPTS_DIR="${REPO_ROOT}/scripts"
 LIB_DIR="${SCRIPTS_DIR}/lib"
 export REPO_ROOT SCRIPTS_DIR LIB_DIR
 
-# Preserve real host Cargo/Rustup dirs before setup() isolates HOME.
+# Preserve real host Cargo/Rustup dirs and compiled VSP_BIN before setup() isolates HOME.
 REAL_CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}"
 REAL_RUSTUP_HOME="${RUSTUP_HOME:-${HOME}/.rustup}"
 REAL_ORIG_PATH="${PATH}"
 export REAL_CARGO_HOME REAL_RUSTUP_HOME REAL_ORIG_PATH
+
+# Resolve compiled Rust `vsp` binary once for the BATS session.
+_resolve_test_vsp_bin() {
+  local cand
+  for cand in "${VSP_BIN:-}" "${REPO_ROOT}/target/release/vsp" "${REPO_ROOT}/target/debug/vsp"; do
+    [[ -n "${cand}" ]] || continue
+    if [[ "${cand}" != */* ]]; then
+      cand="$(command -v -- "${cand}" 2>/dev/null || true)"
+    fi
+    if [[ -n "${cand}" && -x "${cand}" && ! -d "${cand}" ]]; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [[ -z "${TEST_VSP_BIN:-}" ]]; then
+  TEST_VSP_BIN="$(_resolve_test_vsp_bin || true)"
+fi
+export TEST_VSP_BIN
 
 # Hermetic offline isolation helper — call from custom setup() overrides too.
 setup_hermetic_env() {
@@ -21,16 +42,21 @@ setup_hermetic_env() {
   export CARGO_HOME="${REAL_CARGO_HOME}"
   export RUSTUP_HOME="${REAL_RUSTUP_HOME}"
 
+  if [[ -n "${TEST_VSP_BIN:-}" ]]; then
+    export VSP_BIN="${TEST_VSP_BIN}"
+  fi
+
   export HOME="${TEST_TMP}/home"
   export XDG_CONFIG_HOME="${TEST_TMP}/xdg-config"
   export XDG_STATE_HOME="${TEST_TMP}/xdg-state"
+  export XDG_CACHE_HOME="${TEST_TMP}/xdg-cache"
   export VSCODE_USER_DIR="${TEST_TMP}/vscode/User"
   export VSCODE_EXT_CACHE_DIR="${TEST_TMP}/ext-cache"
   export VSCODE_VSIX_CACHE_DIR="${TEST_TMP}/vsix-cache"
   export ARTAGON_VSCODE_TEST_RUNNING=0
   export VSCODE_EXTENSION_INSTALL_DELAY=0
 
-  mkdir -p "${HOME}" "${XDG_CONFIG_HOME}" "${XDG_STATE_HOME}" \
+  mkdir -p "${HOME}" "${XDG_CONFIG_HOME}" "${XDG_STATE_HOME}" "${XDG_CACHE_HOME}" \
     "${VSCODE_USER_DIR}/globalStorage" "${VSCODE_EXT_CACHE_DIR}" "${VSCODE_VSIX_CACHE_DIR}"
 
   # Empty pin manifest by default so offline tests never hit live Marketplace URLs.
@@ -49,7 +75,7 @@ STUB
   cat > "${OFFLINE_BIN}/code" <<'CODESTUB'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
-  printf '1.147.0\n0000000\narm64\n'
+  printf '1.151.0\n0000000\narm64\n'
   exit 0
 fi
 exit 0
@@ -61,8 +87,10 @@ CODESTUB
   unset ARTAGON_VSCODE_DEPRECATION_SEEN ARTAGON_VSCODE_DEPRECATION_ACK \
         ARTAGON_VSCODE_DEPRECATION_SUMMARY ARTAGON_VSCODE_DEPRECATION_COUNT \
         ARTAGON_VSCODE_TRUST_UNKNOWN_PUBLISHER ARTAGON_VSCODE_BYPASS_PINS \
-        ARTAGON_VSCODE_ALLOW_TEST_PIN_URL VSCODE_USER_DATA_DIR FAILING_EXTS \
-        VSPCLI_ROOT CODE_MOCK_STATE_DIR CODE_LOG
+        ARTAGON_VSCODE_ALLOW_TEST_PIN_URL ARTAGON_VSCODE_ALLOW_UNLOCKED \
+        ARTAGON_VSCODE_MARKETPLACE_API_URL VSCODE_USER_DATA_DIR FAILING_EXTS \
+        VSPCLI_ROOT VSP_COMPAT_VSPCLI VSP_FORCE_BASH VSP_USE_RUST_SHIM \
+        CODE_MOCK_STATE_DIR CODE_LOG
 }
 
 setup() {
@@ -73,10 +101,11 @@ teardown() {
   unset ARTAGON_VSCODE_DEPRECATION_SEEN ARTAGON_VSCODE_DEPRECATION_ACK \
         ARTAGON_VSCODE_DEPRECATION_SUMMARY ARTAGON_VSCODE_DEPRECATION_COUNT \
         ARTAGON_VSCODE_TRUST_UNKNOWN_PUBLISHER ARTAGON_VSCODE_BYPASS_PINS \
-        ARTAGON_VSCODE_ALLOW_TEST_PIN_URL ARTAGON_VSCODE_PINS_FILE \
+        ARTAGON_VSCODE_ALLOW_TEST_PIN_URL ARTAGON_VSCODE_ALLOW_UNLOCKED \
+        ARTAGON_VSCODE_MARKETPLACE_API_URL ARTAGON_VSCODE_PINS_FILE \
         FAILING_EXTS VSCODE_USER_DIR VSCODE_USER_DATA_DIR VSPCLI_ROOT \
-        VSCODE_VSIX_CACHE_DIR VSCODE_BATCH_INSTALL \
-        CODE_MOCK_STATE_DIR CODE_LOG
+        VSCODE_VSIX_CACHE_DIR VSCODE_BATCH_INSTALL VSP_COMPAT_VSPCLI \
+        VSP_FORCE_BASH VSP_USE_RUST_SHIM CODE_MOCK_STATE_DIR CODE_LOG
   export PATH="${REAL_ORIG_PATH}"
   if [[ -n "${TEST_TMP:-}" ]] && [[ "${TEST_TMP}" != "${BATS_TEST_TMPDIR:-}" ]]; then
     rm -rf "${TEST_TMP}"
@@ -85,8 +114,9 @@ teardown() {
 
 # install_code_mock <bin_dir>
 # Drops a stateful `code` mock into <bin_dir> and prepends it to PATH.
-# Supports: --user-data-dir, --profile, --list-extensions, --show-versions,
-#           --install-extension, --uninstall-extension, --new-window, --version.
+# Supports: --user-data-dir[=], --profile[=], --list-extensions, --show-versions,
+#           --install-extension[=] (batched), --uninstall-extension[=] (batched),
+#           --new-window, --version.
 install_code_mock() {
   local bin_dir="${1}"
   mkdir -p "${bin_dir}"
@@ -100,22 +130,24 @@ set -euo pipefail
 profile="default"
 user_data_dir=""
 action="open"
-ext=""
 install_exts=()
+uninstall_exts=()
 show_versions=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --version)             printf '1.147.0\n0000000\narm64\n'; exit 0 ;;
-    --user-data-dir)       user_data_dir="$2"; shift 2 ;;
-    --user-data-dir=*)     user_data_dir="${1#*=}"; shift ;;
-    --profile)             profile="$2"; shift 2 ;;
-    --profile=*)           profile="${1#*=}"; shift ;;
-    --list-extensions)     action="list"; shift ;;
-    --show-versions)       show_versions=1; shift ;;
-    --install-extension)   action="install"; install_exts+=("$2"); shift 2 ;;
-    --uninstall-extension) action="uninstall"; ext="$2"; shift 2 ;;
-    --new-window)          shift ;;
-    *)                     shift ;;
+    --version)                printf '1.151.0\n0000000\narm64\n'; exit 0 ;;
+    --user-data-dir)          user_data_dir="$2"; shift 2 ;;
+    --user-data-dir=*)        user_data_dir="${1#*=}"; shift ;;
+    --profile)                profile="$2"; shift 2 ;;
+    --profile=*)              profile="${1#*=}"; shift ;;
+    --list-extensions)        action="list"; shift ;;
+    --show-versions)          show_versions=1; shift ;;
+    --install-extension)      action="install"; install_exts+=("$2"); shift 2 ;;
+    --install-extension=*)    action="install"; install_exts+=("${1#*=}"); shift ;;
+    --uninstall-extension)    action="uninstall"; uninstall_exts+=("$2"); shift 2 ;;
+    --uninstall-extension=*)  action="uninstall"; uninstall_exts+=("${1#*=}"); shift ;;
+    --new-window)             shift ;;
+    *)                        shift ;;
   esac
 done
 
@@ -157,41 +189,44 @@ case "${action}" in
     for one_ext in "${install_exts[@]+"${install_exts[@]}"}"; do
       base="$(basename -- "${one_ext}")"
       ext_id="${base%.vsix}"
-      ext_id_lc="$(printf '%s' "${ext_id}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+      ext_id_no_ver="${ext_id%%@*}"
+      ext_id_lc="$(printf '%s' "${ext_id_no_ver}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
       matched_fail=0
       for f in ${fail_list}; do
         f_lc="$(printf '%s' "${f}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
         if [[ "${f_lc}" == "${ext_id_lc}" ]]; then
-          echo "action=install_failed profile=${profile}${udd_log} ext=${ext_id} target=${one_ext}" >> "${log_file}"
+          echo "action=install_failed profile=${profile}${udd_log} ext=${ext_id_no_ver} target=${one_ext}" >> "${log_file}"
           matched_fail=1
           had_fail=1
           break
         fi
       done
       if [[ "${matched_fail}" -eq 0 ]]; then
-        echo "action=install profile=${profile}${udd_log} ext=${ext_id} target=${one_ext}" >> "${log_file}"
+        echo "action=install profile=${profile}${udd_log} ext=${ext_id_no_ver} target=${one_ext}" >> "${log_file}"
         touch "${state_file}"
         if ! grep -iq "^${ext_id_lc}\(@\|$\)" "${state_file}" 2>/dev/null; then
-          printf '%s\n' "${ext_id}" >> "${state_file}"
+          printf '%s\n' "${ext_id_no_ver}" >> "${state_file}"
         fi
       fi
     done
     exit "${had_fail}"
     ;;
   uninstall)
-    ext_lc="$(printf '%s' "${ext}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-    echo "action=uninstall profile=${profile}${udd_log} ext=${ext}" >> "${log_file}"
-    if [[ -f "${state_file}" ]]; then
-      tmp="${state_file}.tmp.$$"
-      : > "${tmp}"
-      while IFS= read -r line; do
-        [[ -n "${line}" ]] || continue
-        lid="$(printf '%s' "${line%%@*}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-        [[ "${lid}" == "${ext_lc}" ]] && continue
-        printf '%s\n' "${line}" >> "${tmp}"
-      done < "${state_file}"
-      mv -f "${tmp}" "${state_file}"
-    fi
+    for one_uninst in "${uninstall_exts[@]+"${uninstall_exts[@]}"}"; do
+      ext_lc="$(printf '%s' "${one_uninst}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+      echo "action=uninstall profile=${profile}${udd_log} ext=${one_uninst}" >> "${log_file}"
+      if [[ -f "${state_file}" ]]; then
+        tmp="${state_file}.tmp.$$"
+        : > "${tmp}"
+        while IFS= read -r line; do
+          [[ -n "${line}" ]] || continue
+          lid="$(printf '%s' "${line%%@*}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+          [[ "${lid}" == "${ext_lc}" ]] && continue
+          printf '%s\n' "${line}" >> "${tmp}"
+        done < "${state_file}"
+        mv -f "${tmp}" "${state_file}"
+      fi
+    done
     exit 0
     ;;
   *)
@@ -260,8 +295,33 @@ make_bundle() {
     '{settings: $s, extensions: {enabled: $e}}' > "${out}"
 }
 
+vsp_run() {
+  if [[ -n "${VSP_BIN:-}" && -x "${VSP_BIN}" ]]; then
+    "${VSP_BIN}" "${@+"${@}"}"
+  else
+    "${REPO_ROOT}/bin/vsp" "${@+"${@}"}"
+  fi
+}
+
+# import_profile [opts...] <name> <bundle>
+# Translates positional bundle import into `vsp sync --from <bundle> -p <name> [opts...]`.
 import_profile() {
-  "${BASH}" "${SCRIPTS_DIR}/import-profile.sh" "${@+"${@}"}"
+  local flags=() pos=()
+  while [[ $# -gt 0 ]]; do
+    case "${1}" in
+      --no-ai|--allow-unsafe-settings|--force|--no-batch|--allow-unlocked|--dry-run)
+        flags+=("${1}"); shift ;;
+      --ux)
+        flags+=("${1}" "${2}"); shift 2 ;;
+      --ux=*)
+        flags+=("${1}"); shift ;;
+      *)
+        pos+=("${1}"); shift ;;
+    esac
+  done
+  local name="${pos[0]}"
+  local bundle="${pos[1]}"
+  vsp_run sync --from "${bundle}" -p "${name}" "${flags[@]+"${flags[@]}"}"
 }
 
 make_workspace() {
@@ -297,7 +357,7 @@ require_bin() {
 }
 
 detect() {
-  "${BASH}" "${SCRIPTS_DIR}/detect-toolchain.sh" "${@+"${@}"}"
+  vsp_run detect "${@+"${@}"}"
 }
 
 vspcli() {

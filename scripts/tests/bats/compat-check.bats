@@ -3,46 +3,76 @@
 bats_require_minimum_version 1.5.0
 load test_helper
 
-# Install a mock curl returning controlled VS Code Marketplace JSON responses.
-install_marketplace_curl_mock() {
-  local bin_dir="${1}"
-  local resp_file="${2}"
-  mkdir -p "${bin_dir}"
-  cat > "${bin_dir}/curl" <<MOCK
-#!/bin/sh
-out=""
-while [ \$# -gt 0 ]; do
-  case "\$1" in
-    -o) out="\$2"; shift 2 ;;
-    *)  shift ;;
-  esac
-done
-if [ -n "\${out}" ]; then
-  cp '${resp_file}' "\${out}"
-else
-  cat '${resp_file}'
-fi
-MOCK
-  chmod 0755 "${bin_dir}/curl"
-  export PATH="${bin_dir}:${PATH}"
+# Start a one-shot/multi-request local Ruby HTTP mock server serving a JSON file.
+# Sets MOCK_MP_URL and MOCK_MP_PID.
+start_mock_marketplace() {
+  local resp_file="${1}"
+  local port_file="${TEST_TMP}/mp-port.$$"
+  ruby -rsocket -e '
+    resp = File.read(ARGV[0])
+    port_file = ARGV[1]
+    srv = TCPServer.new("127.0.0.1", 0)
+    File.write(port_file, srv.addr[1].to_s)
+    loop do
+      sock = srv.accept
+      req = ""
+      while (line = sock.gets)
+        req << line
+        break if line == "\r\n" || line == "\n"
+      end
+      if req =~ /Content-Length:\s*(\d+)/i
+        sock.read($1.to_i)
+      end
+      body = resp
+      sock.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+      sock.close
+    end
+  ' "${resp_file}" "${port_file}" >/dev/null 2>&1 &
+  MOCK_MP_PID=$!
+  local i=0
+  while [[ ! -s "${port_file}" && "${i}" -lt 50 ]]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  local port
+  port="$(cat "${port_file}")"
+  MOCK_MP_URL="http://127.0.0.1:${port}"
 }
 
-@test "compat: --check-compat=off skips checker completely (no live curl, no stderr)" {
+stop_mock_marketplace() {
+  if [[ -n "${MOCK_MP_PID:-}" ]]; then
+    kill "${MOCK_MP_PID}" 2>/dev/null || true
+    wait "${MOCK_MP_PID}" 2>/dev/null || true
+    unset MOCK_MP_PID
+  fi
+}
+
+teardown() {
+  stop_mock_marketplace
+  unset ARTAGON_VSCODE_DEPRECATION_SEEN ARTAGON_VSCODE_DEPRECATION_ACK \
+        ARTAGON_VSCODE_DEPRECATION_SUMMARY ARTAGON_VSCODE_DEPRECATION_COUNT \
+        ARTAGON_VSCODE_TRUST_UNKNOWN_PUBLISHER ARTAGON_VSCODE_BYPASS_PINS \
+        ARTAGON_VSCODE_ALLOW_TEST_PIN_URL ARTAGON_VSCODE_ALLOW_UNLOCKED \
+        ARTAGON_VSCODE_MARKETPLACE_API_URL VSP_MARKETPLACE_API_URL ARTAGON_VSCODE_PINS_FILE \
+        FAILING_EXTS VSCODE_USER_DIR VSCODE_USER_DATA_DIR VSPCLI_ROOT \
+        VSCODE_VSIX_CACHE_DIR VSCODE_BATCH_INSTALL VSP_COMPAT_VSPCLI \
+        VSP_FORCE_BASH VSP_USE_RUST_SHIM CODE_MOCK_STATE_DIR CODE_LOG
+  export PATH="${REAL_ORIG_PATH}"
+  if [[ -n "${TEST_TMP:-}" ]] && [[ "${TEST_TMP}" != "${BATS_TEST_TMPDIR:-}" ]]; then
+    rm -rf "${TEST_TMP}"
+  fi
+}
+
+@test "compat: vspcli apply --check-compat=off succeeds offline and guides users to vsp dev compat" {
   ws="$(make_workspace rust Cargo.toml)"
   run --separate-stderr vspcli apply --target=workspace --check-compat=off "${ws}"
   [[ "${status}" -eq 0 ]]
-  [[ "${stderr}" != *"compat-check:"* ]]
+  [[ "${stderr}" == *"vsp dev compat"* ]]
   [[ -f "${ws}/.vscode/extensions.json" ]]
 }
 
-@test "compat: invalid --check-compat value exits 4" {
-  ws="$(make_workspace rust Cargo.toml)"
-  run vspcli apply --target=workspace --check-compat=zzz "${ws}"
-  [[ "${status}" -eq 4 ]]
-}
-
-@test "compat: stable-first selection, prerelease-only fallback, incompatible engine exit 1, and NOT_FOUND" {
-  install_code_mock "${TEST_TMP}/bin"
+@test "compat: vsp dev compat stable-first selection, prerelease-only fallback, incompatible engine exit 1, and NOT_FOUND" {
+  require_bin ruby
   resp="${TEST_TMP}/mp-resp.json"
   cat > "${resp}" <<'EOF'
 {
@@ -84,12 +114,13 @@ MOCK
   }]
 }
 EOF
-  install_marketplace_curl_mock "${TEST_TMP}/mp-bin" "${resp}"
+  start_mock_marketplace "${resp}"
 
-  # Case 1: stable-first (rust-analyzer picks 0.4.1 compatible) + prerelease-only fallback (astral-sh.ty) -> exit 0!
+  # Case 1: stable-first (rust-analyzer picks 0.4.1) + prerelease-only fallback (astral-sh.ty) -> exit 0!
   ext_ok="${TEST_TMP}/ok-exts.json"
   printf '[{"identifier":{"id":"rust-lang.rust-analyzer"}},{"identifier":{"id":"astral-sh.ty"}}]\n' > "${ext_ok}"
-  run "${BASH}" "${SCRIPTS_DIR}/check-extension-compatibility.sh" --extensions-file "${ext_ok}" --vscode-version 1.147.0 --marketplace-only --json
+  VSP_MARKETPLACE_API_URL="${MOCK_MP_URL}" \
+    run vsp_run dev compat --extensions-file "${ext_ok}" --vscode-version 1.151.0 --json
   [[ "${status}" -eq 0 ]]
   [[ "$(printf '%s\n' "${output}" | jq -r '.summary.incompatible')" -eq 0 ]]
   [[ "$(printf '%s\n' "${output}" | jq -r '.summary.not_found')" -eq 0 ]]
@@ -97,57 +128,26 @@ EOF
   [[ "$(printf '%s\n' "${output}" | jq -r '.extensions[] | select(.id == "rust-lang.rust-analyzer") | .prerelease')" == "false" ]]
   [[ "$(printf '%s\n' "${output}" | jq -r '.extensions[] | select(.id == "astral-sh.ty") | .prerelease')" == "true" ]]
 
-  # Case 2: incompatible engine (>=1.200.0 vs 1.147.0) + missing NOT_FOUND -> exit 1!
+  # Case 2: incompatible engine (>=1.200.0 vs 1.151.0) + missing NOT_FOUND -> exit 1!
   ext_bad="${TEST_TMP}/bad-exts.json"
   printf '[{"identifier":{"id":"future.too-new"}},{"identifier":{"id":"ghost.missing-ext"}}]\n' > "${ext_bad}"
-  run "${BASH}" "${SCRIPTS_DIR}/check-extension-compatibility.sh" --extensions-file "${ext_bad}" --vscode-version 1.147.0 --marketplace-only --json
+  VSP_MARKETPLACE_API_URL="${MOCK_MP_URL}" \
+    run vsp_run dev compat --extensions-file "${ext_bad}" --vscode-version 1.151.0 --json
   [[ "${status}" -eq 1 ]]
   [[ "$(printf '%s\n' "${output}" | jq -r '.summary.incompatible')" -eq 1 ]]
   [[ "$(printf '%s\n' "${output}" | jq -r '.summary.not_found')" -eq 1 ]]
 }
 
-@test "compat: --check-compat=block fails closed BEFORE creating .vscode/ or writing XDG/VS Code files" {
-  install_code_mock "${TEST_TMP}/bin"
-  # Mock returns empty results so workspace extensions report NOT_FOUND (exit 1).
-  resp="${TEST_TMP}/empty-mp.json"
-  printf '{"results":[{"extensions":[]}]}\n' > "${resp}"
-  install_marketplace_curl_mock "${TEST_TMP}/mp-bin" "${resp}"
-
-  ws="$(make_workspace rust-block Cargo.toml)"
-  run vspcli apply --target=workspace --check-compat=block --rtk-in-workspace --ux=crisp --ux-target=user "${ws}"
-  [[ "${status}" -eq 1 ]]
-  # Fail-closed before ANY mutation: no .vscode/, no XDG RTK install, no User settings.json!
-  [[ ! -d "${ws}/.vscode" ]]
-  [[ ! -d "${XDG_CONFIG_HOME}/artagon-vscode" ]]
-  [[ ! -f "${VSCODE_USER_DIR}/settings.json" ]]
-}
-
-@test "compat: --check-compat=block rejects missing checker script cleanly before writing .vscode/" {
-  ws="$(make_workspace rust-miss Cargo.toml)"
-  # Copy repo scripts WITHOUT check-extension-compatibility.sh to verify fail-closed when checker is absent.
-  fake_repo="${TEST_TMP}/fake-repo"
-  mkdir -p "${fake_repo}/scripts"
-  cp -R "${REPO_ROOT}/catalog" "${REPO_ROOT}/modules" "${REPO_ROOT}/profiles" "${fake_repo}/"
-  cp -R "${REPO_ROOT}/scripts/lib" "${fake_repo}/scripts/"
-  cp "${REPO_ROOT}/scripts/install-workspace.sh" "${REPO_ROOT}/scripts/detect-toolchain.sh" "${fake_repo}/scripts/"
-
-  run env VSPCLI_ROOT="${fake_repo}" "${BASH}" "${fake_repo}/scripts/install-workspace.sh" --target=workspace --check-compat=block "${ws}"
-  [[ "${status}" -eq 1 ]]
-  [[ "${output}" == *"checker script missing"* ]]
-  [[ ! -d "${ws}/.vscode" ]]
-}
-
-@test "compat: handles partial responses, mismatched/duplicate IDs, and fails closed against offline curl canary" {
-  install_code_mock "${TEST_TMP}/bin"
-  # 1. Offline canary: without a mock curl, calling check-extension-compatibility.sh hits the fail-closed stub (exit 2).
+@test "compat: handles partial responses, deduplicates mixed-case IDs, and fails closed (exit 7) when Marketplace is unreachable" {
+  require_bin ruby
   ext_canary="${TEST_TMP}/canary.json"
   printf '[{"identifier":{"id":"rust-lang.rust-analyzer"}}]\n' > "${ext_canary}"
-  run "${BASH}" "${SCRIPTS_DIR}/check-extension-compatibility.sh" --extensions-file "${ext_canary}" --vscode-version 1.147.0 --marketplace-only --json
-  [[ "${status}" -eq 2 ]]
 
-  # 2. Partial response + duplicate input IDs + mismatched ID in response:
-  # Input asks for rust-lang.rust-analyzer (duplicated twice) and missing.one;
-  # Response returns rust-lang.rust-analyzer + unrelated.extra (partial, missing.one absent).
+  # Unreachable Marketplace URL must fail closed with exit 7 (IncompleteObservation).
+  VSP_MARKETPLACE_API_URL="http://127.0.0.1:1" \
+    run vsp_run dev compat --extensions-file "${ext_canary}" --vscode-version 1.151.0 --json
+  [[ "${status}" -eq 7 ]]
+
   resp="${TEST_TMP}/partial-mp.json"
   cat > "${resp}" <<'EOF'
 {
@@ -167,106 +167,24 @@ EOF
   }]
 }
 EOF
-  install_marketplace_curl_mock "${TEST_TMP}/mp-partial" "${resp}"
+  start_mock_marketplace "${resp}"
+
   ext_dup="${TEST_TMP}/dup.json"
   printf '[{"identifier":{"id":"rust-lang.rust-analyzer"}},{"identifier":{"id":"RUST-LANG.RUST-ANALYZER"}},{"identifier":{"id":"missing.one"}}]\n' > "${ext_dup}"
-
-  run "${BASH}" "${SCRIPTS_DIR}/check-extension-compatibility.sh" --extensions-file "${ext_dup}" --vscode-version 1.147.0 --marketplace-only --json
+  VSP_MARKETPLACE_API_URL="${MOCK_MP_URL}" \
+    run vsp_run dev compat --extensions-file "${ext_dup}" --vscode-version 1.151.0 --json
   [[ "${status}" -eq 1 ]]
-  # Duplicate rust-lang.rust-analyzer deduplicated -> total=2, compatible=1, not_found=1!
   [[ "$(printf '%s\n' "${output}" | jq -r '.summary.total')" -eq 2 ]]
   [[ "$(printf '%s\n' "${output}" | jq -r '.summary.compatible')" -eq 1 ]]
   [[ "$(printf '%s\n' "${output}" | jq -r '.summary.not_found')" -eq 1 ]]
 }
 
-@test "compat: failed or malformed stable-history lookup exits 2 and blocks --check-compat=block before writes" {
-  install_code_mock "${TEST_TMP}/bin"
-  mp_bin="${TEST_TMP}/mp-stable-fail"
-  mkdir -p "${mp_bin}"
-  cat > "${mp_bin}/curl" <<'MOCK'
-#!/usr/bin/env bash
-set -euo pipefail
-out=""
-payload=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    -o) out="$2"; shift 2 ;;
-    -d) payload="$2"; shift 2 ;;
-    *)  shift ;;
-  esac
-done
-flags="$(printf '%s' "${payload}" | jq -r '.flags // 0')"
-if [[ "${flags}" == "17" ]]; then
-  case "${STABLE_LOOKUP_MODE:-fail}" in
-    fail)
-      echo "curl: (22) HTTP 503 Service Unavailable" >&2
-      exit 22
-      ;;
-    malformed)
-      printf '{truncated not-json\n' > "${out}"
-      exit 0
-      ;;
-    badshape)
-      printf '{"error":"rate_limited"}\n' > "${out}"
-      exit 0
-      ;;
-  esac
-fi
-# Initial flags=529 batch query returns prerelease-only metadata with a compatible engine
-# so failing the secondary flags=17 lookup would produce a false pass unless caught!
-printf '%s' "${payload}" | jq '{
-  results: [{
-    extensions: [
-      .filters[0].criteria[].value
-      | split(".") as $p
-      | {
-          publisher: { publisherName: $p[0] },
-          extensionName: $p[1],
-          versions: [{
-            version: "0.9.0-pre",
-            properties: [
-              { key: "Microsoft.VisualStudio.Code.PreRelease", value: "true" },
-              { key: "Microsoft.VisualStudio.Code.Engine", value: "^1.90.0" }
-            ]
-          }]
-        }
-    ]
-  }]
-}' > "${out}"
-MOCK
-  chmod 0755 "${mp_bin}/curl"
+@test "compat: malformed extensions file and unknown profile fail closed cleanly" {
+  bad_ext="${TEST_TMP}/broken-exts.json"
+  printf '[{"identifier":{"id":"rust-lang.rust-analyzer"}}] trailing\n' > "${bad_ext}"
+  run vsp_run dev compat --extensions-file "${bad_ext}" --vscode-version 1.151.0
+  [[ "${status}" -ne 0 ]]
 
-  ext_f="${TEST_TMP}/pre-ext.json"
-  printf '[{"identifier":{"id":"rust-lang.rust-analyzer"}}]\n' > "${ext_f}"
-
-  for mode in fail malformed badshape; do
-    PATH="${mp_bin}:${PATH}" STABLE_LOOKUP_MODE="${mode}" \
-      run --separate-stderr "${BASH}" "${SCRIPTS_DIR}/check-extension-compatibility.sh" \
-      --extensions-file "${ext_f}" --vscode-version 1.147.0 --marketplace-only --json
-    [[ "${status}" -eq 2 ]]
-    [[ "${stderr}" == *"verification unavailable"* ]]
-  done
-
-  # Verify --check-compat=block aborts BEFORE writing .vscode/ on both failed & malformed stable-history lookups.
-  ws_fail="$(make_workspace rust-stable-fail Cargo.toml)"
-  PATH="${mp_bin}:${PATH}" STABLE_LOOKUP_MODE="fail" \
-    run vspcli apply --target=workspace --check-compat=block "${ws_fail}"
-  [[ "${status}" -eq 1 ]]
-  [[ ! -d "${ws_fail}/.vscode" ]]
-
-  ws_bad="$(make_workspace rust-stable-bad Cargo.toml)"
-  PATH="${mp_bin}:${PATH}" STABLE_LOOKUP_MODE="malformed" \
-    run vspcli apply --target=workspace --check-compat=block "${ws_bad}"
-  [[ "${status}" -eq 1 ]]
-  [[ ! -d "${ws_bad}/.vscode" ]]
-}
-
-@test "compat: malformed profile extensions.json exits 2 instead of silently passing with 0 IDs" {
-  bad_repo="${TEST_TMP}/bad-compat-repo"
-  mkdir -p "${bad_repo}/profiles/broken"
-  printf '[{"identifier":{"id":"rust-lang.rust-analyzer"}}] trailing\n' > "${bad_repo}/profiles/broken/extensions.json"
-
-  run env VSPCLI_ROOT="${bad_repo}" "${BASH}" "${SCRIPTS_DIR}/check-extension-compatibility.sh" \
-    --vscode-version 1.147.0 --marketplace-only broken
+  run vsp_run dev compat --vscode-version 1.151.0 nonexistent-profile-xyz
   [[ "${status}" -eq 2 ]]
 }

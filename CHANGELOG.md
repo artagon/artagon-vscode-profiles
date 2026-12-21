@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Unconditional Rust shims (`scripts/vspcli`, `bin/vsp`):** Cut `scripts/vspcli` and `bin/vsp` over to unconditional thin Bash 3.2+ shims delegating to the compiled `vsp` binary (`VSP_BIN`, `target/{release,debug}/vsp`, or `vsp` on `PATH`) while preserving all 15 canonical presets, 22 legacy aliases, `--list`, and recursion guards; `VSP_FORCE_BASH=1` now fails closed with exit `4`.
+- **Single-source repository validation & test cutover:** Updated `scripts/validate-json.sh`, `scripts/tests/check-ux-symmetry.sh`, `scripts/generate-readme-matrix.sh`, `scripts/git-hooks/pre-commit`, Rust parity tests (`golden_parity`, `schema_parity`, `eval_core_engine`, `schema_strict_dtos`), BATS suites, and Ubuntu/macOS CI workflows to target `packs/`, `presets.jsonc`, `catalog/`, and `vsp.lock.json` exclusively while retaining `v2_1_golden_sha256.json` checksum parity.
+
+### Removed
+
+- **Legacy `modules/` and `profiles/` source mirrors:** Removed all 32 `modules/` directories and 15 `profiles/` directories (`git ls-files modules profiles` is enforced empty in CI and pre-commit). External `--catalog <dir>` checkouts containing only the retired v2 `modules/`+`profiles/` layout fail closed with exit `4` and migration guidance naming `packs/` and `presets.jsonc`.
+- **Retired Bash compiler scripts:** Removed `scripts/lib/{compiler,module-resolver,compose-extensions,catalog,extension-id,jsonc-merge,legacy-profile-name,vscode-storage,vsix-pin}.sh`, `scripts/{compose-settings,detect-toolchain,export-profiles,import-profile,install-extensions,install-workspace,migrate-catalog,open-profiles,refresh-pins,setup-java-toolchain,check-extension-compatibility}.sh`, and `scripts/tests/bats/module-resolver.bats` (full DAG coverage verified in `crates/vsp/tests/`).
+
 ## [3.2.0] - 2026-12-21
 
 ### Added

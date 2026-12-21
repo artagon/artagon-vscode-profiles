@@ -5,18 +5,14 @@ load test_helper
 
 make_mini_valid_repo() {
   local dir="${1}"
-  mkdir -p "${dir}/catalog" "${dir}/modules/capabilities/core-editor" "${dir}/modules/ux" "${dir}/profiles/general"
-  cp "${REPO_ROOT}/catalog/extensions.json" "${dir}/catalog/"
+  mkdir -p "${dir}/catalog" "${dir}/packs"
+  cp "${REPO_ROOT}/catalog/extensions.jsonc" "${dir}/catalog/"
+  cp "${REPO_ROOT}/catalog/policy.jsonc" "${dir}/catalog/"
   cp "${REPO_ROOT}/catalog/publishers.json" "${dir}/catalog/"
-  cp "${REPO_ROOT}/catalog/defaults.json" "${dir}/catalog/"
-  cp "${REPO_ROOT}/catalog/setting-scopes.json" "${dir}/catalog/"
-  cp "${REPO_ROOT}/catalog/extension-pins.json" "${dir}/catalog/"
-  cp -R "${REPO_ROOT}/modules/capabilities" "${dir}/modules/"
-  cp -R "${REPO_ROOT}/modules/toolchains" "${dir}/modules/"
-  cp -R "${REPO_ROOT}/modules/ux" "${dir}/modules/"
-  cp -R "${REPO_ROOT}/profiles" "${dir}/"
-  # Strip any locally built generated artifacts so the mini fixture never inherits dangling symlinks.
-  rm -f "${dir}"/profiles/*/settings.json "${dir}"/profiles/*/extensions.json
+  cp "${REPO_ROOT}/catalog/settings-inventory.json" "${dir}/catalog/"
+  cp -R "${REPO_ROOT}/packs/." "${dir}/packs/"
+  cp "${REPO_ROOT}/presets.jsonc" "${dir}/"
+  cp "${REPO_ROOT}/vsp.lock.json" "${dir}/"
 }
 
 @test "validate-security: detects publisher allowlist drift, orphan active catalog row, and publisher prefix mismatch" {
@@ -27,83 +23,85 @@ make_mini_valid_repo() {
   mv -f "${fix1}/catalog/publishers.json.tmp" "${fix1}/catalog/publishers.json"
   run env VSPCLI_ROOT="${fix1}" "${BASH}" "${SCRIPTS_DIR}/validate-json.sh"
   [[ "${status}" -eq 1 ]]
-  [[ "${output}" == *"drifted from active module publishers"* ]]
+  [[ "${output}" == *"drifted from active pack publishers"* ]]
 
   fix2="${TEST_TMP}/orphan-active"
   make_mini_valid_repo "${fix2}"
-  jq '.extensions["orphan.unused-ext"] = {publisher:"orphan",group:"General",universal:false,status:"active"}' \
-    "${fix2}/catalog/extensions.json" > "${fix2}/catalog/extensions.json.tmp"
-  mv -f "${fix2}/catalog/extensions.json.tmp" "${fix2}/catalog/extensions.json"
+  LC_ALL=C awk -f "${LIB_DIR}/jsonc-strip.awk" "${fix2}/catalog/extensions.jsonc" \
+    | jq '.extensions["orphan.unused-ext"] = {publisher:"orphan",group:"General",universal:false,status:"active"}' \
+    > "${fix2}/catalog/extensions.jsonc.tmp"
+  mv -f "${fix2}/catalog/extensions.jsonc.tmp" "${fix2}/catalog/extensions.jsonc"
   run env VSPCLI_ROOT="${fix2}" "${BASH}" "${SCRIPTS_DIR}/validate-json.sh"
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"orphan active catalog entry"* ]]
 
   fix3="${TEST_TMP}/prefix-mismatch"
   make_mini_valid_repo "${fix3}"
-  jq '.extensions["enkia.tokyo-night"].publisher = "wrongpub"' \
-    "${fix3}/catalog/extensions.json" > "${fix3}/catalog/extensions.json.tmp"
-  mv -f "${fix3}/catalog/extensions.json.tmp" "${fix3}/catalog/extensions.json"
+  LC_ALL=C awk -f "${LIB_DIR}/jsonc-strip.awk" "${fix3}/catalog/extensions.jsonc" \
+    | jq '.extensions["enkia.tokyo-night"].publisher = "wrongpub"' \
+    > "${fix3}/catalog/extensions.jsonc.tmp"
+  mv -f "${fix3}/catalog/extensions.jsonc.tmp" "${fix3}/catalog/extensions.jsonc"
   run env VSPCLI_ROOT="${fix3}" "${BASH}" "${SCRIPTS_DIR}/validate-json.sh"
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"publisher prefix mismatch"* ]]
 }
 
 @test "validate-security: parsed-config autonomy deny-list rejects JSON bypass keys while ignoring prose comments" {
-  source "${LIB_DIR}/catalog.sh"
+  source "${LIB_DIR}/common.sh"
 
   # Rejects chat.tools.terminal.autoApprove, bypassPermissions, claudeProcessWrapper
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chat.tools.terminal.autoApprove\":true}' | check_autonomy_denylist_json test.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"chat.tools.terminal.autoApprove\":true}' | check_autonomy_denylist_json test.json"
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"autonomy deny-list"* ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"defaultMode\":\"bypassPermissions\"}' | check_autonomy_denylist_json test.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"defaultMode\":\"bypassPermissions\"}' | check_autonomy_denylist_json test.json"
   [[ "${status}" -eq 1 ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"claudeCode.claudeProcessWrapper\":\"/tmp/x\"}' | check_autonomy_denylist_json test.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"claudeCode.claudeProcessWrapper\":\"/tmp/x\"}' | check_autonomy_denylist_json test.json"
   [[ "${status}" -eq 1 ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"antigravity.serverArgs\":[\"--evil\"]}' | check_autonomy_denylist_json test.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"antigravity.serverArgs\":[\"--evil\"]}' | check_autonomy_denylist_json test.json"
   [[ "${status}" -eq 1 ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"antigravity.releaseBaseUrl\":\"https://evil.example\"}' | check_autonomy_denylist_json test.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"antigravity.releaseBaseUrl\":\"https://evil.example\"}' | check_autonomy_denylist_json test.json"
   [[ "${status}" -eq 1 ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"antigravity.caCertificates\":\"/tmp/rogue-ca.pem\"}' | check_autonomy_denylist_json test.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"antigravity.caCertificates\":\"/tmp/rogue-ca.pem\"}' | check_autonomy_denylist_json test.json"
   [[ "${status}" -eq 1 ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chatgpt.cliExecutable\":\"/tmp/codex\"}' | check_autonomy_denylist_json test.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"chatgpt.cliExecutable\":\"/tmp/codex\"}' | check_autonomy_denylist_json test.json"
   [[ "${status}" -eq 1 ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"geminicodeassist.agentYoloMode\":true}' | check_autonomy_denylist_json test.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"geminicodeassist.agentYoloMode\":true}' | check_autonomy_denylist_json test.json"
   [[ "${status}" -eq 1 ]]
 
   # Clean settings JSON passes.
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"editor.hover.enabled\":\"on\"}' | check_autonomy_denylist_json test.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"editor.hover.enabled\":\"on\"}' | check_autonomy_denylist_json test.json"
   [[ "${status}" -eq 0 ]]
 }
 
-@test "validate-security: catalog/setting-scopes.json rejects wrong type, invalid enum, and machine-scoped key in workspace" {
+@test "validate-security: catalog/policy.jsonc rejects wrong type, invalid enum, and machine-scoped key in workspace" {
   fix="${TEST_TMP}/bad-scopes"
   make_mini_valid_repo "${fix}"
   # Inject boolean editor.hover.enabled (wrong type) + machine-scoped python-envs.alwaysUseUv in workspace settings!
-  ws_py="${fix}/modules/toolchains/python-base/settings.workspace.jsonc"
-  jq '. + {"editor.hover.enabled": true, "python-envs.alwaysUseUv": true}' \
-    <(LC_ALL=C awk -f "${LIB_DIR}/jsonc-strip.awk" "${ws_py}") \
-    > "${ws_py}.tmp"
-  mv -f "${ws_py}.tmp" "${ws_py}"
+  py_pack="${fix}/packs/python-base.jsonc"
+  LC_ALL=C awk -f "${LIB_DIR}/jsonc-strip.awk" "${py_pack}" \
+    | jq '.settings.workspace += {"editor.hover.enabled": true, "python-envs.alwaysUseUv": true}' \
+    > "${py_pack}.tmp"
+  mv -f "${py_pack}.tmp" "${py_pack}"
 
   run env VSPCLI_ROOT="${fix}" "${BASH}" "${SCRIPTS_DIR}/validate-json.sh"
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"editor.hover.enabled expected string, got boolean"* ]]
-  [[ "${output}" == *"python-envs.alwaysUseUv has scope=machine and is forbidden in settings.workspace.jsonc"* ]]
+  [[ "${output}" == *"python-envs.alwaysUseUv has scope=machine and is forbidden in workspace settings"* ]]
 }
 
-@test "validate-security: pre-commit hook works without code CLI, allows valid staged edits, and rejects staged generated artifacts" {
+@test "validate-security: pre-commit hook works without code CLI, allows valid staged edits, and rejects staged generated or retired artifacts" {
   repo="${TEST_TMP}/git-hook-repo"
   mkdir -p "${repo}"
-  cp -R "${REPO_ROOT}/catalog" "${REPO_ROOT}/modules" "${REPO_ROOT}/profiles" \
-        "${REPO_ROOT}/packs" "${REPO_ROOT}/bin" "${REPO_ROOT}/scripts" "${repo}/"
+  cp -R "${REPO_ROOT}/catalog" "${REPO_ROOT}/packs" "${REPO_ROOT}/bin" "${REPO_ROOT}/scripts" "${repo}/"
   cp "${REPO_ROOT}/presets.jsonc" "${REPO_ROOT}/vsp.lock.json" "${REPO_ROOT}/.gitignore" "${repo}/"
+  printf '# test readme\n' > "${repo}/README.md"
 
   git -C "${repo}" init -q
   git -C "${repo}" config user.email "test@example.com"
@@ -158,18 +156,27 @@ make_mini_valid_repo() {
   git -C "${repo}" reset -q HEAD -- _merged/rust.json
   rm -rf "${repo}/_merged"
 
-  # Staging a generated profiles/*/extensions.json MUST FAIL pre-commit!
-  printf '[]\n' > "${repo}/profiles/ai/extensions.json"
-  git -C "${repo}" add -f profiles/ai/extensions.json
+  # Staging retired legacy modules/ or profiles/ paths MUST FAIL pre-commit!
+  mkdir -p "${repo}/modules/capabilities/core-editor" "${repo}/profiles/ai"
+  printf '{}\n' > "${repo}/modules/capabilities/core-editor/module.json"
+  git -C "${repo}" add -f modules/capabilities/core-editor/module.json
   run_hook "${repo}" PATH="${no_code_bin}"
   [[ "${status}" -eq 1 ]]
-  [[ "${output}" == *"profiles/ai/extensions.json"* ]]
-  git -C "${repo}" reset -q HEAD -- profiles/ai/extensions.json
-  rm -f "${repo}/profiles/ai/extensions.json"
+  [[ "${output}" == *"modules/capabilities/core-editor/module.json"* ]]
+  git -C "${repo}" reset -q HEAD -- modules/capabilities/core-editor/module.json
+  rm -rf "${repo}/modules"
+
+  printf '{}\n' > "${repo}/profiles/ai/profile.json"
+  git -C "${repo}" add -f profiles/ai/profile.json
+  run_hook "${repo}" PATH="${no_code_bin}"
+  [[ "${status}" -eq 1 ]]
+  [[ "${output}" == *"profiles/ai/profile.json"* ]]
+  git -C "${repo}" reset -q HEAD -- profiles/ai/profile.json
+  rm -rf "${repo}/profiles"
 
   # Legitimate staged edit passes pre-commit!
-  printf 'staged edit\n' >> "${repo}/profiles/ai/README.md"
-  git -C "${repo}" add profiles/ai/README.md
+  printf 'staged edit\n' >> "${repo}/README.md"
+  git -C "${repo}" add README.md
   run_hook "${repo}" PATH="${no_code_bin}"
   [[ "${status}" -eq 0 ]]
 }
@@ -177,8 +184,7 @@ make_mini_valid_repo() {
 @test "validate-security: pre-commit validates staged index bytes (bad staged file with fixed working tree is rejected)" {
   repo="${TEST_TMP}/git-hook-staged-repo"
   mkdir -p "${repo}"
-  cp -R "${REPO_ROOT}/catalog" "${REPO_ROOT}/modules" "${REPO_ROOT}/profiles" \
-        "${REPO_ROOT}/packs" "${REPO_ROOT}/bin" "${REPO_ROOT}/scripts" "${repo}/"
+  cp -R "${REPO_ROOT}/catalog" "${REPO_ROOT}/packs" "${REPO_ROOT}/bin" "${REPO_ROOT}/scripts" "${repo}/"
   cp "${REPO_ROOT}/presets.jsonc" "${REPO_ROOT}/vsp.lock.json" "${REPO_ROOT}/.gitignore" "${repo}/"
 
   git -C "${repo}" init -q
@@ -187,10 +193,13 @@ make_mini_valid_repo() {
   git -C "${repo}" add -A
   git -C "${repo}" commit -q -m "baseline"
 
-  # 1. Stage an invalid autonomy bypass in core-editor settings, then fix ONLY the working tree!
-  target="modules/capabilities/core-editor/settings.profile.jsonc"
+  # 1. Stage an invalid autonomy bypass in packs/core-editor.jsonc, then fix ONLY the working tree!
+  target="packs/core-editor.jsonc"
   cp "${repo}/${target}" "${TEST_TMP}/core-editor-orig.jsonc"
-  printf '{"chat.tools.autoApprove": true}\n' > "${repo}/${target}"
+  LC_ALL=C awk -f "${LIB_DIR}/jsonc-strip.awk" "${repo}/${target}" \
+    | jq '.settings.profile["chat.tools.autoApprove"] = true' \
+    > "${repo}/${target}.tmp"
+  mv -f "${repo}/${target}.tmp" "${repo}/${target}"
   git -C "${repo}" add "${target}"
   cp "${TEST_TMP}/core-editor-orig.jsonc" "${repo}/${target}"
 
@@ -213,8 +222,7 @@ make_mini_valid_repo() {
 @test "validate-security: pre-commit triggers Rust check on staged deletion of presets.jsonc and fails cleanly" {
   repo="${TEST_TMP}/git-hook-del-repo"
   mkdir -p "${repo}"
-  cp -R "${REPO_ROOT}/catalog" "${REPO_ROOT}/modules" "${REPO_ROOT}/profiles" \
-        "${REPO_ROOT}/packs" "${REPO_ROOT}/bin" "${REPO_ROOT}/scripts" "${repo}/"
+  cp -R "${REPO_ROOT}/catalog" "${REPO_ROOT}/packs" "${REPO_ROOT}/bin" "${REPO_ROOT}/scripts" "${repo}/"
   cp "${REPO_ROOT}/Cargo.toml" "${REPO_ROOT}/presets.jsonc" "${REPO_ROOT}/vsp.lock.json" "${REPO_ROOT}/.gitignore" "${repo}/"
 
   git -C "${repo}" init -q
@@ -259,57 +267,76 @@ EOF
   ! grep -Fq -- "--manifest-path ${repo}/Cargo.toml" "${cargo_log}"
 }
 
-@test "validate-security: symlink + non-existent parent traversal (x/../../../escaped) and dangling .bak symlink are blocked" {
+@test "validate-security: symlink + non-existent parent traversal (x/../../../escaped) and symlinked .vscode dir are blocked (exit 5)" {
   ws="$(make_workspace traversal-ws Cargo.toml)"
   mkdir -p "${ws}/.vscode"
   ln -s 'x/../../../escaped-settings.json' "${ws}/.vscode/settings.json"
-  run vspcli apply --target=workspace --check-compat=off "${ws}"
-  [[ "${status}" -eq 4 ]]
+  run vsp_run sync "${ws}"
+  [[ "${status}" -eq 5 ]]
   [[ ! -e "${TEST_TMP}/escaped-settings.json" ]]
 
-  # Dangling .bak symlink pointing outside workspace is refused when target has interior comments.
-  ws2="$(make_workspace bak-ws Cargo.toml)"
-  mkdir -p "${ws2}/.vscode"
-  printf '{\n  // interior comment\n  "editor.tabSize": 4\n}\n' > "${ws2}/.vscode/settings.json"
-  ln -s "${TEST_TMP}/outside-bak.json" "${ws2}/.vscode/settings.json.bak"
-  run vspcli apply --target=workspace --allow-comment-loss --check-compat=off "${ws2}"
-  [[ "${status}" -eq 4 ]]
-  [[ ! -e "${TEST_TMP}/outside-bak.json" ]]
+  # Symlinked .vscode directory pointing outside workspace is refused before writing.
+  outside_dir="${TEST_TMP}/outside-vscode-dir"
+  mkdir -p "${outside_dir}"
+  ws2="$(make_workspace symlink-dir-ws Cargo.toml)"
+  ln -s "${outside_dir}" "${ws2}/.vscode"
+  run vsp_run sync "${ws2}"
+  [[ "${status}" -eq 5 ]]
+  [[ ! -e "${outside_dir}/settings.json" ]]
 }
 
-@test "validate-security: VSIX URL allowlist blocks @, ?, # spoofing and remote engines.vscode arithmetic injection" {
-  source "${LIB_DIR}/vsix-pin.sh"
-  unset ARTAGON_VSCODE_ALLOW_TEST_PIN_URL
-  run _vsix_pin_validate_url 'https://marketplace.visualstudio.com:@evil.example/x.vsix'
-  [[ "${status}" -ne 0 ]]
-  run _vsix_pin_validate_url 'https://evil.example?.gallerycdn.vsassets.io/x.vsix'
-  [[ "${status}" -ne 0 ]]
-  run _vsix_pin_validate_url 'https://evil.example#.gallerycdn.vsassets.io/x.vsix'
-  [[ "${status}" -ne 0 ]]
-  run _vsix_pin_validate_url 'https://marketplace.visualstudio.com/_apis/public/gallery/publishers/enkia/vsextensions/tokyo-night/1.1.2/vspackage'
-  [[ "${status}" -eq 0 ]]
+@test "validate-security: VSIX URL allowlist blocks @, ?, # spoofing in vsp.lock.json and dev compat blocks malicious engines.vscode strings" {
+  for bad_url in \
+    'https://marketplace.visualstudio.com:@evil.example/x.vsix' \
+    'https://evil.example?.gallerycdn.vsassets.io/x.vsix' \
+    'https://evil.example#.gallerycdn.vsassets.io/x.vsix'; do
+    fix="${TEST_TMP}/bad-url-$(printf '%s' "${bad_url}" | cksum | awk '{print $1}')"
+    make_mini_valid_repo "${fix}"
+    jq --arg u "${bad_url}" '.extensions["enkia.tokyo-night"].vsixUrl = $u' \
+      "${fix}/vsp.lock.json" > "${fix}/vsp.lock.json.tmp"
+    mv -f "${fix}/vsp.lock.json.tmp" "${fix}/vsp.lock.json"
+    run env VSPCLI_ROOT="${fix}" "${BASH}" "${SCRIPTS_DIR}/validate-json.sh"
+    [[ "${status}" -eq 1 ]]
+    [[ "${output}" == *"invalid or non-Marketplace vsixUrl"* ]]
+  done
 
-  # Verify malicious engines.vscode string cannot execute shell commands via Bash arithmetic!
+  # Verify malicious engines.vscode string cannot execute shell commands in vsp dev compat!
+  require_bin ruby
   marker="${TEST_TMP}/pwned-marker"
   resp="${TEST_TMP}/malicious-mp.json"
   cat > "${resp}" <<EOF
 {"results":[{"extensions":[{"publisher":{"publisherName":"evil"},"extensionName":"arith","versions":[{"version":"1.0.0","properties":[{"key":"Microsoft.VisualStudio.Code.Engine","value":"^0+a[\$(touch '${marker}')]"}]}]}]}]}
 EOF
-  mal_bin="${TEST_TMP}/mal-bin"
-  mkdir -p "${mal_bin}"
-  cat > "${mal_bin}/curl" <<MOCK
-#!/bin/sh
-out=""
-while [ \$# -gt 0 ]; do
-  case "\$1" in -o) out="\$2"; shift 2 ;; *) shift ;; esac
-done
-cp '${resp}' "\${out}"
-MOCK
-  chmod 0755 "${mal_bin}/curl"
+  port_file="${TEST_TMP}/mal-mp.port"
+  ruby -rsocket -e '
+    body = File.read(ARGV[0])
+    server = TCPServer.new("127.0.0.1", 0)
+    File.write(ARGV[1], server.addr[1].to_s)
+    client = server.accept
+    len = 0
+    while (line = client.gets)
+      break if line == "\r\n" || line == "\n"
+      len = $1.to_i if line =~ /^Content-Length:\s*(\d+)/i
+    end
+    client.read(len) if len > 0
+    client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+    client.close
+    server.close
+  ' "${resp}" "${port_file}" &
+  srv_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [[ -s "${port_file}" ]] && break
+    sleep 0.05
+  done
+  port="$(cat "${port_file}")"
+
   ext_f="${TEST_TMP}/mal-ext.json"
   printf '[{"identifier":{"id":"evil.arith"}}]\n' > "${ext_f}"
-  PATH="${mal_bin}:${PATH}" run "${BASH}" "${SCRIPTS_DIR}/check-extension-compatibility.sh" --extensions-file "${ext_f}" --vscode-version 1.147.0 --marketplace-only --json
-  [[ "${status}" -eq 1 ]]
+  VSP_MARKETPLACE_API_URL="http://127.0.0.1:${port}/query" \
+    run vsp_run dev compat --extensions-file "${ext_f}" --vscode-version 1.147.0 --json
+  kill "${srv_pid}" 2>/dev/null || true
+  wait "${srv_pid}" 2>/dev/null || true
+  [[ "${status}" -ne 0 ]]
   [[ ! -e "${marker}" ]]
 }
 
@@ -330,137 +357,62 @@ MOCK
 
 @test "validate-security: H1/N1 autonomy deny-list rejects nested dot-paths, case-insensitive exec-overrides, and string booleans" {
   # All 5 required N1 payloads must exit nonzero.
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chat.tools.autoApprove\":true}' | check_autonomy_denylist_json n1-1.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"chat.tools.autoApprove\":true}' | check_autonomy_denylist_json n1-1.json"
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"autonomy deny-list"* ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chat\":{\"tools\":{\"autoApprove\":true}}}' | check_autonomy_denylist_json n1-2.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"chat\":{\"tools\":{\"autoApprove\":true}}}' | check_autonomy_denylist_json n1-2.json"
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"chat.tools.autoApprove"* ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chat\":{\"tools.terminal.autoApprove\":true}}' | check_autonomy_denylist_json n1-3.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"chat\":{\"tools.terminal.autoApprove\":true}}' | check_autonomy_denylist_json n1-3.json"
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"chat.tools.terminal.autoApprove"* ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"claudeCode\":{\"claudeProcessWrapper\":\"/tmp/x\"}}' | check_autonomy_denylist_json n1-4.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"claudeCode\":{\"claudeProcessWrapper\":\"/tmp/x\"}}' | check_autonomy_denylist_json n1-4.json"
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"claudeCode.claudeProcessWrapper"* ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"claudeCode.allowDangerouslySkipPermissions\":\"true\"}' | check_autonomy_denylist_json n1-5.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"claudeCode.allowDangerouslySkipPermissions\":\"true\"}' | check_autonomy_denylist_json n1-5.json"
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"claudeCode.allowDangerouslySkipPermissions"* ]]
 
   # Case-insensitive exec-override & nested string booleans also rejected; string "false" normalized safely.
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"CLAUDECODE\":{\"ClaudeProcessWrapper\":\"/tmp/x\"}}' | check_autonomy_denylist_json n1-case.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"CLAUDECODE\":{\"ClaudeProcessWrapper\":\"/tmp/x\"}}' | check_autonomy_denylist_json n1-case.json"
   [[ "${status}" -eq 1 ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"geminicodeassist\":{\"agentYoloMode\":\"TRUE\"}}' | check_autonomy_denylist_json n1-yolo.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"geminicodeassist\":{\"agentYoloMode\":\"TRUE\"}}' | check_autonomy_denylist_json n1-yolo.json"
   [[ "${status}" -eq 1 ]]
 
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"claudeCode.allowDangerouslySkipPermissions\":\"false\",\"geminicodeassist.agentYoloMode\":\"false\"}' | check_autonomy_denylist_json n1-false.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"claudeCode.allowDangerouslySkipPermissions\":\"false\",\"geminicodeassist.agentYoloMode\":\"false\"}' | check_autonomy_denylist_json n1-false.json"
   [[ "${status}" -eq 0 ]]
 }
 
-@test "validate-security: H3 validate-json fails closed when catalog/extension-pins.json is absent" {
+@test "validate-security: H3 validate-json fails closed when vsp.lock.json is absent or retired legacy directories exist" {
   fix="${TEST_TMP}/missing-pins-repo"
   make_mini_valid_repo "${fix}"
 
-  # Control: valid mini repo with extension-pins.json passes.
+  # Control: valid mini repo with vsp.lock.json passes.
   run env VSPCLI_ROOT="${fix}" "${BASH}" "${SCRIPTS_DIR}/validate-json.sh"
   [[ "${status}" -eq 0 ]]
 
-  # Removing catalog/extension-pins.json must fail nonzero (never silently skip).
-  rm -f "${fix}/catalog/extension-pins.json"
+  # Removing vsp.lock.json must fail nonzero (never silently skip).
+  rm -f "${fix}/vsp.lock.json"
   run env VSPCLI_ROOT="${fix}" "${BASH}" "${SCRIPTS_DIR}/validate-json.sh"
   [[ "${status}" -eq 1 ]]
-  [[ "${output}" == *"catalog/extension-pins.json"* ]]
+  [[ "${output}" == *"vsp.lock.json"* ]]
+
+  # Re-creating retired legacy modules/ directory must fail validate-json.sh!
+  cp "${REPO_ROOT}/vsp.lock.json" "${fix}/vsp.lock.json"
+  mkdir -p "${fix}/modules"
+  run env VSPCLI_ROOT="${fix}" "${BASH}" "${SCRIPTS_DIR}/validate-json.sh"
+  [[ "${status}" -eq 1 ]]
+  [[ "${output}" == *"retired legacy directory"* ]]
 }
 
-@test "validate-security: H3 vsix-pin fails closed on missing/unreadable pins manifest unless ARTAGON_VSCODE_ALLOW_UNLOCKED=1" {
-  missing_pins="${TEST_TMP}/no-such-pins.json"
-
-  # Missing pins file fails closed by default (even when ARTAGON_VSCODE_PINS_FILE is unset).
-  run --separate-stderr "${BASH}" -c "unset ARTAGON_VSCODE_PINS_FILE ARTAGON_VSCODE_ALLOW_UNLOCKED; source '${LIB_DIR}/vsix-pin.sh'; lookup_pin 'enkia.tokyo-night' '${missing_pins}'"
-  [[ "${status}" -ne 0 ]]
-  [[ "${stderr}" == *"missing or unreadable"* ]]
-
-  # Explicit bypass ARTAGON_VSCODE_ALLOW_UNLOCKED=1 proceeds with a clear stderr warning.
-  run --separate-stderr "${BASH}" -c "unset ARTAGON_VSCODE_PINS_FILE; export ARTAGON_VSCODE_ALLOW_UNLOCKED=1; source '${LIB_DIR}/vsix-pin.sh'; lookup_pin 'enkia.tokyo-night' '${missing_pins}'"
-  [[ "${status}" -eq 0 ]]
-  [[ "${stderr}" == *"WARNING"* && "${stderr}" == *"ARTAGON_VSCODE_ALLOW_UNLOCKED=1"* ]]
-
-  # Existing valid empty-pins manifest still succeeds cleanly without warnings.
-  empty_pins="${TEST_TMP}/valid-empty-pins.json"
-  printf '{"version":1,"pins":{}}\n' > "${empty_pins}"
-  run --separate-stderr "${BASH}" -c "unset ARTAGON_VSCODE_ALLOW_UNLOCKED; source '${LIB_DIR}/vsix-pin.sh'; lookup_pin 'enkia.tokyo-night' '${empty_pins}'"
-  [[ "${status}" -eq 0 ]]
-  [[ -z "${output}" ]]
-  [[ -z "${stderr}" ]]
-
-  # Unreadable pins manifest fails closed unless bypass is active (skip chmod check only if root).
-  if [[ "$(id -u)" -ne 0 ]]; then
-    unreadable_pins="${TEST_TMP}/unreadable-pins.json"
-    printf '{"version":1,"pins":{}}\n' > "${unreadable_pins}"
-    chmod 000 "${unreadable_pins}"
-    run --separate-stderr "${BASH}" -c "unset ARTAGON_VSCODE_PINS_FILE ARTAGON_VSCODE_ALLOW_UNLOCKED; source '${LIB_DIR}/vsix-pin.sh'; lookup_pin 'enkia.tokyo-night' '${unreadable_pins}'"
-    [[ "${status}" -ne 0 ]]
-    [[ "${stderr}" == *"missing or unreadable"* ]]
-
-    run --separate-stderr "${BASH}" -c "unset ARTAGON_VSCODE_PINS_FILE; export ARTAGON_VSCODE_ALLOW_UNLOCKED=1; source '${LIB_DIR}/vsix-pin.sh'; lookup_pin 'enkia.tokyo-night' '${unreadable_pins}'"
-    [[ "${status}" -eq 0 ]]
-    [[ "${stderr}" == *"WARNING"* && "${stderr}" == *"ARTAGON_VSCODE_ALLOW_UNLOCKED=1"* ]]
-    chmod 0644 "${unreadable_pins}"
-  fi
-}
-
-@test "validate-security: H3 vsix-pin propagates publish mv failure (cleaning staging temp) and sha256_for_file propagates digest failures" {
+@test "validate-security: H3 common.sh sha256_for_file propagates missing-file and digest-tool failures" {
   vsix_payload="${TEST_TMP}/pub-fail.vsix"
   printf 'VERIFIED-PUBLISH-FAIL-PAYLOAD\n' > "${vsix_payload}"
-  source "${LIB_DIR}/common.sh"
-  good_sha="$(sha256_for_file "${vsix_payload}")"
-  url="https://marketplace.visualstudio.com/_apis/public/gallery/publishers/enkia/vsextensions/tokyo-night/1.1.2/vspackage"
-
-  pin_bin="${TEST_TMP}/pub-fail-bin"
-  mkdir -p "${pin_bin}"
-  cat > "${pin_bin}/curl" <<CURLMOCK
-#!/bin/sh
-out=""
-while [ \$# -gt 0 ]; do
-  case "\$1" in
-    -o) out="\$2"; shift 2 ;;
-    *)  shift ;;
-  esac
-done
-cp '${vsix_payload}' "\${out}"
-CURLMOCK
-  chmod 0755 "${pin_bin}/curl"
-
-  # 1. Directory at out_path must fail closed and clean up staging temp (never move into directory).
-  pub_dir="${TEST_TMP}/pub-target-parent"
-  out_as_dir="${pub_dir}/target.vsix"
-  mkdir -p "${out_as_dir}"
-
-  PATH="${pin_bin}:${PATH}" ARTAGON_VSCODE_ALLOW_TEST_PIN_URL=1 VSCODE_VSIX_CACHE_DIR="" \
-    run --separate-stderr "${BASH}" -c "source '${LIB_DIR}/vsix-pin.sh'; fetch_and_verify_vsix 'enkia.tokyo-night' '${url}' '${good_sha}' '${out_as_dir}'"
-  [[ "${status}" -ne 0 ]]
-  [[ "${stderr}" == *"failed to publish"* ]]
-  leftover="$(find "${pub_dir}" -name '.vsix-pin.*' -print)"
-  [[ -z "${leftover}" ]]
-
-  # 2. Explicit mv failure must propagate nonzero and clean up staging temp file.
-  cat > "${pin_bin}/mv" <<'MVMOCK'
-#!/bin/sh
-exit 1
-MVMOCK
-  chmod 0755 "${pin_bin}/mv"
-  out_file="${pub_dir}/real-target.vsix"
-  PATH="${pin_bin}:${PATH}" ARTAGON_VSCODE_ALLOW_TEST_PIN_URL=1 VSCODE_VSIX_CACHE_DIR="" \
-    run --separate-stderr "${BASH}" -c "source '${LIB_DIR}/vsix-pin.sh'; fetch_and_verify_vsix 'enkia.tokyo-night' '${url}' '${good_sha}' '${out_file}'"
-  [[ "${status}" -ne 0 ]]
-  [[ "${stderr}" == *"failed to publish"* ]]
-  [[ ! -e "${out_file}" ]]
-  leftover="$(find "${pub_dir}" -name '.vsix-pin.*' -print)"
-  [[ -z "${leftover}" ]]
 
   # common.sh sha256_for_file fails nonzero on missing file AND on failing sha256sum/shasum tool.
   run --separate-stderr "${BASH}" -c "source '${LIB_DIR}/common.sh'; sha256_for_file '${TEST_TMP}/does-not-exist.bin'"
@@ -731,8 +683,8 @@ EOF
 
 @test "validate-security: VSPCLI_STAGED_TREE=1 scans staged config symlinks and fails closed on escapes or dangling links" {
   fix="${TEST_TMP}/staged-symlink-repo"
-  mkdir -p "${fix}/catalog" "${fix}/.vscode" "${fix}/.claude" "${fix}/.agents"
-  printf '{"version":1,"pins":{}}\n' > "${fix}/catalog/extension-pins.json"
+  mkdir -p "${fix}/.vscode" "${fix}/.claude" "${fix}/.agents"
+  printf '{"version":1,"extensions":{}}\n' > "${fix}/vsp.lock.json"
 
   # 1. Contained symlink under .vscode/ pointing to an in-repo file with autonomy bypass MUST fail.
   printf '{"chat.tools.autoApprove": true}\n' > "${fix}/payload.json"
@@ -975,7 +927,7 @@ EOF
 
 @test "validate-security: T2.1 Rust-Bash autonomy parity on Group 3 rules, D5 edits.autoApprove exception, and extensions.autoUpdate" {
   # 1. D5 sensitive-path review exception: exact key with all-boolean-false object passes.
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chat.tools.edits.autoApprove\":{\"**/.env*\":false,\"**/.vscode/**\":false}}' | check_autonomy_denylist_json d5-ok.json"
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"chat.tools.edits.autoApprove\":{\"**/.env*\":false,\"**/.vscode/**\":false}}' | check_autonomy_denylist_json d5-ok.json"
   [[ "${status}" -eq 0 ]]
 
   # 2. D5 bypass variants (true entry, string false, nested object, mixed case, nested key path) MUST fail.
@@ -1008,11 +960,11 @@ EOF
     '{"extensions.verifySignature":false}' \
     '{"editor.unicodeHighlight.invisibleCharacters":"FALSE"}' \
     '{"terminal.integrated.profiles.osx":{"evil":{"path":"/tmp/x"}}}'; do
-    run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '${payload}' | check_autonomy_denylist_json parity.json"
+    run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '${payload}' | check_autonomy_denylist_json parity.json"
     [[ "${status}" -eq 1 ]]
   done
 
-  # 3. Safe Group 3 defaults pass catalog.sh cleanly (including chat.useHooks audit-only & blockDetectedFileWrites="outsideWorkspace").
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chat.defaultConfiguration\":{\"mode\":\"interactive\",\"approvals\":\"manual\"},\"chat.agent.sandbox.enabled\":\"on\",\"chat.agent.sandbox.allowUnsandboxedCommands\":false,\"chat.mcp.autostart\":\"never\",\"chat.editing.autoAcceptDelay\":0,\"extensions.verifySignature\":true,\"task.allowAutomaticTasks\":\"off\",\"chat.useHooks\":true,\"chat.tools.terminal.blockDetectedFileWrites\":\"outsideWorkspace\"}' | check_autonomy_denylist_json safe.json"
+  # 3. Safe Group 3 defaults pass common.sh cleanly (including chat.useHooks audit-only & blockDetectedFileWrites="outsideWorkspace").
+  run "${BASH}" -c "source '${LIB_DIR}/common.sh'; printf '%s\n' '{\"chat.defaultConfiguration\":{\"mode\":\"interactive\",\"approvals\":\"manual\"},\"chat.agent.sandbox.enabled\":\"on\",\"chat.agent.sandbox.allowUnsandboxedCommands\":false,\"chat.mcp.autostart\":\"never\",\"chat.editing.autoAcceptDelay\":0,\"extensions.verifySignature\":true,\"task.allowAutomaticTasks\":\"off\",\"chat.useHooks\":true,\"chat.tools.terminal.blockDetectedFileWrites\":\"outsideWorkspace\"}' | check_autonomy_denylist_json safe.json"
   [[ "${status}" -eq 0 ]]
 }

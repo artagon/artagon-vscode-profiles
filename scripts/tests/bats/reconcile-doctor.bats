@@ -9,20 +9,28 @@ setup() {
   install_code_mock "${TEST_TMP}/bin"
 }
 
+seed_registered_profiles() {
+  printf '{"userDataProfiles":[{"name":"rust","location":"aaaa1111"},{"name":"ai-copilot","location":"bbbb2222"},{"name":"ai","location":"cccc3333"}]}\n' \
+    > "${VSCODE_USER_DIR}/globalStorage/storage.json"
+  mkdir -p "${VSCODE_USER_DIR}/profiles/aaaa1111" "${VSCODE_USER_DIR}/profiles/bbbb2222" "${VSCODE_USER_DIR}/profiles/cccc3333"
+}
+
 @test "reconcile: --dry-run performs ZERO mutations including Step 0 compromised extensions" {
+  seed_registered_profiles
   data_root="${TEST_TMP}/vscode"
   seed_code_mock_exts "rust" "${data_root}" -- "JScearcy.rust-doc-viewer" "rust-lang.rust-analyzer"
 
   run vspcli reconcile --profile rust --dry-run
   [[ "${status}" -eq 0 ]]
-  [[ "${output}" == *"DRY-RUN"* ]]
-  [[ "${output}" == *"[STEP 0] uninstall compromised: jscearcy.rust-doc-viewer"* ]]
+  [[ "${output}" == *"vsp-plan/v1"* ]]
+  [[ "${output}" == *"jscearcy.rust-doc-viewer"* ]]
   # Verify code mock recorded ONLY --list-extensions, ZERO installs or uninstalls!
   ! grep -q 'action=uninstall' "${CODE_LOG}"
   ! grep -q 'action=install' "${CODE_LOG}"
 }
 
 @test "reconcile: Step 0 uninstalls compromised extension UNCONDITIONALLY FIRST even when Step 1 installs fail" {
+  seed_registered_profiles
   data_root="${TEST_TMP}/vscode"
   seed_code_mock_exts "rust" "${data_root}" -- "jscearcy.rust-doc-viewer" "github.copilot"
 
@@ -39,6 +47,7 @@ setup() {
 }
 
 @test "reconcile: --as ai-copilot --prune-unmanaged removes Antigravity + Claude + Codex + openai.codex-audio, but keeps codex-audio when openai.chatgpt stays desired" {
+  seed_registered_profiles
   data_root="${TEST_TMP}/vscode"
   # Seed ai-copilot with full AI suite + openai.codex-audio packMember + core extensions.
   seed_code_mock_exts "ai-copilot" "${data_root}" -- \
@@ -52,7 +61,7 @@ setup() {
     "mads-hartmann.bash-ide-vscode" "timonwong.shellcheck" "mkhl.shfmt" \
     "bmalehorn.vscode-fish" "jeff-hykin.better-shellscript-syntax" "kherring.bats-test-runner"
 
-  run vspcli reconcile --profile ai-copilot --as ai-copilot --prune-unmanaged
+  run vspcli reconcile --profile ai-copilot --as ai-copilot --prune-unmanaged --yes
   [[ "${status}" -eq 0 ]]
   grep -q 'action=uninstall.*ext=google.google-antigravity' "${CODE_LOG}"
   grep -q 'action=uninstall.*ext=anthropic.claude-code' "${CODE_LOG}"
@@ -72,7 +81,7 @@ setup() {
     "mads-hartmann.bash-ide-vscode" "timonwong.shellcheck" "mkhl.shfmt" \
     "bmalehorn.vscode-fish" "jeff-hykin.better-shellscript-syntax" "kherring.bats-test-runner"
 
-  run vspcli reconcile --profile ai --prune-unmanaged
+  run vspcli reconcile --profile ai --prune-unmanaged --yes
   [[ "${status}" -eq 0 ]]
   ! grep -q 'action=uninstall.*ext=openai.codex-audio' "${CODE_LOG}"
 }
@@ -117,7 +126,7 @@ setup() {
   [[ "${status}" -eq 1 ]]
 }
 
-@test "doctor: failing code --list-extensions exits 1 with audit-incomplete FAIL while still scanning remaining profiles" {
+@test "doctor: failing code --list-extensions exits 1 in vspcli (7 in vsp) with audit-incomplete FAIL while still scanning remaining profiles" {
   data_root="${TEST_TMP}/vscode"
   printf '{"userDataProfiles":[{"name":"broken-prof","location":"aaaa1111"},{"name":"other-prof","location":"bbbb2222"}]}\n' \
     > "${VSCODE_USER_DIR}/globalStorage/storage.json"
@@ -132,7 +141,7 @@ want_fail=0
 is_list=0
 prev=""
 for arg in "\$@"; do
-  if [[ "\${prev}" == "--profile" && "\${arg}" == "broken-prof" ]]; then
+  if [[ ( "\${prev}" == "--profile" && "\${arg}" == "broken-prof" ) || "\${arg}" == "--profile=broken-prof" ]]; then
     want_fail=1
   fi
   if [[ "\${arg}" == "--list-extensions" ]]; then
@@ -151,7 +160,7 @@ WRAP
 
   PATH="${fail_bin}:${PATH}" run vspcli doctor
   [[ "${status}" -eq 1 ]]
-  [[ "${output}" == *"FAIL: audit incomplete — failed to list extensions for profile 'broken-prof'"* ]]
+  [[ "${output}" == *"FAIL: audit incomplete"* && "${output}" == *"broken-prof"* ]]
   [[ "${output}" == *"profile database locked"* ]]
   [[ "${output}" == *"FAIL: SECURITY: compromised extension 'jscearcy.rust-doc-viewer' installed in profile 'other-prof'"* ]]
   grep -q 'action=list profile=default' "${CODE_LOG}"
@@ -179,7 +188,7 @@ WRAP
     > "${VSCODE_USER_DIR}/settings.json"
   run vspcli doctor
   [[ "${status}" -eq 0 ]]
-  [[ "${output}" == *"WARN: Default profile"*"extensions.autoUpdate=\"onlyEnabledExtensions\""* ]]
+  [[ "${output}" == *"WARN: Default profile"*"extensions.autoUpdate=onlyEnabledExtensions"* ]]
   run vspcli doctor --strict
   [[ "${status}" -eq 1 ]]
 
@@ -210,7 +219,8 @@ WRAP
   run vspcli doctor --strict
   [[ "${status}" -eq 1 ]]
 
-  # 6. Exact string "off" -> PASS and --strict exits 0.
+  # 6. Exact string "off" -> PASS and --strict exits 0 (unset pins override so doctor verifies real vsp.lock.json cleanly).
+  unset ARTAGON_VSCODE_PINS_FILE
   printf '{"telemetry.telemetryLevel":"off","security.workspace.trust.untrustedFiles":"prompt","extensions.autoUpdate":"off"}\n' \
     > "${VSCODE_USER_DIR}/settings.json"
   run vspcli doctor --strict
