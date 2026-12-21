@@ -109,26 +109,26 @@ Note (D4): Existing 15 presets keep `modules/` / `profiles/` mirrors through thi
 
 Note (D4): Keybindings management in packs is Rust-only (no new `modules/` directories).
 
-- [ ] 8.1 Add `keybindings.profile` to the pack schema with the language-scope rule for toolchain packs; verify schema tests and a validation failure for an unscoped Rust entry
-- [ ] 8.2 Produce the default-keybindings snapshot with the inventory and read `contributes.keybindings` from locked manifests; verify the snapshot contains the default binding for Go to Definition
-- [ ] 8.3 Implement the merge in sync with ownership recorded in the provenance state; verify tests for added entries, preserved user entries and comments, a dropped entry and a reformatted file
-- [ ] 8.4 Add keybinding changes and conflicts to `vsp diff` and dry-run output, with `--strict` failing on conflicts; verify a test per case
-- [ ] 8.5 Include managed keybindings in exported bundles; verify a bundle round-trips through `vsp sync --from` and run `vsp dev golden --write`
-- [ ] 8.6 Confirm each proposed command identifier and its lack of a default binding in the locked rust-analyzer manifest, then add the initial Rust set; verify validation fails when the pack binds a command the manifest already binds
-- [ ] 8.7 Document the pack syntax, ownership and conflict behaviour in `README.md` and add a changelog entry; verify the documented example syncs on a fixture profile
+- [x] 8.1 Add `keybindings.profile` to the pack schema with the language-scope rule for toolchain packs; verify schema tests and a validation failure for an unscoped Rust entry
+- [x] 8.2 Produce the default-keybindings snapshot with the inventory and read `contributes.keybindings` from locked manifests; verify the snapshot contains the default binding for Go to Definition
+- [x] 8.3 Implement the merge in sync with ownership recorded in the provenance state; verify tests for added entries, preserved user entries and comments, a dropped entry and a reformatted file
+- [x] 8.4 Add keybinding changes and conflicts to `vsp diff` and dry-run output, with `--strict` failing on conflicts; verify a test per case
+- [x] 8.5 Include managed keybindings in exported bundles; verify a bundle round-trips through `vsp sync --from` and run `vsp dev golden --write`
+- [x] 8.6 Confirm each proposed command identifier and its lack of a default binding in the locked rust-analyzer manifest, then add the initial Rust set; verify validation fails when the pack binds a command the manifest already binds
+- [x] 8.7 Document the pack syntax, ownership and conflict behaviour in `README.md` and add a changelog entry; verify the documented example syncs on a fixture profile
 
 ## 9. Extension-development and contributor skills
 
-- [ ] 9.1 Create the canonical `skills/` tree (7 owned skills) and `scripts/sync-skills.sh` with `--check` and configurable `--roots` (default `.agents/skills/` and `.claude/skills/`), strictly managing ONLY the 7 owned skill names and never touching `openspec-*`, and add `--check` to CI; verify `--check` fails after a hand edit to a mirror and leaves `openspec-*` untouched
+- [x] 9.1 Create the canonical `skills/` tree (7 owned skills) and `scripts/sync-skills.sh` with `--check` and configurable `--roots` (default `.agents/skills/` and `.claude/skills/`), strictly managing ONLY the 7 owned skill names and never touching `openspec-*`, and add `--check` to CI; verify `--check` fails after a hand edit to a mirror and leaves `openspec-*` untouched
 - [ ] 9.2 Add the structure check for line count, frontmatter name and cited sources; verify it fails for each violation on fixtures
-- [ ] 9.3 Write `vscode-extension-core` with its references and the manifest lint script; verify the script's tests cover each failure listed in the spec
-- [ ] 9.4 Write `vscode-extension-ui` with its references and the webview policy script; verify the script's tests cover a missing policy, a remote script and unrestricted resource roots
-- [ ] 9.5 Write `vscode-extension-language` with the Rust appendix; verify the appendix's examples run against a standalone Rust/LSP fixture workspace
-- [ ] 9.6 Write `vscode-extension-ship` (including testing) with the package content check; verify the check's tests cover an added file and a secret-pattern file
-- [ ] 9.7 Write `vscode-extension-ai-mcp` with its references covering Language Model Tools and MCP server definition providers; verify it passes the structure check
-- [ ] 9.8 Recover `vscode-config` from `5eeed49` as a trimmed skill (`SKILL.md`, `references/`, `evals/`) with an explicit coverage map calling `vsp dev validate` / `vsp diff` (dropping retired Bash/awk validators), and write `vsp-profile-authoring` (both outside the VSIX)
-- [ ] 9.9 Write at least 20 evaluation prompts with deterministic checks and the negative prompts for trigger precision; verify the grader runs end to end and store the first results
-- [ ] 9.10 Build a local 5-skill `chatSkills` VSIX that contributes the five extension-development skills (excluding `vscode-config` and `vsp-profile-authoring`) and install it in the baseline VS Code; verify the five skills appear in the skill list, then remove the package
+- [x] 9.3 Write `vscode-extension-core` with its references and the manifest lint script; verify the script's tests cover each failure listed in the spec
+- [x] 9.4 Write `vscode-extension-ui` with its references and the webview policy script; verify the script's tests cover a missing policy, a remote script and unrestricted resource roots
+- [x] 9.5 Write `vscode-extension-language` with the Rust appendix; verify the appendix's examples run against a standalone Rust/LSP fixture workspace
+- [x] 9.6 Write `vscode-extension-ship` (including testing) with the package content check; verify the check's tests cover an added file and a secret-pattern file
+- [x] 9.7 Write `vscode-extension-ai-mcp` with its references covering Language Model Tools and MCP server definition providers; verify it passes the structure check
+- [x] 9.8 Recover `vscode-config` from `5eeed49` as a trimmed skill (`SKILL.md`, `references/`, `evals/`) with an explicit coverage map calling `vsp dev validate` / `vsp diff` (dropping retired Bash/awk validators), and write `vsp-profile-authoring` (both outside the VSIX)
+- [x] 9.9 Write at least 20 evaluation prompts with deterministic checks and the negative prompts for trigger precision; verify the grader runs end to end and store the first results
+- [x] 9.10 Build a local 5-skill `chatSkills` VSIX that contributes the five extension-development skills (excluding `vscode-config` and `vsp-profile-authoring`) and install it in the baseline VS Code; verify the five skills appear in the skill list, then remove the package
 - [ ] 9.11 Document how to install, evaluate and revise the skills; verify the documented commands run as written
 
 ## 10. Rust semantic explorer prototype (split out)

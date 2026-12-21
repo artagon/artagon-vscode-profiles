@@ -7,7 +7,9 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **Rust-only opt-in packs (`packs/` only, zero `modules/` mirrors):** Added `rust-deep-dive` (implicit drop hints + method/enum-variant reference lenses), `perf-experimental` (VS Code WASM TextMate tokenizer + GPU renderer with window reload notice in `vsp diff` and `vsp sync`), and `large-repo` (`git.autoRepositoryDetection: "openEditors"`, `git.untrackedChanges: "separate"`, and disjoint `/**`-terminated vendored/dependency watcher excludes). Zero effect on the 15 default presets.
-- **Experimental settings register & Linux watcher check:** Added `experimentalSettings` register in `catalog/policy.jsonc` enforced on `baselineChecked == vscodeVersion` by `vsp dev validate`, plus Linux `fs.inotify.max_user_watches` workspace directory count reporting in `vsp doctor`.
+- **Declarative profile keybindings (Rust-only, lossless CST):** Added `keybindings.profile` pack schema (`key`, `command`, `when`, platform overrides `mac`/`linux`/`win`, `args`, explicit `remove: true` unbinding guard, toolchain language-scope and locked-manifest collision validation in `vsp dev validate`), initial 6 Rust navigation/rust-analyzer bindings in `packs/rust.jsonc`, lossless JSONC CST patching of profile `keybindings.json` preserving comments/escapes/user bindings with XDG provenance ownership (`managed_keybindings`) and rollback on write failure, conflict detection (`--strict` preflight exit `1`) across `vsp diff` and `vsp sync`, and `.code-profile` bundle export/import round-trip.
+- **Experimental settings register & Linux watcher check:** Added `experimentalSettings` register in `catalog/policy.jsonc` enforced on `baselineChecked == vscodeVersion` by `vsp dev validate`, plus bounded Linux `fs.inotify.max_user_watches` workspace directory count reporting in `vsp doctor`.
+- **Skills CI & Rust language fixture:** Wired `bash scripts/sync-skills.sh --check` into Ubuntu and macOS CI workflows and added the standalone Rust workspace fixture under `skills/vscode-extension-language/fixtures/rust-workspace/` (mirrored to `.agents/skills/` and `.claude/skills/`).
 
 ### Changed
 
