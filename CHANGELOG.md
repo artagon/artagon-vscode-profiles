@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Rust-only opt-in packs (`packs/` only, zero `modules/` mirrors):** Added `rust-deep-dive` (implicit drop hints + method/enum-variant reference lenses), `perf-experimental` (VS Code WASM TextMate tokenizer + GPU renderer with window reload notice in `vsp diff` and `vsp sync`), and `large-repo` (`git.autoRepositoryDetection: "openEditors"`, `git.untrackedChanges: "separate"`, and disjoint `/**`-terminated vendored/dependency watcher excludes). Zero effect on the 15 default presets.
+- **Experimental settings register & Linux watcher check:** Added `experimentalSettings` register in `catalog/policy.jsonc` enforced on `baselineChecked == vscodeVersion` by `vsp dev validate`, plus Linux `fs.inotify.max_user_watches` workspace directory count reporting in `vsp doctor`.
+
+### Changed
+
+- **Atomic TOML swap (`core-editor`):** Swapped `tamasfe.even-better-toml` (now `superseded` and listed in `extensions.unwanted`) for platform-specific Tier 1 `vsce-sign`-verified `tombi-toml.tombi@1.12.1`, updated `[toml].editor.defaultFormatter`, and removed 7 obsolete `evenBetterToml.*` keys. Re-baselined `v2_1_golden_{baseline,sha256}.json` (all 15 canonical presets and 22 legacy aliases moved on the TOML swap).
+- **Validated Rust additions (`rust`):** Added `rust-analyzer.testExplorer: true` (profile), `rust-analyzer.debug.sourceFileMap: "auto"` (workspace), and `sessions.changes.testFilePatterns: {"**/tests.rs": true, "**/*_tests.rs": true}` (workspace) to `packs/rust.jsonc` and mirrored `modules/toolchains/rust/` (`rust` preset and `rust-profile-{crisp,retina}` aliases moved in goldens). Deferred `rust-nextest` auto-detection while upstream `rust-analyzer` Debug lens breaks under `nextest` (`kind: "shell"`).
+
+### Security
+
+- **Migration grace ended & batch vetting enforcement:** Promoted legacy boolean `extensions.autoUpdate: false` and `chat.tools.terminal.blockDetectedFileWrites: "never"` from warnings to hard failures across Rust (`vsp`) and Bash (`scripts/vspcli`, `scripts/lib/catalog.sh`), and populated verified `vetting` records for all `103/103` active pack extensions identically in `catalog/extensions.{json,jsonc}` (`0` warnings, `0` violations).
+
 ## [3.1.0] - 2026-12-21
 
 ### Added

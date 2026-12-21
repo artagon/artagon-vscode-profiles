@@ -1082,8 +1082,10 @@ fn check_autonomy_map_with_policy(
     );
 }
 
-/// Returns `true` when `value` is the legacy boolean `false` value accepted for
-/// `extensions.autoUpdate` during the `v3.1.0` one-minor migration grace period.
+/// Returns `true` when `value` is the legacy boolean `false` value for `extensions.autoUpdate`.
+///
+/// The `v3.1.0` one-minor migration grace period has ended; `extensions.autoUpdate` now requires
+/// the exact string `"off"` and boolean `false` is rejected as non-compliant.
 #[must_use]
 pub const fn is_legacy_autoupdate_false(key: &str, value: &Value) -> bool {
     matches!(value, Value::Bool(false))
@@ -1094,9 +1096,8 @@ pub const fn is_legacy_autoupdate_false(key: &str, value: &Value) -> bool {
 
 /// Checks a Default-profile `settings.json` map against the union of the built-in security
 /// floor (`telemetry.telemetryLevel == "off"`,
-/// `security.workspace.trust.untrustedFiles == "prompt"`, `extensions.autoUpdate == "off"`,
-/// with legacy boolean `false` accepted under a migration warning for `v3.1.0`) and any
-/// declarative `defaultProfileExpectations` declared in `catalog/policy.jsonc`.
+/// `security.workspace.trust.untrustedFiles == "prompt"`, `extensions.autoUpdate == "off"`)
+/// and any declarative `defaultProfileExpectations` declared in `catalog/policy.jsonc`.
 #[must_use]
 pub fn check_default_profile_expectations(
     settings: &Map<String, Value>,
@@ -1106,9 +1107,7 @@ pub fn check_default_profile_expectations(
     check_default_profile_expectations_with_warnings(settings, policy, label).0
 }
 
-/// Same as [`check_default_profile_expectations`], returning `(violations, warnings)` so
-/// callers can surface migration warnings (for example legacy `extensions.autoUpdate: false`
-/// during the `v3.1.0` grace period) separately from hard non-compliance violations.
+/// Same as [`check_default_profile_expectations`], returning `(violations, warnings)`.
 #[must_use]
 pub fn check_default_profile_expectations_with_warnings(
     settings: &Map<String, Value>,
@@ -1116,7 +1115,7 @@ pub fn check_default_profile_expectations_with_warnings(
     label: &str,
 ) -> (Vec<PolicyViolation>, Vec<PolicyViolation>) {
     let mut violations = Vec::new();
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
     let mut checked_keys: BTreeSet<String> = BTreeSet::new();
 
     // Built-in security floor (cannot be weakened by external policy).
@@ -1139,15 +1138,6 @@ pub fn check_default_profile_expectations_with_warnings(
         checked_keys.insert((*key).to_string());
         let actual = settings.get(*key);
         if actual.is_some_and(|v| expected.matches_json(v)) {
-            continue;
-        }
-        if actual.is_some_and(|v| is_legacy_autoupdate_false(key, v)) {
-            warnings.push(PolicyViolation::with_details(
-                label,
-                *key,
-                ValidationCode::PolicyViolation,
-                "default profile uses legacy boolean extensions.autoUpdate=false (accepted for v3.1.0 migration grace; migrate to \"off\" before v3.2.0)",
-            ));
             continue;
         }
         violations.push(PolicyViolation::with_details(
@@ -1173,11 +1163,6 @@ pub fn check_default_profile_expectations_with_warnings(
                 continue;
             }
             if actual.is_some_and(|v| exp.expected.matches_json(v)) {
-                continue;
-            }
-            if actual.is_some_and(|v| is_legacy_autoupdate_false(key, v))
-                && exp.expected == TypedJsonValue::String("off".to_string())
-            {
                 continue;
             }
             violations.push(PolicyViolation::with_details(
@@ -1276,6 +1261,11 @@ fn inspect_autonomy_map(
                 {
                     return Some((*mode).to_string());
                 }
+            }
+            if matches_key_or_path(key, joined, "chat.tools.terminal.blockDetectedFileWrites")
+                && s.eq_ignore_ascii_case("never")
+            {
+                return Some("never".to_string());
             }
             if let Some(p) = policy {
                 for (target_key, disallowed_vals) in &p.raw.deny_values {
@@ -2009,10 +1999,130 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
         warnings.extend(inv_audit.warnings);
     }
 
+    // 10. Experimental settings register baseline re-check and pack coverage validation.
+    validate_experimental_settings_register(catalog, &mut violations);
+
     ValidationReport {
         checked_files,
         violations,
         warnings,
+    }
+}
+
+fn validate_experimental_settings_register(
+    catalog: &WorkspaceCatalog,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    let Some(policy) = &catalog.policy else {
+        return;
+    };
+    let baseline = policy.vscode_version.as_str();
+
+    // Collect every top-level setting key (and `[lang]` inner setting keys) declared by every
+    // pack across workspace and profile layers (ignoring sub-keys of map-valued settings such as
+    // `extensions.experimental.affinity.<ext-id>`).
+    let mut pack_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (pack_id, def) in &catalog.modules {
+        for map in [&def.workspace_settings, &def.profile_settings]
+            .into_iter()
+            .flatten()
+        {
+            for (key, value) in map {
+                if key.starts_with('[') && key.ends_with(']') {
+                    if let Value::Object(inner) = value {
+                        for inner_key in inner.keys() {
+                            pack_keys
+                                .entry(inner_key.clone())
+                                .or_default()
+                                .insert(pack_id.clone());
+                        }
+                    }
+                } else {
+                    pack_keys
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(pack_id.clone());
+                }
+            }
+        }
+    }
+
+    // Validate every register entry: must be re-checked against current policy baseline and
+    // reference existing packs that actually declare the setting.
+    for (key, entry) in &policy.experimental_settings {
+        if entry.baseline_checked != baseline {
+            violations.push(PolicyViolation::with_details(
+                "catalog/policy.jsonc",
+                format!("experimentalSettings.{key}.baselineChecked"),
+                ValidationCode::PolicyViolation,
+                format!(
+                    "experimental settings register entry '{key}' was last checked against VS Code {}, which is stale for baseline {baseline}; re-verify and update baselineChecked",
+                    entry.baseline_checked
+                ),
+            ));
+        }
+        let actual_packs = pack_keys.get(key);
+        for pack_id in &entry.packs {
+            if !catalog.modules.contains_key(pack_id) {
+                violations.push(PolicyViolation::with_details(
+                    "catalog/policy.jsonc",
+                    format!("experimentalSettings.{key}.packs"),
+                    ValidationCode::MissingRequired,
+                    format!(
+                        "experimental settings register entry '{key}' references unknown pack '{pack_id}'"
+                    ),
+                ));
+            } else if actual_packs.is_none_or(|ps| !ps.contains(pack_id)) {
+                violations.push(PolicyViolation::with_details(
+                    "catalog/policy.jsonc",
+                    format!("experimentalSettings.{key}.packs"),
+                    ValidationCode::CrossFieldConflict,
+                    format!(
+                        "experimental settings register entry '{key}' lists pack '{pack_id}', but that pack does not set '{key}'"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // When a register is active, every pack key explicitly marked experimental (`.experimental.`
+    // or `editor.textMateWebAssembly`) must have a matching register entry covering its pack.
+    if !policy.experimental_settings.is_empty() {
+        for (key, packs) in &pack_keys {
+            let requires_register = key.contains(".experimental.")
+                || key == "editor.textMateWebAssembly"
+                || key == "editor.experimentalGpuAcceleration";
+            if !requires_register {
+                continue;
+            }
+            match policy.experimental_settings.get(key) {
+                None => {
+                    violations.push(PolicyViolation::with_details(
+                        "catalog/policy.jsonc",
+                        format!("experimentalSettings.{key}"),
+                        ValidationCode::MissingRequired,
+                        format!(
+                            "experimental setting '{key}' carried by pack(s) {:?} is missing from catalog/policy.jsonc experimentalSettings register",
+                            packs
+                        ),
+                    ));
+                }
+                Some(entry) => {
+                    for pack_id in packs {
+                        if !entry.packs.iter().any(|p| p == pack_id) {
+                            violations.push(PolicyViolation::with_details(
+                                "catalog/policy.jsonc",
+                                format!("experimentalSettings.{key}.packs"),
+                                ValidationCode::MissingRequired,
+                                format!(
+                                    "experimental setting '{key}' carried by pack '{pack_id}' is not listed under experimentalSettings['{key}'].packs"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

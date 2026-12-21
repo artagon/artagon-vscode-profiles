@@ -297,7 +297,7 @@ fn group2_value_level_lints_and_autoupdate_migration_grace() {
         );
     }
 
-    // 3. Default-profile expectations: "off" (clean), legacy false (migration grace), "on"/"false"/true (fail).
+    // 3. Default-profile expectations: "off" (clean), legacy boolean false / "on" / "false" / true (fail).
     let base_settings = |val: Value| -> Map<String, Value> {
         let mut m = Map::new();
         m.insert("telemetry.telemetryLevel".to_string(), json!("off"));
@@ -321,14 +321,16 @@ fn group2_value_level_lints_and_autoupdate_migration_grace() {
         Some(policy),
         "default",
     );
-    assert!(
-        v_legacy.is_empty(),
-        "legacy false must pass in v3.1.0: {v_legacy:?}"
+    assert_eq!(
+        v_legacy.len(),
+        1,
+        "legacy boolean false must now fail after v3.1.0 migration grace ended: {v_legacy:?}"
     );
-    assert_eq!(w_legacy.len(), 1);
-    assert!(w_legacy[0].message.contains("\"off\""));
+    assert!(w_legacy.is_empty(), "{w_legacy:?}");
+    assert!(v_legacy[0].message.contains("\"off\""));
 
     for bad in [
+        json!(false),
         json!("on"),
         json!(true),
         json!("false"),
@@ -346,7 +348,7 @@ fn group2_value_level_lints_and_autoupdate_migration_grace() {
         );
     }
 
-    // 4. Doctor --strict accepts both "off" and legacy boolean false (with migration warning naming "off").
+    // 4. Doctor --strict accepts "off" and warns/fails on legacy boolean false and "on".
     let fake_data = TempDir::new().expect("fake data");
     let user_dir = fake_data.path().join("User");
     fs::create_dir_all(&user_dir).expect("mkdir User");
@@ -382,9 +384,10 @@ fn group2_value_level_lints_and_autoupdate_migration_grace() {
                 && c.message.contains("extensions.autoUpdate")
         })
         .expect("default-profile autoUpdate check");
-    assert_eq!(dp_check.severity, CheckSeverity::Pass, "{dp_check:?}");
+    assert_eq!(dp_check.severity, CheckSeverity::Warn, "{dp_check:?}");
     assert!(
-        dp_check.message.contains("migration warning") && dp_check.message.contains("\"off\""),
+        dp_check.message.contains("extensions.autoUpdate=false")
+            && dp_check.message.contains("\"off\""),
         "{dp_check:?}"
     );
 
@@ -604,17 +607,27 @@ fn group3_autonomy_floor_new_rule_kinds_d5_exception_s2_warning_and_audit_only_h
         );
     }
 
-    // 5. S2 warn-only rule: blockDetectedFileWrites="never" emits advisory warning, NOT hard violation.
+    // 5. S2 rule promoted after v3.1.0 grace: blockDetectedFileWrites="never" is now a hard violation
+    //    (both under catalog policy AND built-in autonomy floor).
     let s2_res = check_autonomy_denylist_detailed_with_policy(
         &json!({"chat.tools.terminal.blockDetectedFileWrites": "never"}),
         "s2",
         Some(full_policy),
     );
-    assert!(s2_res.violations.is_empty(), "{:?}", s2_res.violations);
-    assert_eq!(s2_res.warnings.len(), 1, "{:?}", s2_res.warnings);
-    assert!(s2_res.warnings[0]
+    assert_eq!(s2_res.violations.len(), 1, "{:?}", s2_res.violations);
+    assert!(s2_res.warnings.is_empty(), "{:?}", s2_res.warnings);
+    assert!(s2_res.violations[0]
         .message
         .contains("blockDetectedFileWrites"));
+    let s2_floor = check_autonomy_denylist_with_policy(
+        &json!({"chat": {"tools": {"terminal": {"blockDetectedFileWrites": "NEVER"}}}}),
+        "s2-floor",
+        Some(&empty_policy),
+    );
+    assert!(
+        !s2_floor.is_empty(),
+        "built-in autonomy floor must reject blockDetectedFileWrites=never even under empty policy"
+    );
 
     // 6. chat.useHooks is audit-only (never hard-denied).
     let hooks_res = check_autonomy_denylist_detailed_with_policy(

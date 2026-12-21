@@ -39,7 +39,17 @@
       "publisher": "aaron-bond",
       "group": "DX",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.md",
+        "maintenanceStatus": "active",
+        "publisher": "aaron-bond",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "akamud.vscode-theme-onedark": {
       "publisher": "akamud",
@@ -48,19 +58,49 @@
       "universal": true,
       "themeLabels": [
         "Atom One Dark"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "low-activity",
+        "publisher": "akamud",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "alefragnani.bookmarks": {
       "publisher": "alefragnani",
       "group": "DX",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "GPL-3.0",
+        "maintenanceStatus": "active",
+        "publisher": "alefragnani",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "alefragnani.project-manager": {
       "publisher": "alefragnani",
       "group": "DX",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.md",
+        "maintenanceStatus": "active",
+        "publisher": "alefragnani",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "antfu.icons-carbon": {
       "publisher": "antfu",
@@ -69,27 +109,67 @@
       "universal": true,
       "themeLabels": [
         "icons-carbon"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "antfu",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "anthropic.claude-code": {
       "publisher": "anthropic",
       "group": "AI",
       "status": "active",
       "universal": false,
-      "notes": "Official Anthropic Claude Code extension"
+      "notes": "Official Anthropic Claude Code extension",
+      "vetting": {
+        "license": "Proprietary (Anthropic Legal Agreements)",
+        "maintenanceStatus": "active",
+        "publisher": "anthropic",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "astral-sh.ty": {
       "publisher": "astral-sh",
       "group": "Python",
       "status": "active",
       "universal": false,
-      "notes": "Optional Astral ty Python type checker (pre-release)"
+      "notes": "Optional Astral ty Python type checker (pre-release)",
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "astral-sh",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "astro-build.astro-vscode": {
       "publisher": "astro-build",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "astro-build",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "barbosshack.crates-io": {
       "publisher": "barbosshack",
@@ -105,7 +185,17 @@
       "universal": true,
       "themeLabels": [
         "bearded-icons"
-      ]
+      ],
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "maintained",
+        "publisher": "beardedbear",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "beardedbear.beardedtheme": {
       "publisher": "beardedbear",
@@ -177,49 +267,129 @@
         "Bearded Theme Aquarelle Hydrangea",
         "Bearded Theme Aquarelle Lilac",
         "Bearded Theme OLED (Experimental)"
-      ]
+      ],
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "maintained",
+        "publisher": "beardedbear",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "bierner.markdown-mermaid": {
       "publisher": "bierner",
       "group": "Markdown",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "bierner",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "bierner.markdown-preview-github-styles": {
       "publisher": "bierner",
       "group": "Markdown",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "maintained",
+        "publisher": "bierner",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "biomejs.biome": {
       "publisher": "biomejs",
       "group": "Web",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "MIT OR Apache-2.0",
+        "maintenanceStatus": "active",
+        "publisher": "biomejs",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "bmalehorn.vscode-fish": {
       "publisher": "bmalehorn",
       "group": "Shell",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "maintained",
+        "publisher": "bmalehorn",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "bradlc.vscode-tailwindcss": {
       "publisher": "bradlc",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "bradlc",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "bruno-api-client.bruno": {
       "publisher": "bruno-api-client",
       "group": "DX",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "bruno-api-client",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "buenon.scratchpads": {
       "publisher": "buenon",
       "group": "DX",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "buenon",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "catppuccin.catppuccin-vsc": {
       "publisher": "catppuccin",
@@ -228,10 +398,20 @@
       "universal": true,
       "themeLabels": [
         "Catppuccin Latte",
-        "Catppuccin Frappé",
+        "Catppuccin Frapp\u00e9",
         "Catppuccin Macchiato",
         "Catppuccin Mocha"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "catppuccin",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "catppuccin.catppuccin-vsc-icons": {
       "publisher": "catppuccin",
@@ -243,7 +423,17 @@
         "catppuccin-frappe",
         "catppuccin-macchiato",
         "catppuccin-mocha"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "maintained",
+        "publisher": "catppuccin",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "chadalen.vscode-jetbrains-icon-theme": {
       "publisher": "chadalen",
@@ -255,13 +445,33 @@
         "vscode-jetbrains-icon-theme-2023-light",
         "vscode-jetbrains-icon-theme-2023-dark",
         "vscode-jetbrains-icon-theme-2023-auto"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "chadalen",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "charliermarsh.ruff": {
       "publisher": "charliermarsh",
       "group": "Python",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "charliermarsh",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "christian-kohler.npm-intellisense": {
       "publisher": "christian-kohler",
@@ -281,13 +491,32 @@
       "publisher": "chrmarti",
       "group": "DX",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "maintained",
+        "publisher": "chrmarti",
+        "registries": [
+          "marketplace"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "clinyong.vscode-css-modules": {
       "publisher": "clinyong",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "maintained",
+        "publisher": "clinyong",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "continue.continue": {
       "publisher": "continue",
@@ -300,25 +529,65 @@
       "publisher": "davidanson",
       "group": "Markdown",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "davidanson",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "dbaeumer.vscode-eslint": {
       "publisher": "dbaeumer",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "dbaeumer",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "detachhead.basedpyright": {
       "publisher": "detachhead",
       "group": "Python",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "detachhead",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "dotenv.dotenv-vscode": {
       "publisher": "dotenv",
       "group": "General",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "dotenv",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "dracula-theme.theme-dracula": {
       "publisher": "dracula-theme",
@@ -330,7 +599,17 @@
         "Dracula Theme Soft",
         "Dracula",
         "Dracula Soft"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "maintained",
+        "publisher": "dracula-theme",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "dustypomerleau.rust-syntax": {
       "publisher": "dustypomerleau",
@@ -343,19 +622,49 @@
       "publisher": "eamodio",
       "group": "Git",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE",
+        "maintenanceStatus": "active",
+        "publisher": "eamodio",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "ecmel.vscode-html-css": {
       "publisher": "ecmel",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "ecmel",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "editorconfig.editorconfig": {
       "publisher": "editorconfig",
       "group": "General",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "editorconfig",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "eg2.vscode-npm-script": {
       "publisher": "eg2",
@@ -375,7 +684,16 @@
         "Andromeda Italic Bordered",
         "Andromeda Italic",
         "Andromeda Colorizer"
-      ]
+      ],
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "active",
+        "publisher": "eliverlara",
+        "registries": [
+          "marketplace"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "enkia.tokyo-night": {
       "publisher": "enkia",
@@ -386,13 +704,33 @@
         "Tokyo Night",
         "Tokyo Night Storm",
         "Tokyo Night Light"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "maintained",
+        "publisher": "enkia",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "esbenp.prettier-vscode": {
       "publisher": "esbenp",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "esbenp",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "fawwazfirdaus.poimandres-darker": {
       "publisher": "fawwazfirdaus",
@@ -401,13 +739,33 @@
       "universal": true,
       "themeLabels": [
         "poimandres-darker"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "fawwazfirdaus",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "fill-labs.dependi": {
       "publisher": "fill-labs",
       "group": "Rust",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE",
+        "maintenanceStatus": "active",
+        "publisher": "fill-labs",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "foxundermoon.shell-format": {
       "publisher": "foxundermoon",
@@ -437,7 +795,16 @@
       "group": "AI",
       "status": "active",
       "universal": true,
-      "notes": "Unified GitHub Copilot completions, chat, and agent mode"
+      "notes": "Unified GitHub Copilot completions, chat, and agent mode",
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.txt",
+        "maintenanceStatus": "active",
+        "publisher": "github",
+        "registries": [
+          "marketplace"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "github.github-vscode-theme": {
       "publisher": "github",
@@ -454,19 +821,49 @@
         "GitHub Light Default",
         "GitHub Light High Contrast",
         "GitHub Light Colorblind (Beta)"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "github",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "github.vscode-github-actions": {
       "publisher": "github",
       "group": "General",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "github",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "github.vscode-pull-request-github": {
       "publisher": "github",
       "group": "Git",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "github",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "google.geminicodeassist": {
       "publisher": "google",
@@ -481,13 +878,33 @@
       "group": "AI",
       "status": "active",
       "universal": true,
-      "notes": "Default AI agent extension: Google Antigravity for VS Code"
+      "notes": "Default AI agent extension: Google Antigravity for VS Code",
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.txt",
+        "maintenanceStatus": "active",
+        "publisher": "google",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "hediet.vscode-drawio": {
       "publisher": "hediet",
       "group": "DX",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "GPL-3.0",
+        "maintenanceStatus": "active",
+        "publisher": "hediet",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "jdinhlife.gruvbox": {
       "publisher": "jdinhlife",
@@ -501,19 +918,49 @@
         "Gruvbox Light Medium",
         "Gruvbox Light Hard",
         "Gruvbox Light Soft"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "jdinhlife",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "jeff-hykin.better-cpp-syntax": {
       "publisher": "jeff-hykin",
       "group": "CMake",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "maintained",
+        "publisher": "jeff-hykin",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "jeff-hykin.better-shellscript-syntax": {
       "publisher": "jeff-hykin",
       "group": "Shell",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "ISC",
+        "maintenanceStatus": "maintained",
+        "publisher": "jeff-hykin",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "jetmartin.bats": {
       "publisher": "jetmartin",
@@ -527,7 +974,17 @@
       "publisher": "johnpapa",
       "group": "DX",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.md",
+        "maintenanceStatus": "active",
+        "publisher": "johnpapa",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "jscearcy.rust-doc-viewer": {
       "publisher": "jscearcy",
@@ -542,13 +999,32 @@
       "group": "DX",
       "status": "active",
       "universal": true,
-      "notes": "Opt-in IntelliJ IDEA keyboard shortcuts module"
+      "notes": "Opt-in IntelliJ IDEA keyboard shortcuts module",
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "k--kato",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "kherring.bats-test-runner": {
       "publisher": "kherring",
       "group": "Shell",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "maintained",
+        "publisher": "kherring",
+        "registries": [
+          "marketplace"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "littensy.charmed-icons": {
       "publisher": "littensy",
@@ -560,7 +1036,17 @@
         "charmed-light",
         "charmed-soft",
         "charmed-warm"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "maintained",
+        "publisher": "littensy",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "liviuschera.noctis": {
       "publisher": "liviuschera",
@@ -579,25 +1065,65 @@
         "Noctis Sereno",
         "Noctis Uva",
         "Noctis Viola"
-      ]
+      ],
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "maintained",
+        "publisher": "liviuschera",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "llvm-vs-code-extensions.vscode-clangd": {
       "publisher": "llvm-vs-code-extensions",
       "group": "CMake",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "llvm-vs-code-extensions",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "mads-hartmann.bash-ide-vscode": {
       "publisher": "mads-hartmann",
       "group": "Shell",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "mads-hartmann",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "mechatroner.rainbow-csv": {
       "publisher": "mechatroner",
       "group": "DX",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "mechatroner",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "miguelsolorio.fluent-icons": {
       "publisher": "miguelsolorio",
@@ -606,7 +1132,17 @@
       "universal": true,
       "themeLabels": [
         "fluent-icons"
-      ]
+      ],
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "maintained",
+        "publisher": "miguelsolorio",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "miguelsolorio.symbols": {
       "publisher": "miguelsolorio",
@@ -615,7 +1151,17 @@
       "universal": true,
       "themeLabels": [
         "symbols"
-      ]
+      ],
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "active",
+        "publisher": "miguelsolorio",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "mikestead.dotenv": {
       "publisher": "mikestead",
@@ -629,7 +1175,17 @@
       "publisher": "mkhl",
       "group": "Shell",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "0BSD",
+        "maintenanceStatus": "active",
+        "publisher": "mkhl",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "monokai.theme-monokai-pro-vscode": {
       "publisher": "monokai",
@@ -661,13 +1217,33 @@
         "Monokai Pro Light (Filter Sun)",
         "Monokai Pro Light (Filter Sun) Icons",
         "Monokai Pro Light (Filter Sun) Monochrome Icons"
-      ]
+      ],
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE",
+        "maintenanceStatus": "active",
+        "publisher": "monokai",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "ms-azuretools.vscode-containers": {
       "publisher": "ms-azuretools",
       "group": "Containers",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.md",
+        "maintenanceStatus": "active",
+        "publisher": "ms-azuretools",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "ms-azuretools.vscode-docker": {
       "publisher": "ms-azuretools",
@@ -689,31 +1265,80 @@
       "publisher": "ms-python",
       "group": "Python",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "ms-python",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "ms-python.python": {
       "publisher": "ms-python",
       "group": "Python",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "ms-python",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "ms-python.vscode-python-envs": {
       "publisher": "ms-python",
       "group": "Python",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "active",
+        "publisher": "ms-python",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "ms-vscode.cmake-tools": {
       "publisher": "ms-vscode",
       "group": "CMake",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "ms-vscode",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "ms-vscode.cpptools": {
       "publisher": "ms-vscode",
       "group": "CMake",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.txt",
+        "maintenanceStatus": "active",
+        "publisher": "ms-vscode",
+        "registries": [
+          "marketplace"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "ms-vscode.cpptools-extension-pack": {
       "publisher": "ms-vscode",
@@ -726,7 +1351,16 @@
       "publisher": "ms-vsliveshare",
       "group": "Collaboration",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.txt",
+        "maintenanceStatus": "active",
+        "publisher": "ms-vsliveshare",
+        "registries": [
+          "marketplace"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "mutantdino.resourcemonitor": {
       "publisher": "mutantdino",
@@ -741,14 +1375,24 @@
       "status": "active",
       "universal": true,
       "themeLabels": [
-        "Rosé Pine",
-        "Rosé Pine (no italics)",
-        "Rosé Pine Dawn",
-        "Rosé Pine Dawn (no italics)",
-        "Rosé Pine Moon",
-        "Rosé Pine Moon (no italics)",
+        "Ros\u00e9 Pine",
+        "Ros\u00e9 Pine (no italics)",
+        "Ros\u00e9 Pine Dawn",
+        "Ros\u00e9 Pine Dawn (no italics)",
+        "Ros\u00e9 Pine Moon",
+        "Ros\u00e9 Pine Moon (no italics)",
         "rose-pine-icons"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "mvllow",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "naco-siren.gradle-language": {
       "publisher": "naco-siren",
@@ -761,7 +1405,17 @@
       "publisher": "naumovs",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "GPL-3.0",
+        "maintenanceStatus": "maintained",
+        "publisher": "naumovs",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "notskm.clang-tidy": {
       "publisher": "notskm",
@@ -785,7 +1439,17 @@
         "oxocarbon monochrom (compatibility)",
         "oxocarbon OLED monochrom (compatibility)",
         "PRINT"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "nyoomengineering",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "oderwat.indent-rainbow": {
       "publisher": "oderwat",
@@ -802,7 +1466,17 @@
       "packMembers": [
         "openai.codex-audio"
       ],
-      "notes": "Official OpenAI Codex IDE extension"
+      "notes": "Official OpenAI Codex IDE extension",
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.md",
+        "maintenanceStatus": "active",
+        "publisher": "openai",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "panicbit.cargo": {
       "publisher": "panicbit",
@@ -826,7 +1500,17 @@
       "universal": true,
       "themeLabels": [
         "material-icon-theme"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "pkief",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "pkief.material-product-icons": {
       "publisher": "pkief",
@@ -835,7 +1519,17 @@
       "universal": true,
       "themeLabels": [
         "material-product-icons"
-      ]
+      ],
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "maintained",
+        "publisher": "pkief",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "pmd.pmd": {
       "publisher": "pmd",
@@ -848,7 +1542,17 @@
       "publisher": "pranaygp",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "pranaygp",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "raunofreiberg.vesper": {
       "publisher": "raunofreiberg",
@@ -857,25 +1561,65 @@
       "universal": true,
       "themeLabels": [
         "Vesper"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "raunofreiberg",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "redhat.java": {
       "publisher": "redhat",
       "group": "Java",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "EPL-2.0",
+        "maintenanceStatus": "active",
+        "publisher": "redhat",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "redhat.vscode-xml": {
       "publisher": "redhat",
       "group": "Java",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "EPL-2.0",
+        "maintenanceStatus": "active",
+        "publisher": "redhat",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "redhat.vscode-yaml": {
       "publisher": "redhat",
       "group": "General",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "redhat",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "richardwillis.vscode-gradle": {
       "publisher": "richardwillis",
@@ -889,13 +1633,33 @@
       "publisher": "rust-lang",
       "group": "Rust",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "MIT OR Apache-2.0",
+        "maintenanceStatus": "active",
+        "publisher": "rust-lang",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "ryanluker.vscode-coverage-gutters": {
       "publisher": "ryanluker",
       "group": "Rust",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "ryanluker",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "sdras.night-owl": {
       "publisher": "sdras",
@@ -907,7 +1671,17 @@
         "Night Owl (No Italics)",
         "Night Owl Light",
         "Night Owl Light (No Italics)"
-      ]
+      ],
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.md",
+        "maintenanceStatus": "maintained",
+        "publisher": "sdras",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "serayuzgur.crates": {
       "publisher": "serayuzgur",
@@ -928,7 +1702,16 @@
       "publisher": "shengchen",
       "group": "Java",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "GNU LGPL V3.0",
+        "maintenanceStatus": "low-activity",
+        "publisher": "shengchen",
+        "registries": [
+          "marketplace"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "shirdows.vscode-maven-dependency-explorer": {
       "publisher": "shirdows",
@@ -941,7 +1724,17 @@
       "publisher": "sonarsource",
       "group": "Quality",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.txt",
+        "maintenanceStatus": "active",
+        "publisher": "sonarsource",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "sourcegraph.cody-ai": {
       "publisher": "sourcegraph",
@@ -954,13 +1747,33 @@
       "publisher": "streetsidesoftware",
       "group": "General",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "GPL-3.0-or-later",
+        "maintenanceStatus": "active",
+        "publisher": "streetsidesoftware",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "stylelint.vscode-stylelint": {
       "publisher": "stylelint",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "stylelint",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "swellaby.vscode-rust-test-adapter": {
       "publisher": "swellaby",
@@ -972,8 +1785,10 @@
     "tamasfe.even-better-toml": {
       "publisher": "tamasfe",
       "group": "General",
-      "status": "active",
-      "universal": true
+      "status": "superseded",
+      "universal": true,
+      "replacedBy": "tombi-toml.tombi",
+      "notes": "Superseded by tombi-toml.tombi (Taplo unmaintained since Dec 2024; fails to parse Dec 2026 SchemaStore catalog)"
     },
     "teabyii.ayu": {
       "publisher": "teabyii",
@@ -988,13 +1803,49 @@
         "Ayu Mirage",
         "Ayu Mirage Bordered",
         "ayu"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "teabyii",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "timonwong.shellcheck": {
       "publisher": "timonwong",
       "group": "Shell",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "timonwong",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
+    },
+    "tombi-toml.tombi": {
+      "publisher": "tombi-toml",
+      "group": "General",
+      "status": "active",
+      "universal": false,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "tombi-toml",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "twxs.cmake": {
       "publisher": "twxs",
@@ -1007,43 +1858,113 @@
       "publisher": "usernamehw",
       "group": "General",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "usernamehw",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vadimcn.vscode-lldb": {
       "publisher": "vadimcn",
       "group": "Rust",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "vadimcn",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vitest.explorer": {
       "publisher": "vitest",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "vitest",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vmware.vscode-spring-boot": {
       "publisher": "vmware",
       "group": "Java",
       "status": "active",
-      "universal": false
+      "universal": false,
+      "vetting": {
+        "license": "EPL-1.0",
+        "maintenanceStatus": "active",
+        "publisher": "vmware",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vscjava.vscode-gradle": {
       "publisher": "vscjava",
       "group": "Java",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.md",
+        "maintenanceStatus": "active",
+        "publisher": "vscjava",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vscjava.vscode-java-debug": {
       "publisher": "vscjava",
       "group": "Java",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "SEE LICENSE IN LICENSE.txt",
+        "maintenanceStatus": "active",
+        "publisher": "vscjava",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vscjava.vscode-java-dependency": {
       "publisher": "vscjava",
       "group": "Java",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "vscjava",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vscjava.vscode-java-pack": {
       "publisher": "vscjava",
@@ -1056,19 +1977,49 @@
       "publisher": "vscjava",
       "group": "Java",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "active",
+        "publisher": "vscjava",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vscjava.vscode-maven": {
       "publisher": "vscjava",
       "group": "Java",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "vscjava",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vscjava.vscode-spring-boot-dashboard": {
       "publisher": "vscjava",
       "group": "Java",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "vscjava",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vscjava.vscode-spring-cloud": {
       "publisher": "vscjava",
@@ -1081,7 +2032,17 @@
       "publisher": "vscjava",
       "group": "Java",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "active",
+        "publisher": "vscjava",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "vscode-icons-team.vscode-icons": {
       "publisher": "vscode-icons-team",
@@ -1090,7 +2051,17 @@
       "universal": true,
       "themeLabels": [
         "vscode-icons"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "vscode-icons-team",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "yatasun.jetbrains-product-icons": {
       "publisher": "yatasun",
@@ -1099,19 +2070,49 @@
       "universal": true,
       "themeLabels": [
         "jetbrains-product-icons"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "maintained",
+        "publisher": "yatasun",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "yoavbls.pretty-ts-errors": {
       "publisher": "yoavbls",
       "group": "Web",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "Proprietary",
+        "maintenanceStatus": "active",
+        "publisher": "yoavbls",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "yzhang.markdown-all-in-one": {
       "publisher": "yzhang",
       "group": "Markdown",
       "status": "active",
-      "universal": true
+      "universal": true,
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "maintained",
+        "publisher": "yzhang",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "zguolee.tabler-icons": {
       "publisher": "zguolee",
@@ -1120,7 +2121,17 @@
       "universal": true,
       "themeLabels": [
         "Tabler"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "zguolee",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "zhuangtongfa.material-theme": {
       "publisher": "zhuangtongfa",
@@ -1133,7 +2144,17 @@
         "One Dark Pro Flat",
         "One Dark Pro Mix",
         "One Dark Pro Night Flat"
-      ]
+      ],
+      "vetting": {
+        "license": "MIT",
+        "maintenanceStatus": "active",
+        "publisher": "zhuangtongfa",
+        "registries": [
+          "marketplace",
+          "open-vsx"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     },
     "zxchhh.jetbrains-dark-new-ui": {
       "publisher": "zxchhh",
@@ -1143,7 +2164,16 @@
       "themeLabels": [
         "JetBrains Dark (New UI)",
         "JetBrains Islands Dark (New UI)"
-      ]
+      ],
+      "vetting": {
+        "license": "Unlicense",
+        "maintenanceStatus": "active",
+        "publisher": "zxchhh",
+        "registries": [
+          "marketplace"
+        ],
+        "reviewedAt": "2026-12-21"
+      }
     }
   }
 }

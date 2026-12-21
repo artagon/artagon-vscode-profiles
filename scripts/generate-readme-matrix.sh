@@ -71,16 +71,59 @@ HEADER
 MODHEADER
 
   local mid mkind mdir manifest reqs confs
-  while IFS=$'\t' read -r mid mkind mdir; do
-    [[ -n "${mid}" ]] || continue
-    manifest="${mdir}/module.json"
-    desc="$(jq -r '.description // ""' "${manifest}")"
-    reqs="$(jq -r '(.requires // []) | if length == 0 then "—" else join(", ") end' "${manifest}")"
-    confs="$(jq -r '(.conflicts // []) | if length == 0 then "—" else join(", ") end' "${manifest}")"
-    # shellcheck disable=SC2016
-    printf '| `%s` | `%s` | %s | %s | %s |\n' \
-      "${mkind}" "${mid}" "${desc}" "${reqs}" "${confs}"
-  done < <(discover_modules "${ROOT}")
+  if [[ -d "${ROOT}/packs" ]]; then
+    local rows="" pack_file stripped row
+    for pack_file in "${ROOT}"/packs/*.jsonc "${ROOT}"/packs/*/*.jsonc; do
+      [[ -f "${pack_file}" ]] || continue
+      stripped="$(LC_ALL=C awk -f "${LIB}/jsonc-strip.awk" "${pack_file}")"
+      row="$(printf '%s\n' "${stripped}" | jq -r '
+        (.kind // "capability") as $k |
+        (if $k == "capability" then "0" elif $k == "toolchain" then "1" else "2" end) as $rank |
+        ((.conflicts // []) + (if ($k == "ux" and (.id == "crisp" or .id == "retina") and (((.conflicts // []) | index("default")) == null)) then ["default"] else [] end)) as $confs |
+        [
+          $rank,
+          .id,
+          $k,
+          (.description // ""),
+          ((.requires // []) | if length == 0 then "—" else join(", ") end),
+          ($confs | if length == 0 then "—" else join(", ") end)
+        ] | @tsv
+      ')"
+      rows="${rows}${row}"$'\n'
+    done
+    if [[ -f "${ROOT}/modules/ux/default/module.json" ]]; then
+      row="$(jq -r '
+        [
+          "2",
+          .id,
+          (.kind // "ux"),
+          (.description // ""),
+          ((.requires // []) | if length == 0 then "—" else join(", ") end),
+          ((.conflicts // []) | if length == 0 then "—" else join(", ") end)
+        ] | @tsv
+      ' "${ROOT}/modules/ux/default/module.json")"
+      rows="${rows}${row}"$'\n'
+    else
+      rows="${rows}$(printf '2\tdefault\tux\tUX-agnostic default preset (removes all 15 managed UX keys on explicit apply)\tcore-editor\tcrisp, retina')"$'\n'
+    fi
+    while IFS=$'\t' read -r _ mid mkind desc reqs confs; do
+      [[ -n "${mid}" ]] || continue
+      # shellcheck disable=SC2016
+      printf '| `%s` | `%s` | %s | %s | %s |\n' \
+        "${mkind}" "${mid}" "${desc}" "${reqs}" "${confs}"
+    done < <(printf '%s' "${rows}" | LC_ALL=C sort -t $'\t' -k1,1n -k2,2)
+  else
+    while IFS=$'\t' read -r mid mkind mdir; do
+      [[ -n "${mid}" ]] || continue
+      manifest="${mdir}/module.json"
+      desc="$(jq -r '.description // ""' "${manifest}")"
+      reqs="$(jq -r '(.requires // []) | if length == 0 then "—" else join(", ") end' "${manifest}")"
+      confs="$(jq -r '(.conflicts // []) | if length == 0 then "—" else join(", ") end' "${manifest}")"
+      # shellcheck disable=SC2016
+      printf '| `%s` | `%s` | %s | %s | %s |\n' \
+        "${mkind}" "${mid}" "${desc}" "${reqs}" "${confs}"
+    done < <(discover_modules "${ROOT}")
+  fi
 }
 
 RENDERED="$(render_matrix)"

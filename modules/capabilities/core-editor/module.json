@@ -9,7 +9,7 @@
   "extensions": {
     "workspace": [
       "editorconfig.editorconfig",
-      "tamasfe.even-better-toml",
+      "tombi-toml.tombi",
       "dotenv.dotenv-vscode",
       "redhat.vscode-yaml"
     ],
@@ -26,7 +26,8 @@
       "miguelsolorio.fluent-icons"
     ],
     "unwanted": [
-      "mikestead.dotenv"
+      "mikestead.dotenv",
+      "tamasfe.even-better-toml"
     ]
   },
   "settings": {

@@ -324,10 +324,9 @@ fn group4_rust_pack_layering_refinements_tab_labels_and_coverage_task() {
         "rust-analyzer.files.exclude",
         "rust-analyzer.vfs.extraIncludes",
         "rust-analyzer.imports.granularity.enforce",
-        // Unvalidated / Group 6-7 keys must stay out of baseline.
+        // Rejected Group 6 keys must stay out of baseline (rust-analyzer.testExplorer validated in 6.3 / adopted in 7.4).
         "rust-analyzer.completion.termSearch.enable",
         "rust-analyzer.typing.triggerChars",
-        "rust-analyzer.testExplorer",
         "lldb.launch.sourceMap",
     ];
     let rust_ws = rust_def.workspace_settings.as_ref().expect("rust ws");

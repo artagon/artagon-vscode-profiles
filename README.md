@@ -164,9 +164,12 @@ Bundle artifacts are not tracked in git. Generate any bundle locally with `vsp e
 | `capability` | `git-pro` | Enhanced Git and GitHub PR workflow (GitLens with Plus disabled + GitHub Pull Requests) | core-editor | — |
 | `capability` | `github-workflows` | GitHub Actions workflow schema validation, IntelliSense, and run inspection (additive on repos with .github/workflows) | core-editor | — |
 | `capability` | `intellij-keybindings` | Opt-in IntelliJ IDEA keyboard shortcuts for JetBrains muscle memory (pass --with intellij-keybindings) | core-editor | — |
+| `capability` | `large-repo` | Opt-in large-repository Git and file-watcher tuning (open-editor repo detection, separate untracked changes, and vendored/dependency watcher excludes) | core-editor | — |
 | `capability` | `markdown` | Markdown authoring, linting, Mermaid diagrams, and GitHub preview styles | core-editor | — |
+| `capability` | `perf-experimental` | Opt-in experimental VS Code WASM TextMate tokenizer and GPU editor renderer (window reload required; validated on macOS Apple Silicon, Linux pending) | core-editor | — |
 | `capability` | `quality` | Optional SonarQube for IDE (SonarLint) static analysis | core-editor | — |
 | `capability` | `rtk-terminal` | Portable XDG-installed RTK terminal wrappers for Fish, Bash, and Zsh (ZDOTDIR proxy) | core-editor | — |
+| `capability` | `rust-deep-dive` | Opt-in high-density rust-analyzer hints and reference lenses (implicit drop hints plus method and enum-variant reference lenses) | rust | — |
 | `capability` | `shell` | Bash, POSIX sh, Fish, ShellCheck, shfmt, and BATS testing support | core-editor | — |
 | `capability` | `themes-pack` | Optional curated extra color, file icon, and product icon themes beyond crisp (Tokyo Night) and retina (Catppuccin Mocha) | core-editor | — |
 | `toolchain` | `astro` | Astro web development with Tailwind CSS, Stylelint, and automatic ESLint+Prettier (or Biome when biome.json exists) | ts-base | — |

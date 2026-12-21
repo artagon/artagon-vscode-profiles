@@ -101,6 +101,9 @@
       ],
       "task.allowAutomaticTasks": [
         "on"
+      ],
+      "chat.tools.terminal.blockDetectedFileWrites": [
+        "never"
       ]
     },
     "requireValues": {
@@ -130,11 +133,7 @@
       "bypassPermissions",
       "--dangerously-skip-permissions"
     ],
-    "warnValues": {
-      "chat.tools.terminal.blockDetectedFileWrites": [
-        "never"
-      ]
-    },
+    "warnValues": {},
     "auditKeys": [
       "chat.useHooks"
     ]
@@ -153,7 +152,7 @@
     "extensions.autoUpdate": {
       "expected": "off",
       "type": "string",
-      "reason": "Prevent automatic background updates from advancing install-time VSIX pins (VS Code 1.125+ enum: \"on\"|\"off\"; legacy boolean false accepted with migration warning in v3.1.0)"
+      "reason": "Prevent automatic background updates from advancing install-time VSIX pins (VS Code 1.125+ enum: \"on\"|\"off\")"
     }
   },
   "ux": {
@@ -185,9 +184,86 @@
     "openai.chatgpt",
     "redhat.vscode-xml",
     "redhat.vscode-yaml",
-    "tamasfe.even-better-toml",
-    "timonwong.shellcheck"
+    "timonwong.shellcheck",
+    "tombi-toml.tombi"
   ],
+  "experimentalSettings": {
+    "chat.agentHost.mcpSkills.enabled": {
+      "packs": [
+        "ai-agents",
+        "ai-copilot"
+      ],
+      "status": "experimental",
+      "evidence": "anecdotal",
+      "baselineChecked": "1.151.0",
+      "rationale": "Explicitly disables experimental MCP-loaded skills by default for agent autonomy safety."
+    },
+    "chat.mcp.discovery.enabled": {
+      "packs": [
+        "ai-agents",
+        "ai-copilot"
+      ],
+      "status": "experimental",
+      "evidence": "anecdotal",
+      "baselineChecked": "1.151.0",
+      "rationale": "Prevents auto-importing third-party MCP server configs from other installed applications."
+    },
+    "chat.tools.compressOutput.enabled": {
+      "packs": [
+        "ai-agents",
+        "ai-copilot"
+      ],
+      "status": "preview",
+      "evidence": "anecdotal",
+      "baselineChecked": "1.151.0",
+      "rationale": "Compresses large tool output payloads in chat agent turns."
+    },
+    "diffEditor.experimental.showMoves": {
+      "packs": [
+        "core-editor"
+      ],
+      "status": "experimental",
+      "evidence": "anecdotal",
+      "baselineChecked": "1.151.0",
+      "rationale": "Highlights moved code blocks in diff views instead of separate delete and insert hunks."
+    },
+    "editor.experimentalGpuAcceleration": {
+      "packs": [
+        "perf-experimental"
+      ],
+      "status": "experimental",
+      "evidence": "measuredLocally",
+      "baselineChecked": "1.151.0",
+      "rationale": "Opt-in only (--with perf-experimental); measured locally on macOS Apple Silicon (Metal-3, VS Code 1.151.0): DOM view-lines 39 -> 1, scroll median 16.7 -> 8.3 ms, clean DOM fallback on --disable-gpu (Linux pending)."
+    },
+    "editor.textMateWebAssembly": {
+      "packs": [
+        "perf-experimental"
+      ],
+      "status": "experimental",
+      "evidence": "measuredLocally",
+      "baselineChecked": "1.151.0",
+      "rationale": "Opt-in only (--with perf-experimental); measured locally on macOS Apple Silicon (VS Code 1.151.0): 3.38x faster Rust, 1.70x JSON, 3.14x Shell, -61.6% JS heap delta, exact token parity (Linux pending)."
+    },
+    "extensions.experimental.affinity": {
+      "packs": [
+        "rust"
+      ],
+      "status": "experimental",
+      "evidence": "anecdotal",
+      "baselineChecked": "1.151.0",
+      "rationale": "Isolates rust-lang.rust-analyzer in a dedicated extension host process; still experimental in VS Code 1.151.0."
+    },
+    "rust-analyzer.diagnostics.experimental.enable": {
+      "packs": [
+        "rust"
+      ],
+      "status": "experimental",
+      "evidence": "anecdotal",
+      "baselineChecked": "1.151.0",
+      "rationale": "Pinned false by intent to prevent false-positive experimental diagnostics if upstream flips the default."
+    }
+  },
   "scopes": {
     "telemetry.telemetryLevel": {
       "type": "string",
@@ -1259,6 +1335,66 @@
       "scope": "application",
       "allowInCompiledProfile": false,
       "effectiveTarget": "default-profile"
+    },
+    "editor.textMateWebAssembly": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "editor.experimentalGpuAcceleration": {
+      "type": "string",
+      "enum": [
+        "off",
+        "on",
+        "editorView"
+      ],
+      "scope": "profile"
+    },
+    "git.autoRepositoryDetection": {
+      "type": "string",
+      "allowBoolean": true,
+      "enum": [
+        "subFolders",
+        "openEditors"
+      ],
+      "scope": "workspace"
+    },
+    "git.untrackedChanges": {
+      "type": "string",
+      "enum": [
+        "mixed",
+        "separate",
+        "hidden"
+      ],
+      "scope": "workspace"
+    },
+    "sessions.changes.testFilePatterns": {
+      "type": "object",
+      "scope": "workspace"
+    },
+    "rust-analyzer.testExplorer": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "rust-analyzer.debug.sourceFileMap": {
+      "type": "string",
+      "scope": "workspace"
+    },
+    "rust-analyzer.inlayHints.implicitDrops.enable": {
+      "type": "string",
+      "enum": [
+        "always",
+        "never",
+        "with_drop_glue"
+      ],
+      "scope": "profile"
+    },
+    "rust-analyzer.lens.references.method.enable": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "rust-analyzer.lens.references.enumVariant.enable": {
+      "type": "boolean",
+      "scope": "profile"
     }
   }
 }

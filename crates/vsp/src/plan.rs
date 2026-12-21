@@ -947,6 +947,12 @@ fn compute_profile_plan(
         }
     }
 
+    if resolved_modules.iter().any(|m| m == "perf-experimental") {
+        warnings.push(
+            "perf-experimental: window reload required (Developer: Reload Window) for editor.textMateWebAssembly and editor.experimentalGpuAcceleration to take effect".to_string(),
+        );
+    }
+
     let retired_switch_exts =
         retired_switch_extensions_from_set(catalog, &resolved_modules, &desired_lc);
     let allow_unlocked = unlocked_bypass_active(req.allow_unlocked);

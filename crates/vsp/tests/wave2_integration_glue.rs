@@ -340,7 +340,7 @@ fn glue01_user_sync_writes_autoupdate_off_and_doctor_accepts_legacy_false() {
         .iter()
         .any(|c| c.message.contains("extensions.autoUpdate == off")));
 
-    // Legacy boolean `false` continues to pass `--strict` during v3.1.0 with a migration notice.
+    // Legacy boolean `false` now warns (and fails `--strict`) after v3.1.0 migration grace ended.
     let user_settings_path = data_dir.join("User/settings.json");
     let mut legacy_obj = parsed.as_object().expect("object").clone();
     legacy_obj.insert("extensions.autoUpdate".to_string(), json!(false));
@@ -365,17 +365,16 @@ fn glue01_user_sync_writes_autoupdate_off_and_doctor_accepts_legacy_false() {
         .filter(|c| c.category == DoctorCategory::DefaultProfile)
         .collect();
     assert!(
-        !default_checks_legacy.is_empty()
-            && default_checks_legacy
-                .iter()
-                .all(|c| c.severity == CheckSeverity::Pass),
-        "all DefaultProfile checks must still pass during v3.1.0 grace: {default_checks_legacy:?}"
+        default_checks_legacy.iter().any(|c| {
+            c.severity == CheckSeverity::Warn
+                && c.message.contains("extensions.autoUpdate=false")
+                && c.message.contains("\"off\"")
+        }),
+        "legacy boolean false must warn/fail --strict after v3.1.0 grace ended: {default_checks_legacy:?}"
     );
     assert!(
-        default_checks_legacy
-            .iter()
-            .any(|c| c.message.contains("migration warning")),
-        "expected v3.1.0 migration grace notice for legacy boolean false: {default_checks_legacy:?}"
+        doc_legacy.warns > 0,
+        "legacy boolean false must trigger strict doctor failure: {doc_legacy:?}"
     );
 }
 
@@ -1128,7 +1127,7 @@ fn glue08_doctor_auto_update_delay_exempt_drift_signature_unverified_and_imperso
 fn glue09_policy_compromise_advisory_superseded_by_builtin_and_vetting_enforcement() {
     let base = load_embedded().expect("embedded catalog");
 
-    // 1. Shipped catalog passes validate_repository with v3.1.0 vetting migration grace warning.
+    // 1. Shipped catalog passes validate_repository with 0 violations and 0 warnings (all 103 active extensions vetted).
     let base_report = validate_repository(&base);
     assert!(
         base_report.is_ok(),
@@ -1136,11 +1135,8 @@ fn glue09_policy_compromise_advisory_superseded_by_builtin_and_vetting_enforceme
         base_report.violations
     );
     assert!(
-        base_report
-            .warnings
-            .iter()
-            .any(|w| w.message.contains("v3.1.0 vetting migration grace")),
-        "expected v3.1.0 vetting migration grace warning; warnings={:?}",
+        base_report.warnings.is_empty(),
+        "batch vetting rollout complete — expected 0 warnings; warnings={:?}",
         base_report.warnings
     );
 
@@ -1216,9 +1212,15 @@ fn glue09_policy_compromise_advisory_superseded_by_builtin_and_vetting_enforceme
         rep_builtin.violations
     );
 
-    // 5. Malformed vetting record triggers hard violations, and once any entry has `vetting`,
-    //    other active pack extensions without `vetting` are also rejected.
+    // 5. Malformed vetting record triggers hard violations, and removing `vetting` from any
+    //    active pack extension is also rejected.
     let mut bad_vetting = base.clone();
+    bad_vetting
+        .extensions
+        .extensions
+        .get_mut("editorconfig.editorconfig")
+        .expect("editorconfig")
+        .vetting = None;
     bad_vetting
         .extensions
         .extensions

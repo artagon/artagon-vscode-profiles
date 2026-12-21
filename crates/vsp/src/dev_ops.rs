@@ -72,7 +72,6 @@ const DEFAULT_PIN_IDS: &[&str] = &[
     "miguelsolorio.fluent-icons",
     "pkief.material-icon-theme",
     "pkief.material-product-icons",
-    "tamasfe.even-better-toml",
 ];
 
 /// Options controlling [`run_dev_pins_with_options`].

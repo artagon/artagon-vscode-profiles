@@ -66,6 +66,7 @@
       "rust-analyzer.workspace.symbol.search.excludeImports": true,
       "rust-analyzer.references.excludeImports": true,
       "rust-analyzer.gotoImplementations.filterAdjacentDerives": true,
+      "rust-analyzer.debug.sourceFileMap": "auto",
 
       "lldb.showDisassembly": "never",
       "lldb.launch.terminal": "integrated",
@@ -85,6 +86,10 @@
       },
 
       "testing.automaticallyOpenPeekView": "failureInVisibleDocument",
+      "sessions.changes.testFilePatterns": {
+        "**/tests.rs": true,
+        "**/*_tests.rs": true
+      },
 
       "[rust]": {
         "editor.defaultFormatter": "rust-lang.rust-analyzer",
@@ -134,6 +139,7 @@
 
       "rust-analyzer.completion.hideDeprecated": true,
       "rust-analyzer.references.excludeTests": true,
+      "rust-analyzer.testExplorer": true,
 
       "workbench.editor.customLabels.patterns": {
         "**/mod.rs": "${dirname}/mod.rs",

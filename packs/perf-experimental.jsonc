@@ -1,0 +1,28 @@
+// Consolidated v2.2 opt-in pack: perf-experimental (capability, Rust-only per D4)
+// Select explicitly via `--with perf-experimental`; never part of any default preset or UX pack.
+// Window reload required after syncing for WASM tokenization and GPU acceleration to take effect.
+{
+  "version": 2,
+  "id": "perf-experimental",
+  "kind": "capability",
+  "description": "Opt-in experimental VS Code WASM TextMate tokenizer and GPU editor renderer (window reload required; validated on macOS Apple Silicon, Linux pending)",
+  "requires": [
+    "core-editor"
+  ],
+  "defaultWith": [],
+  "conflicts": [],
+  "extensions": {
+    "workspace": [],
+    "profile": [],
+    "unwanted": []
+  },
+  "settings": {
+    "workspace": null,
+    "profile": {
+      "editor.textMateWebAssembly": true,
+      "editor.experimentalGpuAcceleration": "on"
+    }
+  },
+  "tasks": null,
+  "detect": null
+}

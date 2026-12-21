@@ -1,0 +1,28 @@
+// Consolidated v2.2 opt-in pack: rust-deep-dive (capability, Rust-only per D4)
+// Select explicitly via `--with rust-deep-dive`; never part of any default preset.
+{
+  "version": 2,
+  "id": "rust-deep-dive",
+  "kind": "capability",
+  "description": "Opt-in high-density rust-analyzer hints and reference lenses (implicit drop hints plus method and enum-variant reference lenses)",
+  "requires": [
+    "rust"
+  ],
+  "defaultWith": [],
+  "conflicts": [],
+  "extensions": {
+    "workspace": [],
+    "profile": [],
+    "unwanted": []
+  },
+  "settings": {
+    "workspace": null,
+    "profile": {
+      "rust-analyzer.inlayHints.implicitDrops.enable": "always",
+      "rust-analyzer.lens.references.method.enable": true,
+      "rust-analyzer.lens.references.enumVariant.enable": true
+    }
+  },
+  "tasks": null,
+  "detect": null
+}

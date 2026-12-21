@@ -873,6 +873,51 @@
       "scope": "application",
       "allowInCompiledProfile": false,
       "effectiveTarget": "default-profile"
+    },
+    "editor.textMateWebAssembly": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "editor.experimentalGpuAcceleration": {
+      "type": "string",
+      "enum": ["off", "on", "editorView"],
+      "scope": "profile"
+    },
+    "git.autoRepositoryDetection": {
+      "type": "string",
+      "allowBoolean": true,
+      "enum": ["subFolders", "openEditors"],
+      "scope": "workspace"
+    },
+    "git.untrackedChanges": {
+      "type": "string",
+      "enum": ["mixed", "separate", "hidden"],
+      "scope": "workspace"
+    },
+    "sessions.changes.testFilePatterns": {
+      "type": "object",
+      "scope": "workspace"
+    },
+    "rust-analyzer.testExplorer": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "rust-analyzer.debug.sourceFileMap": {
+      "type": "string",
+      "scope": "workspace"
+    },
+    "rust-analyzer.inlayHints.implicitDrops.enable": {
+      "type": "string",
+      "enum": ["always", "never", "with_drop_glue"],
+      "scope": "profile"
+    },
+    "rust-analyzer.lens.references.method.enable": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "rust-analyzer.lens.references.enumVariant.enable": {
+      "type": "boolean",
+      "scope": "profile"
     }
   }
 }

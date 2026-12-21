@@ -147,10 +147,12 @@ load test_helper
     [[ "$(jq -r '."json.validate.enable"' "${merged}")" == "true" ]]
     [[ "$(jq -r '."yaml.validate"' "${merged}")" == "true" ]]
     [[ "$(jq -r '."yaml.schemaStore.enable"' "${merged}")" == "true" ]]
-    [[ "$(jq -r '."evenBetterToml.schema.enabled"' "${merged}")" == "true" ]]
+    [[ "$(jq -r '."[toml]"."editor.defaultFormatter"' "${merged}")" == "tombi-toml.tombi" ]]
+    [[ "$(jq 'has("evenBetterToml.schema.enabled")' "${merged}")" == "false" ]]
     [[ "$(jq -r '."xml.server.preferBinary"' "${merged}")" == "true" ]]
     [[ "$(jq -r '."redhat.telemetry.enabled"' "${merged}")" == "false" ]]
     [[ "$(jq 'has("[json]") and has("[jsonc]") and has("[yaml]") and has("[toml]") and has("[xml]")' "${merged}")" == "true" ]]
+    jq -e '.[] | select(.identifier.id == "tombi-toml.tombi")' "${built}/profiles/${p}/extensions.json" >/dev/null
     jq -e '.[] | select(.identifier.id == "mads-hartmann.bash-ide-vscode")' "${built}/profiles/${p}/extensions.json" >/dev/null
     jq -e '.[] | select(.identifier.id == "timonwong.shellcheck")' "${built}/profiles/${p}/extensions.json" >/dev/null
     jq -e '.[] | select(.identifier.id == "mkhl.shfmt")' "${built}/profiles/${p}/extensions.json" >/dev/null

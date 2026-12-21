@@ -32,6 +32,7 @@
 
   "rust-analyzer.completion.hideDeprecated": true,
   "rust-analyzer.references.excludeTests": true,
+  "rust-analyzer.testExplorer": true,
 
   "workbench.editor.customLabels.patterns": {
     "**/mod.rs": "${dirname}/mod.rs",

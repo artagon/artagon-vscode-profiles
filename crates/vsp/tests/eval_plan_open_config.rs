@@ -362,10 +362,10 @@ fn opus06_plan_populates_lock_status_and_would_refuse_and_honors_allow_unlocked(
                 include_empty_targets: true,
             });
         }
-        if let Some(entry) = lockfile.extensions.get_mut("tamasfe.even-better-toml") {
+        if let Some(entry) = lockfile.extensions.get_mut("tombi-toml.tombi") {
             *entry = LockEntry::Tier2(Tier2Lock::Verified {
-                universal: Some(true),
-                version: SemverVersion::parse("0.21.2").expect("semver"),
+                universal: Some(false),
+                version: SemverVersion::parse("1.12.1").expect("semver"),
                 verified_at: None,
             });
         }
@@ -451,7 +451,7 @@ fn opus06_plan_populates_lock_status_and_would_refuse_and_honors_allow_unlocked(
         "pending_refresh Tier 1 pin"
     );
     assert_eq!(
-        status_of(&strict, "tamasfe.even-better-toml").as_deref(),
+        status_of(&strict, "tombi-toml.tombi").as_deref(),
         Some("version"),
         "version-locked Tier 2 pin"
     );

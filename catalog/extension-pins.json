@@ -42,12 +42,6 @@
       "verified_at": "2026-11-24T12:22:45Z",
       "version": "1.7.1",
       "vsix_url": "https://PKief.gallerycdn.vsassets.io/extensions/pkief/material-product-icons/1.7.1/1720860434568/Microsoft.VisualStudio.Services.VSIXPackage"
-    },
-    "tamasfe.even-better-toml": {
-      "sha256": "21b8d66af4285eee31e21a4492f921ab36dffcd859a67f1115d2930274650808",
-      "verified_at": "2026-11-24T12:22:45Z",
-      "version": "0.21.2",
-      "vsix_url": "https://tamasfe.gallerycdn.vsassets.io/extensions/tamasfe/even-better-toml/0.21.2/1734716634992/Microsoft.VisualStudio.Services.VSIXPackage"
     }
   },
   "version": 1

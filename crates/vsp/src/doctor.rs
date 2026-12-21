@@ -16,9 +16,7 @@ use serde_json::Value;
 use crate::exit_codes::{ExitCode, VspError};
 use crate::jsonc::parse_jsonc_value;
 use crate::model::{JsonValueType, TypedJsonValue, WorkspaceCatalog};
-use crate::policy::{
-    audit_workspace_autonomy_settings, is_legacy_autoupdate_false, validate_repository,
-};
+use crate::policy::{audit_workspace_autonomy_settings, validate_repository};
 use crate::provenance::{load_profile_provenance, ProfileProvenance};
 use crate::schema_loader::{LockEntry, LockEntryStatus, LockfileManifest, Tier1Lock, Tier2Lock};
 use crate::settings::RuntimeSettings;
@@ -273,8 +271,8 @@ impl DoctorReport {
 /// 3. Default-profile APPLICATION-scope security keys derived from
 ///    `catalog.policy.default_profile_expectations` layered on the built-in floor
 ///    (`telemetry.telemetryLevel == "off"`,
-///    `security.workspace.trust.untrustedFiles == "prompt"`, and exact JSON boolean
-///    `extensions.autoUpdate == false`).
+///    `security.workspace.trust.untrustedFiles == "prompt"`, and exact JSON string
+///    `extensions.autoUpdate == "off"`).
 /// 4. Conditional XDG RTK shell wrapper audit: emits `PASS` (`optional rtk-terminal wrappers
 ///    not enabled`) when wrappers are absent unless `user_config.defaults.rtk_terminal == true`
 ///    or any synced profile provenance includes `rtk-terminal`.
@@ -800,6 +798,109 @@ pub fn run_doctor_with_host(
     )
 }
 
+/// Evaluation result for Linux `fs.inotify.max_user_watches` vs workspace directory count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxWatcherAssessment {
+    /// Current Linux inotify watcher limit (`fs.inotify.max_user_watches`).
+    pub limit: u64,
+    /// Number of watched subdirectories counted under the selected workspace root.
+    pub watched_dirs: usize,
+    /// `true` when `watched_dirs` exceeds `limit`.
+    pub exceeded: bool,
+    /// Human-readable diagnostic message naming both the limit and watched directory count.
+    pub message: String,
+}
+
+/// Evaluates whether a Linux host's `fs.inotify.max_user_watches` `limit` can cover
+/// `watched_dirs` watched directories in a workspace.
+#[must_use]
+pub fn evaluate_linux_watcher_limit(limit: u64, watched_dirs: usize) -> LinuxWatcherAssessment {
+    let exceeded = (watched_dirs as u64) > limit;
+    let message = if exceeded {
+        format!(
+            "Linux file watcher limit fs.inotify.max_user_watches={limit} is below workspace watched directory count ({watched_dirs}); raise fs.inotify.max_user_watches or sync with --with large-repo"
+        )
+    } else {
+        format!(
+            "Linux file watcher limit fs.inotify.max_user_watches={limit} covers workspace watched directory count ({watched_dirs})"
+        )
+    };
+    LinuxWatcherAssessment {
+        limit,
+        watched_dirs,
+        exceeded,
+        message,
+    }
+}
+
+/// Counts non-symlink directories beneath `workspace_root` that VS Code's file watcher tracks,
+/// skipping `.git`, `node_modules`, and `target` subtrees.
+#[must_use]
+pub fn count_watched_directories(workspace_root: &Path) -> usize {
+    let mut stack = vec![workspace_root.to_path_buf()];
+    let mut count = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if matches!(name, ".git" | "node_modules" | "target") {
+                    continue;
+                }
+            }
+            count += 1;
+            stack.push(path);
+        }
+    }
+    count
+}
+
+fn read_linux_inotify_max_user_watches() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Audits Linux `fs.inotify.max_user_watches` against `workspace_root` and records a
+/// [`DoctorCategory::Host`] finding when `limit_override` or `/proc/sys/fs/inotify/max_user_watches`
+/// is available.
+pub fn audit_linux_watcher_limit(
+    workspace_root: &Path,
+    limit_override: Option<u64>,
+    report: &mut DoctorReport,
+) {
+    let Some(limit) = limit_override.or_else(read_linux_inotify_max_user_watches) else {
+        return;
+    };
+    let watched_dirs = count_watched_directories(workspace_root);
+    let assessment = evaluate_linux_watcher_limit(limit, watched_dirs);
+    report.record(
+        if assessment.exceeded {
+            CheckSeverity::Warn
+        } else {
+            CheckSeverity::Pass
+        },
+        DoctorCategory::Host,
+        assessment.message,
+    );
+}
+
 /// Runs the full read-only `vsp doctor` audit with explicit [`HostOsInfo`],
 /// [`SandboxHostCapability`], and optional workspace root overrides for deterministic offline
 /// testing without mutating process-global state.
@@ -812,6 +913,32 @@ pub fn run_doctor_with_host_and_sandbox(
     host_os: Option<&HostOsInfo>,
     sandbox_capability: Option<&SandboxHostCapability>,
     workspace_root: Option<&Path>,
+) -> DoctorReport {
+    run_doctor_with_overrides(
+        catalog,
+        vscode_data_dir,
+        strict,
+        user_config,
+        host_os,
+        sandbox_capability,
+        workspace_root,
+        None,
+    )
+}
+
+/// Runs the full read-only `vsp doctor` audit with explicit host, sandbox, workspace, and
+/// Linux `fs.inotify.max_user_watches` overrides for deterministic offline testing.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn run_doctor_with_overrides(
+    catalog: &WorkspaceCatalog,
+    vscode_data_dir: Option<&Path>,
+    strict: bool,
+    user_config: Option<&UserConfig>,
+    host_os: Option<&HostOsInfo>,
+    sandbox_capability: Option<&SandboxHostCapability>,
+    workspace_root: Option<&Path>,
+    linux_watcher_limit: Option<u64>,
 ) -> DoctorReport {
     let settings = RuntimeSettings::from_env();
     let mut report = DoctorReport {
@@ -964,6 +1091,15 @@ pub fn run_doctor_with_host_and_sandbox(
         audit_workspace_autonomy(catalog, ws_root, &mut report);
     } else if let Ok(cwd) = std::env::current_dir() {
         audit_workspace_autonomy(catalog, &cwd, &mut report);
+    }
+
+    // 3c. Linux file watcher limit (`fs.inotify.max_user_watches`) check for the selected workspace.
+    if host_os.is_some_and(|h| h.os.eq_ignore_ascii_case("linux")) {
+        if let Some(ws_root) = workspace_root {
+            audit_linux_watcher_limit(ws_root, linux_watcher_limit, &mut report);
+        } else if let Ok(cwd) = std::env::current_dir() {
+            audit_linux_watcher_limit(&cwd, linux_watcher_limit, &mut report);
+        }
     }
 
     // Collect and validate profile names + provenance upfront so both the conditional RTK wrapper
@@ -1547,7 +1683,7 @@ fn audit_default_profile_settings(
         ExpectationSpec {
             key: "extensions.autoUpdate".to_string(),
             expected: TypedJsonValue::String("off".to_string()),
-            reason: "application-scope requires \"off\" (legacy boolean false accepted with migration warning in v3.1.0) to prevent auto-updates advancing install-time VSIX pins".to_string(),
+            reason: "application-scope requires \"off\" to prevent auto-updates advancing install-time VSIX pins".to_string(),
         },
     ];
 
@@ -1593,15 +1729,6 @@ fn audit_default_profile_settings(
                     format!("Default profile {} == {expected_disp}", spec.key),
                 );
             }
-            Some(actual) if is_legacy_autoupdate_false(&spec.key, actual) => {
-                // One-minor v3.1.0 migration grace: Default-profile check passes even under
-                // `--strict` while explicitly warning the user to migrate `false` -> `"off"`.
-                report.record(
-                    CheckSeverity::Pass,
-                    DoctorCategory::DefaultProfile,
-                    "Default profile extensions.autoUpdate == false (migration warning: legacy boolean false is accepted during v3.1.0; set \"off\" before v3.2.0)",
-                );
-            }
             Some(actual) => {
                 let vtype = json_value_type(actual);
                 let actual_disp = if matches!(spec.expected, TypedJsonValue::String(_)) {
@@ -1638,9 +1765,9 @@ fn audit_default_profile_settings(
     }
 
     // Update cooldown expectation (`extensions.autoUpdateDelay >= 24` hours).
-    let auto_update_disabled = obj.get("extensions.autoUpdate").is_some_and(|val| {
-        val.as_str() == Some("off") || is_legacy_autoupdate_false("extensions.autoUpdate", val)
-    });
+    let auto_update_disabled = obj
+        .get("extensions.autoUpdate")
+        .is_some_and(|val| val.as_str() == Some("off"));
     match obj.get("extensions.autoUpdateDelay") {
         Some(actual) => {
             let assessment = evaluate_auto_update_delay(Some(actual));

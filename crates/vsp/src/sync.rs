@@ -1127,6 +1127,11 @@ fn run_profile_sync_with_code(
     let mut user_unlocked_ids: Vec<String> = Vec::new();
     let mut user_unlocked_lc: BTreeSet<String> = BTreeSet::new();
     let mut warnings: Vec<String> = req.user_overlay.warnings.clone();
+    if resolved_modules.iter().any(|m| m == "perf-experimental") {
+        warnings.push(
+            "perf-experimental: window reload required (Developer: Reload Window) for editor.textMateWebAssembly and editor.experimentalGpuAcceleration to take effect".to_string(),
+        );
+    }
     if let Some(p_name) = &preset_name {
         for extra in req.user_overlay.effective_extras(catalog, p_name, req.ai)? {
             let extra_lc = normalize_ext_id_key(&extra.id);
