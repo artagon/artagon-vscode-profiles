@@ -933,10 +933,35 @@ pub fn count_watched_directories_bounded(
 }
 
 fn looks_like_workspace_root(dir: &Path) -> bool {
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    looks_like_workspace_root_with_home(dir, home_dir.as_deref())
+}
+
+fn looks_like_workspace_root_with_home(dir: &Path, home_dir: Option<&Path>) -> bool {
     if dir.parent().is_none() {
         return false;
     }
-    dir.join(".git").exists() || dir.join(".vscode").is_dir()
+    if let Some(home) = home_dir {
+        let same_as_home = match (fs::canonicalize(dir), fs::canonicalize(home)) {
+            (Ok(d), Ok(h)) => d == h,
+            _ => dir == home,
+        };
+        if same_as_home {
+            return false;
+        }
+    }
+    if dir.join(".git").exists() {
+        return true;
+    }
+    let vscode_dir = dir.join(".vscode");
+    [
+        "settings.json",
+        "extensions.json",
+        "tasks.json",
+        "launch.json",
+    ]
+    .iter()
+    .any(|name| vscode_dir.join(name).is_file())
 }
 
 fn read_linux_inotify_max_user_watches() -> Option<u64> {
@@ -1937,11 +1962,42 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let root = tmp.path();
 
-        // Non-workspace directory (no .git or .vscode) and filesystem root are never crawled by cwd fallback.
-        assert!(!looks_like_workspace_root(root));
-        assert!(!looks_like_workspace_root(Path::new("/")));
-        fs::create_dir_all(root.join(".vscode")).expect("mkdir .vscode");
-        assert!(looks_like_workspace_root(root));
+        // Non-workspace directory, filesystem root, bare `.vscode/extensions/`, and `$HOME`
+        // (even with `.vscode/extensions/` or `.vscode/settings.json`) are never crawled by cwd fallback.
+        let fake_home = TempDir::new().expect("fake home");
+        fs::create_dir_all(fake_home.path().join(".vscode/extensions"))
+            .expect("mkdir home .vscode");
+        fs::write(fake_home.path().join(".vscode/argv.json"), "{}\n").expect("write argv.json");
+        assert!(!looks_like_workspace_root_with_home(
+            fake_home.path(),
+            Some(fake_home.path())
+        ));
+        fs::write(fake_home.path().join(".vscode/settings.json"), "{}\n")
+            .expect("write home settings");
+        assert!(!looks_like_workspace_root_with_home(
+            fake_home.path(),
+            Some(fake_home.path())
+        ));
+
+        assert!(!looks_like_workspace_root_with_home(
+            root,
+            Some(fake_home.path())
+        ));
+        assert!(!looks_like_workspace_root_with_home(
+            Path::new("/"),
+            Some(fake_home.path())
+        ));
+        fs::create_dir_all(root.join(".vscode/extensions")).expect("mkdir .vscode/extensions");
+        assert!(
+            !looks_like_workspace_root_with_home(root, Some(fake_home.path())),
+            "bare .vscode/extensions without workspace config file must not trigger workspace crawl"
+        );
+        fs::write(root.join(".vscode/settings.json"), "{}\n").expect("write ws settings");
+        assert!(looks_like_workspace_root_with_home(
+            root,
+            Some(fake_home.path())
+        ));
+        fs::remove_dir_all(root.join(".vscode/extensions")).expect("clean .vscode/extensions");
 
         // Build 20 directories plus a symlink cycle back to root.
         for i in 0..20 {
