@@ -220,7 +220,9 @@ fn retired_legacy_catalog_fails_closed_and_pins_reject_unknown_fields() {
         assert_eq!(err.exit_code(), ExitCode::UsageOrConfig, "{retired}: {err}");
         let msg = err.to_string();
         assert!(
-            msg.contains("retired") && msg.contains("packs/"),
+            msg.contains("retired")
+                && msg.contains("packs/")
+                && msg.contains("rm -rf modules profiles"),
             "{retired}: {msg}"
         );
     }

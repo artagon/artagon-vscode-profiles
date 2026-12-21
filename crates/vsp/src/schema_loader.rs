@@ -2235,19 +2235,25 @@ pub fn load_explicit_catalog_dir(dir: &Path) -> VspResult<WorkspaceCatalog> {
         )));
     }
 
-    // Fail closed whenever retired `modules/` or `profiles/` paths are present — even in a
-    // mixed checkout that also contains `packs/`.
-    if dir.join("modules").symlink_metadata().is_ok()
-        || dir.join("profiles").symlink_metadata().is_ok()
-    {
-        return Err(crate::legacy_loader::retired_legacy_layout_error(dir));
-    }
-
     let has_v2_markers = is_valid_v2_root(dir)
         || dir.join("presets.jsonc").exists()
         || dir.join("packs").exists()
         || dir.join("catalog/extensions.jsonc").exists()
         || dir.join("catalog/policy.jsonc").exists();
+
+    // Fail closed whenever retired `modules/` or `profiles/` paths are present — even in a
+    // mixed checkout that also contains `packs/`.
+    if dir.join("modules").symlink_metadata().is_ok()
+        || dir.join("profiles").symlink_metadata().is_ok()
+    {
+        if has_v2_markers {
+            return Err(VspError::UsageOrConfig(format!(
+                "unsupported retired legacy catalog layout at {}: retired modules/ or profiles/ directory found alongside packs/; if you pulled onto an older checkout, remove leftover directories with `rm -rf modules profiles`",
+                dir.display()
+            )));
+        }
+        return Err(crate::legacy_loader::retired_legacy_layout_error(dir));
+    }
 
     if has_v2_markers {
         return load_from_dir(dir);

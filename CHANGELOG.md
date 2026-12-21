@@ -11,7 +11,7 @@ All notable changes to this project will be documented in this file.
 
 ### Removed
 
-- **Legacy `modules/` and `profiles/` source mirrors:** Removed all 32 `modules/` directories and 15 `profiles/` directories (`git ls-files modules profiles` is enforced empty in CI and pre-commit). External `--catalog <dir>` checkouts containing only the retired v2 `modules/`+`profiles/` layout fail closed with exit `4` and migration guidance naming `packs/` and `presets.jsonc`.
+- **Legacy `modules/` and `profiles/` source mirrors:** Removed all 32 `modules/` directories and 15 `profiles/` directories (`git ls-files modules profiles` is enforced empty in CI and pre-commit) and dropped the obsolete `profiles/*/{extensions,settings}.json` `.gitignore` entries. External `--catalog <dir>` checkouts containing retired v2 `modules/` or `profiles/` directories (alone or mixed with `packs/`) fail closed with exit `4` and migration guidance naming `packs/` and `presets.jsonc` — after pulling onto an existing local checkout, run `rm -rf modules profiles` if untracked legacy build files remain.
 - **Retired Bash compiler scripts:** Removed `scripts/lib/{compiler,module-resolver,compose-extensions,catalog,extension-id,jsonc-merge,legacy-profile-name,vscode-storage,vsix-pin}.sh`, `scripts/{compose-settings,detect-toolchain,export-profiles,import-profile,install-extensions,install-workspace,migrate-catalog,open-profiles,refresh-pins,setup-java-toolchain,check-extension-compatibility}.sh`, and `scripts/tests/bats/module-resolver.bats` (full DAG coverage verified in `crates/vsp/tests/`).
 
 ## [3.2.0] - 2026-12-21

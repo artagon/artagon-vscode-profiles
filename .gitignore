@@ -22,8 +22,6 @@ scratch/
 /target/
 /dist/
 
-# Generated compiled artifacts — built on demand via `vsp dev dist` / `vspcli build`
+# Generated compiled artifacts — built on demand via `vsp dev dist` / `vsp export`
 /_merged/
 /exports/
-profiles/*/extensions.json
-profiles/*/settings.json
