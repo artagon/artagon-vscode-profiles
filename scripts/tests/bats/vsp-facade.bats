@@ -46,7 +46,7 @@ vsp() {
 
   run env PATH="${bin_dir}:${PATH}" vsp --version
   [[ "${status}" -eq 0 ]]
-  [[ "${output}" == *"vsp 3.1.0"* ]]
+  [[ "${output}" == *"vsp 3.2.0"* ]]
 
   run env PATH="${bin_dir}:${PATH}" vsp self path
   [[ "${status}" -eq 0 ]]
@@ -399,5 +399,5 @@ WRAP
   run env VSP_BIN="${wrapper}" "${REPO_ROOT}/bin/vsp" --version
   [[ "${status}" -eq 0 ]]
   [[ "${output}" == *"FACADE_WRAP vsp_bin=unset"* ]]
-  [[ "${output}" == *"vsp 3.1.0"* ]]
+  [[ "${output}" == *"vsp 3.2.0"* ]]
 }

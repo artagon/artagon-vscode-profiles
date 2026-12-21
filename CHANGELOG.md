@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-21
+
 ### Added
 
 - **Rust-only opt-in packs (`packs/` only, zero `modules/` mirrors):** Added `rust-deep-dive` (implicit drop hints + method/enum-variant reference lenses), `perf-experimental` (VS Code WASM TextMate tokenizer + GPU renderer with window reload notice in `vsp diff` and `vsp sync`), and `large-repo` (`git.autoRepositoryDetection: "openEditors"`, `git.untrackedChanges: "separate"`, and disjoint `/**`-terminated vendored/dependency watcher excludes). Zero effect on the 15 default presets.

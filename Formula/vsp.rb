@@ -14,7 +14,7 @@
 class Vsp < Formula
   desc "Unified CLI and deterministic profile compiler for Artagon VS Code profiles"
   homepage "https://github.com/Artagon/artagon-vscode-profiles"
-  version "3.1.0"
+  version "3.2.0"
   # This value mirrors the root MIT `LICENSE` file and `license` in `[workspace.package]`
   # of `Cargo.toml`. Release tarballs bundle `LICENSE` at the archive root, where Homebrew
   # installs it automatically. Keep `LICENSE`, `Cargo.toml`, and this value aligned.
