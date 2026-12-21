@@ -47,7 +47,7 @@ if [[ -n "${staged_added_modified}" ]]; then
   while IFS= read -r path; do
     [[ -n "${path}" ]] || continue
     case "${path}" in
-      _merged/*|exports/*|profiles/*/extensions.json|profiles/*/settings.json)
+      _merged/*|exports/*|modules/*|profiles/*)
         if [[ -z "${forbidden_staged}" ]]; then
           forbidden_staged="${path}"
         else
@@ -60,12 +60,12 @@ fi
 
 if [[ -n "${forbidden_staged}" ]]; then
   cat >&2 <<EOF
-pre-commit: refusing to commit generated artifacts (built on demand since v2.2.0):
+pre-commit: refusing to commit generated artifacts or retired legacy layout paths:
 
 ${forbidden_staged}
 
-Unstage these paths ('git reset HEAD -- _merged exports profiles/*/extensions.json profiles/*/settings.json')
-and commit only source files (packs/, presets.jsonc, catalog/, vsp.lock.json, modules/, profiles/*/profile.json).
+Unstage these paths ('git reset HEAD -- _merged exports modules profiles')
+and commit only canonical source files (packs/, presets.jsonc, catalog/, vsp.lock.json).
 EOF
   exit 1
 fi
@@ -96,17 +96,21 @@ if ! git -C "${ROOT}" checkout-index -a -f --prefix="${STAGE_DIR}/"; then
   exit 1
 fi
 
-# 3. Validate staged catalog, packs, modules, presets, lockfile, and security invariants.
+# 3. Validate staged catalog, packs, presets, lockfile, and security invariants.
 if [[ ! -f "${STAGE_DIR}/scripts/validate-json.sh" ]]; then
   echo "pre-commit: missing scripts/validate-json.sh in staged index" >&2
   exit 1
 fi
-run "validating staged catalog, modules, packs, and profiles" \
+run "validating staged catalog, packs, presets, and lockfile" \
   env VSPCLI_ROOT="${STAGE_DIR}" VSPCLI_STAGED_TREE=1 "${BASH}" "${STAGE_DIR}/scripts/validate-json.sh"
 
-# 4. ShellCheck staged bin/vsp when shellcheck is available.
-if [[ -f "${STAGE_DIR}/bin/vsp" ]] && command -v shellcheck >/dev/null 2>&1; then
-  run "shellchecking staged bin/vsp" shellcheck --exclude=SC1091 "${STAGE_DIR}/bin/vsp"
+# 4. ShellCheck staged bin/vsp and scripts/vspcli when shellcheck is available.
+if command -v shellcheck >/dev/null 2>&1; then
+  for shim in bin/vsp scripts/vspcli; do
+    if [[ -f "${STAGE_DIR}/${shim}" ]]; then
+      run "shellchecking staged ${shim}" shellcheck --exclude=SC1091 "${STAGE_DIR}/${shim}"
+    fi
+  done
 fi
 
 # 5. Run Rust tests and v3 catalog validation against staged bytes when relevant files are staged.
