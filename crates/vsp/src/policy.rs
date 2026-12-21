@@ -174,6 +174,9 @@ pub struct SettingsInventoryAudit {
     pub total_pack_extensions: usize,
     /// Undeclared pack setting keys discovered as `(pack_id, setting_key)` pairs.
     pub unknown_keys: Vec<(String, String)>,
+    /// Default-valued pack setting keys not covered by `pinnedByIntent` as
+    /// `(pack_id, setting_key)` pairs.
+    pub redundant_keys: Vec<(String, String)>,
 }
 
 /// Audits a [`SettingsInventoryManifest`] offline against `catalog`'s policy baseline,
@@ -315,6 +318,9 @@ pub fn audit_settings_inventory(
     out.pack_coverage_complete = inventory.is_pack_coverage_complete(&pack_ext_ids);
 
     for def in catalog.modules.values() {
+        let pinned_for_pack = catalog.pinned_by_intent_for_pack(&def.manifest.id);
+        let enforce_no_redundant =
+            def.manifest.id == "rust" || pinned_for_pack.is_some_and(|m| !m.is_empty());
         for (scope_name, rel_opt, map_opt) in [
             (
                 "workspace",
@@ -357,12 +363,57 @@ pub fn audit_settings_inventory(
                         top_key,
                         &mut out,
                     );
+                    if enforce_no_redundant {
+                        check_inventory_redundant_pack_key(
+                            inventory,
+                            &def.manifest.id,
+                            &src,
+                            top_key,
+                            val,
+                            pinned_for_pack,
+                            &mut out,
+                        );
+                    }
                 }
             }
         }
     }
 
     out
+}
+
+fn check_inventory_redundant_pack_key(
+    inventory: &SettingsInventoryManifest,
+    pack_id: &str,
+    src: &str,
+    setting_key: &str,
+    val: &Value,
+    pinned_for_pack: Option<&BTreeMap<String, String>>,
+    out: &mut SettingsInventoryAudit,
+) {
+    let Some(entry) = inventory.lookup_setting(setting_key) else {
+        return;
+    };
+    if entry.default.as_ref() != Some(val) {
+        return;
+    }
+    let is_pinned = pinned_for_pack
+        .and_then(|m| m.get(setting_key))
+        .is_some_and(|reason| !reason.trim().is_empty());
+    if is_pinned {
+        return;
+    }
+    out.redundant_keys
+        .push((pack_id.to_string(), setting_key.to_string()));
+    out.violations.push(PolicyViolation::with_details(
+        src,
+        setting_key,
+        ValidationCode::PolicyViolation,
+        format!(
+            "pack '{pack_id}' sets redundant default-valued setting '{setting_key}' (matches locked default {val} from {}); remove it or declare a reason in pinnedByIntent",
+            entry.source.as_deref().unwrap_or("inventory")
+        ),
+    ));
 }
 
 fn check_inventory_pack_key(

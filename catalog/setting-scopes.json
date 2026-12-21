@@ -451,6 +451,14 @@
       "type": "boolean",
       "scope": "profile"
     },
+    "workbench.editor.customLabels.enabled": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "workbench.editor.customLabels.patterns": {
+      "type": "object",
+      "scope": "profile"
+    },
     "workbench.localHistory.enabled": {
       "type": "boolean",
       "scope": "profile"

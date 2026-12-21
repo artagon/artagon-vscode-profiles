@@ -1263,6 +1263,12 @@ pub struct RawPackFile {
     #[serde_as(as = "DefaultOnNull")]
     #[garde(dive)]
     pub retire_on_switch: PackRetireOnSwitch,
+    /// Settings intentionally pinned at their upstream manifest default value, mapped to a
+    /// non-empty human-readable reason (accepted by the inventory redundancy check).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub pinned_by_intent: BTreeMap<String, String>,
     /// Relative paths to bundled script assets (validated into [`SafeRelPath`] as exit `5` in Phase 2).
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
@@ -2268,8 +2274,12 @@ fn load_catalog_from_slices(
     };
 
     // 5. Discover and parse packs/** (single-file packs/<id>.jsonc & directory packs/<id>/<id>.jsonc).
-    let (mut modules, retire_on_switch, pack_scripts) =
-        parse_packs_from_snapshot(&root_label, files, collect_scripts)?;
+    let ParsedPacks {
+        mut modules,
+        retire_on_switch,
+        pinned_by_intent,
+        pack_scripts,
+    } = parse_packs_from_snapshot(&root_label, files, collect_scripts)?;
 
     // Synthesize virtual `default` UX preset (`{}` profile settings, zero dummy file on disk)
     // and ensure symmetric UX conflict declarations with all loaded UX packs.
@@ -2368,6 +2378,7 @@ fn load_catalog_from_slices(
             .collect(),
         policy: Some(policy),
         retire_on_switch,
+        pinned_by_intent,
         lockfile: Some(lockfile),
         group_order: raw_exts.group_order,
         settings_inventory,
@@ -2741,17 +2752,18 @@ fn strip_settings_metadata(mut map: Map<String, Value>) -> Map<String, Value> {
     map
 }
 
-type ParsedPacksResult = (
-    BTreeMap<String, ModuleDefinition>,
-    BTreeMap<String, PackRetireOnSwitch>,
-    BTreeMap<String, BTreeMap<String, Vec<u8>>>,
-);
+struct ParsedPacks {
+    modules: BTreeMap<String, ModuleDefinition>,
+    retire_on_switch: BTreeMap<String, PackRetireOnSwitch>,
+    pinned_by_intent: BTreeMap<String, BTreeMap<String, String>>,
+    pack_scripts: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+}
 
 fn parse_packs_from_snapshot(
     root_label: &Path,
     files: &BTreeMap<&str, &[u8]>,
     collect_scripts: bool,
-) -> VspResult<ParsedPacksResult> {
+) -> VspResult<ParsedPacks> {
     let mut pack_manifests: Vec<(&str, &str, &str, PathBuf, &[u8])> = Vec::new();
     let mut dir_pack_assets: BTreeMap<&str, BTreeMap<String, &[u8]>> = BTreeMap::new();
 
@@ -2808,6 +2820,7 @@ fn parse_packs_from_snapshot(
 
     let mut modules = BTreeMap::new();
     let mut retire_on_switch = BTreeMap::new();
+    let mut pinned_by_intent = BTreeMap::new();
     let mut pack_scripts = BTreeMap::new();
 
     for (expected_id, rel_path, manifest_file, pack_dir, bytes) in pack_manifests {
@@ -2858,6 +2871,47 @@ fn parse_packs_from_snapshot(
             }
         }
 
+        let pinned_path = FieldPath::from_key("pinnedByIntent");
+        for (pin_key, reason) in &raw.pinned_by_intent {
+            if pin_key.trim().is_empty() {
+                acc.push(
+                    pinned_path.clone(),
+                    ValidationCode::ValueConstraint,
+                    ErrorClass::Config,
+                    "pinnedByIntent key must be non-empty".to_string(),
+                );
+                continue;
+            }
+            if reason.trim().is_empty() {
+                acc.push(
+                    pinned_path.with_key(pin_key),
+                    ValidationCode::ValueConstraint,
+                    ErrorClass::Config,
+                    format!("pinnedByIntent entry '{pin_key}' must include a non-empty reason"),
+                );
+            }
+            let in_ws = raw
+                .settings
+                .workspace
+                .as_ref()
+                .is_some_and(|m| m.contains_key(pin_key));
+            let in_prof = raw
+                .settings
+                .profile
+                .as_ref()
+                .is_some_and(|m| m.contains_key(pin_key));
+            if !in_ws && !in_prof {
+                acc.push(
+                    pinned_path.with_key(pin_key),
+                    ValidationCode::CrossFieldConflict,
+                    ErrorClass::Config,
+                    format!(
+                        "pinnedByIntent entry '{pin_key}' is not set in settings.workspace or settings.profile"
+                    ),
+                );
+            }
+        }
+
         acc.finish_vsp()?;
 
         let workspace_settings = raw.settings.workspace.map(strip_settings_metadata);
@@ -2890,6 +2944,9 @@ fn parse_packs_from_snapshot(
 
         if !raw.retire_on_switch.is_empty() {
             retire_on_switch.insert(raw.id.clone(), raw.retire_on_switch);
+        }
+        if !raw.pinned_by_intent.is_empty() {
+            pinned_by_intent.insert(raw.id.clone(), raw.pinned_by_intent);
         }
 
         let settings_refs = ModuleSettingsRefs {
@@ -2926,7 +2983,12 @@ fn parse_packs_from_snapshot(
         );
     }
 
-    Ok((modules, retire_on_switch, pack_scripts))
+    Ok(ParsedPacks {
+        modules,
+        retire_on_switch,
+        pinned_by_intent,
+        pack_scripts,
+    })
 }
 
 fn validate_and_map_lockfile(

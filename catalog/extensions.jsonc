@@ -961,6 +961,13 @@
       "status": "active",
       "universal": true
     },
+    "swellaby.vscode-rust-test-adapter": {
+      "publisher": "swellaby",
+      "group": "Rust",
+      "status": "retired",
+      "universal": true,
+      "notes": "Unmaintained Rust test adapter (stale ~5 years); rust-analyzer run/debug lenses handle tests natively"
+    },
     "tamasfe.even-better-toml": {
       "publisher": "tamasfe",
       "group": "General",

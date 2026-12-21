@@ -275,6 +275,9 @@ pub struct WorkspaceCatalog {
     /// Declarative `retireOnSwitch` rules indexed by pack ID from v2.2 `packs/*.jsonc`.
     /// Empty for the legacy repository layout.
     pub retire_on_switch: BTreeMap<String, crate::schema_loader::PackRetireOnSwitch>,
+    /// Declarative `pinnedByIntent` maps (`setting_key -> reason`) indexed by pack ID from v2.2
+    /// `packs/*.jsonc`. Empty for the legacy repository layout.
+    pub pinned_by_intent: BTreeMap<String, BTreeMap<String, String>>,
     /// Parsed 4-tier per-platform VSIX lockfile from `vsp.lock.json` (`Some` for v2.2
     /// catalogs; `None` for the legacy repository layout).
     pub lockfile: Option<crate::schema_loader::LockfileManifest>,
@@ -354,6 +357,12 @@ impl WorkspaceCatalog {
     #[must_use]
     pub const fn is_v2_layout(&self) -> bool {
         self.policy.is_some()
+    }
+
+    /// Returns the `pinnedByIntent` map (`setting_key -> reason`) declared by `pack_id`, if any.
+    #[must_use]
+    pub fn pinned_by_intent_for_pack(&self, pack_id: &str) -> Option<&BTreeMap<String, String>> {
+        self.pinned_by_intent.get(pack_id)
     }
 
     /// Returns `true` when the publisher of `ext_id` is in

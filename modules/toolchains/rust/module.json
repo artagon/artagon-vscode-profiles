@@ -19,7 +19,8 @@
       "serayuzgur.crates",
       "barbosshack.crates-io",
       "dustypomerleau.rust-syntax",
-      "jscearcy.rust-doc-viewer"
+      "jscearcy.rust-doc-viewer",
+      "swellaby.vscode-rust-test-adapter"
     ]
   },
   "settings": {

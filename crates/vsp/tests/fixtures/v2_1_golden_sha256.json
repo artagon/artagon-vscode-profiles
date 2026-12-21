@@ -23,7 +23,7 @@
     "java-maven": "319fd47b96256666eacda90e0b5791dd51005db1ca1b800b6ee6358291e4d031",
     "java-spring": "082b79869dbc35f8ae67ec60b39d6f23273451b055c8c02fc66a5f98bb3853f0",
     "python": "08f3b54eceaa18e40c9f9c79d21a73c0a100ea3a95ea731381e5e254c096ed7a",
-    "rust": "283d51efe43506cb8d0ebfb8b41a6148c1ac075ebfdd5069e7a11602a4bc5fde",
+    "rust": "fdb64dc711277fe5b7c4cec2b1d903dac20218d5b2398f2106b88294cf799192",
     "shell": "b4018cf85295763dc711843c5555be5e758f0f310bc68304afc6656fefc5c989"
   },
   "profile_extensions": {
@@ -57,7 +57,7 @@
     "java-maven.code-profile": "355e8004dc0a5bbb31c4f8acc6b2d614a42b14ced2ba2e4363b22d116a12e2fa",
     "java-spring.code-profile": "dd85a45e9d467e0b4efe2412c82f27e9bff3688d16e38de1ad8fcc26d31ecc5c",
     "python.code-profile": "ec601046f0fd6ecef9f058575448e00374c2fef8feebf47de7a4aa4a67e61dc0",
-    "rust.code-profile": "a94bf9f81d7bb4169dd95901a92ef99830df87f393a32d1c135cc68acd1164c6",
+    "rust.code-profile": "abc38f962b2ad90b5b1ac38ac973e05aca419158e88b5661b79faa13fe11b868",
     "shell.code-profile": "e312efa6c697d33d14972b45b9265ef205457b81f4533cd0d8e92add0275a227"
   },
   "legacy_aliases": {
@@ -84,8 +84,8 @@
     "web-astro-crisp.code-profile": "astro.code-profile",
     "web-astro-retina.code-profile": "astro.code-profile"
   },
-  "exports_sha256sums_15_sha256": "5371404f16bd7523f19979ca524f00b1022f0945a18ed4ffba0b473909b4fd8d",
-  "dist_sha256sums_sha256": "da0b0f76873ce370168163bfcd91d056a2a305aaaefbb3f92c240d3e940717e2",
+  "exports_sha256sums_15_sha256": "e3e4761a556d1608fd7d9208d3270327952a6d5183630994b474bca70da60c6d",
+  "dist_sha256sums_sha256": "ca518841616a5e3ebafcb6d812edc1b08dad77f8fe8dfbfa80d609d88bbbfba9",
   "dist_sha256sums": {
     "ai-copilot.code-profile": "6d5c8c4ab7f7a15ed1df941eeade7b8950b6fd50c9554fbd9db28adb8ed89c4b",
     "ai-plus-crisp.code-profile": "f56a340a0d473f24657edff05474c773b2ef9204c2b56fd05c86e848c62f11ba",
@@ -118,9 +118,9 @@
     "java-spring-retina.code-profile": "dd85a45e9d467e0b4efe2412c82f27e9bff3688d16e38de1ad8fcc26d31ecc5c",
     "java-spring.code-profile": "dd85a45e9d467e0b4efe2412c82f27e9bff3688d16e38de1ad8fcc26d31ecc5c",
     "python.code-profile": "ec601046f0fd6ecef9f058575448e00374c2fef8feebf47de7a4aa4a67e61dc0",
-    "rust-profile-crisp.code-profile": "a94bf9f81d7bb4169dd95901a92ef99830df87f393a32d1c135cc68acd1164c6",
-    "rust-profile-retina.code-profile": "a94bf9f81d7bb4169dd95901a92ef99830df87f393a32d1c135cc68acd1164c6",
-    "rust.code-profile": "a94bf9f81d7bb4169dd95901a92ef99830df87f393a32d1c135cc68acd1164c6",
+    "rust-profile-crisp.code-profile": "abc38f962b2ad90b5b1ac38ac973e05aca419158e88b5661b79faa13fe11b868",
+    "rust-profile-retina.code-profile": "abc38f962b2ad90b5b1ac38ac973e05aca419158e88b5661b79faa13fe11b868",
+    "rust.code-profile": "abc38f962b2ad90b5b1ac38ac973e05aca419158e88b5661b79faa13fe11b868",
     "shell.code-profile": "e312efa6c697d33d14972b45b9265ef205457b81f4533cd0d8e92add0275a227",
     "web-astro-crisp.code-profile": "3b0e254332510cc3de739fee097dd80ceac10e2c0845d9ff6dfb768ce747455e",
     "web-astro-retina.code-profile": "3b0e254332510cc3de739fee097dd80ceac10e2c0845d9ff6dfb768ce747455e"
