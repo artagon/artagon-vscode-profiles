@@ -944,6 +944,13 @@ fn run_user_default_sync(
     )?;
     write_file_atomic(&settings_path, merged.as_bytes(), 0o600, true)?;
 
+    let mut warnings = req.user_overlay.warnings.clone();
+    if resolved_modules.iter().any(|m| m == "perf-experimental") {
+        warnings.push(
+            "perf-experimental: window reload required (Developer: Reload Window) for editor.textMateWebAssembly and editor.experimentalGpuAcceleration to take effect".to_string(),
+        );
+    }
+
     // A settings-only sync verifies no extension, so it preserves earlier bypass records.
     let prov = ProfileProvenance {
         version: 1,
@@ -977,7 +984,7 @@ fn run_user_default_sync(
         repaired_pins: Vec::new(),
         storage_mutated: false,
         unlocked_bypass: false,
-        warnings: req.user_overlay.warnings.clone(),
+        warnings,
         ext_errors: Vec::new(),
     })
 }

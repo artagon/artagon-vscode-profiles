@@ -18,7 +18,8 @@ use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
 use vsp::doctor::{
-    run_doctor_with_overrides, CheckSeverity, DoctorCategory, HostOsInfo, SandboxHostCapability,
+    count_watched_directories_bounded, run_doctor_with_overrides, CheckSeverity, DoctorCategory,
+    HostOsInfo, SandboxHostCapability,
 };
 use vsp::exit_codes::ExitCode;
 use vsp::model::{ExtensionStatus, UxPreset};
@@ -414,6 +415,62 @@ fn task_7_3_7_4_7_5_7_6_rust_validated_additions_and_rust_only_opt_in_packs() {
             }),
             "perf-experimental sync must emit reload notice: {sync_warnings:#?}"
         );
+
+        // Also verify `--user` plan AND `--user` sync emit the same `perf-experimental` reload notice.
+        let user_plan = compute_plan(
+            &catalog,
+            &PlanOptions {
+                user: true,
+                with_modules: vec!["perf-experimental".to_string()],
+                vscode_data_dir: Some(data_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("compute --user perf plan");
+        assert!(
+            user_plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("perf-experimental") && w.contains("Reload Window")),
+            "--user perf-experimental plan must emit reload notice: {:?}",
+            user_plan.warnings
+        );
+
+        let user_sync_out = Command::new(vsp_bin())
+            .args([
+                "--vscode-data-dir",
+                data_dir.to_str().expect("utf8"),
+                "sync",
+                "--user",
+                "--with",
+                "perf-experimental",
+                "--no-rtk",
+                "--json",
+            ])
+            .env("PATH", &bin_dir)
+            .env("HOME", sync_tmp.path())
+            .env("XDG_CONFIG_HOME", sync_tmp.path().join("cfg"))
+            .env("XDG_STATE_HOME", sync_tmp.path().join("state"))
+            .output()
+            .expect("run vsp sync --user --with perf-experimental");
+        assert_eq!(
+            user_sync_out.status.code(),
+            Some(0),
+            "--user perf-experimental sync must exit 0; stderr={}",
+            String::from_utf8_lossy(&user_sync_out.stderr)
+        );
+        let user_sync_json: Value =
+            serde_json::from_slice(&user_sync_out.stdout).expect("parse user sync json");
+        let user_sync_warnings = user_sync_json["warnings"]
+            .as_array()
+            .expect("user sync warnings array");
+        assert!(
+            user_sync_warnings.iter().any(|w| {
+                w.as_str()
+                    .is_some_and(|s| s.contains("perf-experimental") && s.contains("Reload Window"))
+            }),
+            "--user perf-experimental sync must emit reload notice: {user_sync_warnings:#?}"
+        );
     }
 
     // Task 7.6: `--with large-repo` sets openEditors, separate, and disjoint /** watcher excludes.
@@ -550,6 +607,50 @@ fn task_7_7_experimental_settings_register_enforces_baseline_recheck_and_registr
         "unregistered experimental setting in pack must fail validation: {:?}",
         unreg_rep.violations
     );
+
+    // 3. Clearing `policy.experimental_settings` fails closed (never bypasses registration).
+    let mut cleared = base.clone();
+    cleared
+        .policy
+        .as_mut()
+        .expect("policy")
+        .experimental_settings
+        .clear();
+    let cleared_rep = validate_repository(&cleared);
+    for expected_key in [
+        "extensions.experimental.affinity",
+        "editor.textMateWebAssembly",
+        "editor.experimentalGpuAcceleration",
+    ] {
+        assert!(
+            cleared_rep.violations.iter().any(|v| {
+                v.message.contains(expected_key) && v.message.contains("experimentalSettings")
+            }),
+            "emptying experimentalSettings must still reject {expected_key}: {:?}",
+            cleared_rep.violations
+        );
+    }
+
+    // 4. Task 7.10: with 103/103 pack coverage in embedded settings-inventory.json, an unknown
+    //    pack key fails validation as a hard violation (not a warning).
+    let mut unknown_key_cat = base.clone();
+    unknown_key_cat
+        .modules
+        .get_mut("core-editor")
+        .expect("core-editor")
+        .profile_settings
+        .as_mut()
+        .expect("profile settings")
+        .insert("totally.unknown.group7SettingKey".to_string(), json!(true));
+    let unknown_rep = validate_repository(&unknown_key_cat);
+    assert!(
+        unknown_rep
+            .violations
+            .iter()
+            .any(|v| v.message.contains("totally.unknown.group7SettingKey")),
+        "unknown pack key must fail hard against 103/103 settings inventory: {:?}",
+        unknown_rep.violations
+    );
 }
 
 #[test]
@@ -651,6 +752,14 @@ fn task_7_9_linux_inotify_watcher_limit_doctor_check_below_and_above_directory_c
     for i in 0..12 {
         fs::create_dir_all(ws.join(format!("crates/mod-{i}"))).expect("mkdir crate");
     }
+    // Add a symlink cycle back to workspace root to verify traversal never loops or counts symlinks.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&ws, ws.join("crates/loop-back")).expect("symlink cycle");
+    }
+    let early = count_watched_directories_bounded(&ws, 5);
+    assert_eq!(early.count, 6);
+    assert!(early.truncated);
 
     // Clean Default profile so only watcher limit determines pass vs warn.
     let data_dir = tmp.path().join("vscode-data");
@@ -676,7 +785,7 @@ fn task_7_9_linux_inotify_watcher_limit_doctor_check_below_and_above_directory_c
         detail: "sandbox ok".to_string(),
     };
 
-    // 1. Limit below workspace directory count -> WARN under Host citing both numbers (fails --strict).
+    // 1. Limit below workspace directory count -> WARN under Host stopping early at >=6 (fails --strict).
     let low_rep = run_doctor_with_overrides(
         &catalog,
         Some(&data_dir),
@@ -697,9 +806,9 @@ fn task_7_9_linux_inotify_watcher_limit_doctor_check_below_and_above_directory_c
     assert_eq!(low_check.severity, CheckSeverity::Warn, "{low_check:?}");
     assert!(
         low_check.message.contains("5")
-            && low_check.message.contains("13") // crates + 12 mod-* dirs (.git & target skipped)
+            && low_check.message.contains(">=6")
             && low_check.message.contains("large-repo"),
-        "watcher warn must report limit, counted dirs, and remediation: {low_check:?}"
+        "watcher warn must report limit, early-bounded count (>=6), and remediation: {low_check:?}"
     );
     assert!(low_rep.warns > 0);
 

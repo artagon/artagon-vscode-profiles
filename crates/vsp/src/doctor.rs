@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -798,16 +798,35 @@ pub fn run_doctor_with_host(
     )
 }
 
+/// Maximum directory depth traversed by [`count_watched_directories_bounded`].
+pub const MAX_LINUX_WATCHER_WALK_DEPTH: usize = 32;
+/// Hard ceiling on directories traversed by [`count_watched_directories_bounded`] even when the
+/// host `fs.inotify.max_user_watches` limit is very high.
+pub const MAX_LINUX_WATCHER_WALK_DIRS: usize = 200_000;
+
+/// Result of counting watched directories beneath a workspace root with early-exit bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchedDirectoryCount {
+    /// Number of non-symlink directories counted before completing or stopping at the bound.
+    pub count: usize,
+    /// `true` when traversal stopped early because the directory bound or depth cap was reached.
+    pub truncated: bool,
+}
+
 /// Evaluation result for Linux `fs.inotify.max_user_watches` vs workspace directory count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LinuxWatcherAssessment {
     /// Current Linux inotify watcher limit (`fs.inotify.max_user_watches`).
     pub limit: u64,
-    /// Number of watched subdirectories counted under the selected workspace root.
+    /// Number of watched subdirectories counted under the selected workspace root (a lower bound
+    /// when [`Self::truncated`] is `true`).
     pub watched_dirs: usize,
     /// `true` when `watched_dirs` exceeds `limit`.
     pub exceeded: bool,
+    /// `true` when traversal stopped early due to the limit, hard directory ceiling, or depth cap.
+    #[serde(default)]
+    pub truncated: bool,
     /// Human-readable diagnostic message naming both the limit and watched directory count.
     pub message: String,
 }
@@ -816,31 +835,72 @@ pub struct LinuxWatcherAssessment {
 /// `watched_dirs` watched directories in a workspace.
 #[must_use]
 pub fn evaluate_linux_watcher_limit(limit: u64, watched_dirs: usize) -> LinuxWatcherAssessment {
+    evaluate_linux_watcher_limit_bounded(
+        limit,
+        WatchedDirectoryCount {
+            count: watched_dirs,
+            truncated: false,
+        },
+    )
+}
+
+/// Evaluates whether a Linux host's `fs.inotify.max_user_watches` `limit` can cover a
+/// [`WatchedDirectoryCount`] result, formatting capped counts as `>=N`.
+#[must_use]
+pub fn evaluate_linux_watcher_limit_bounded(
+    limit: u64,
+    counted: WatchedDirectoryCount,
+) -> LinuxWatcherAssessment {
+    let watched_dirs = counted.count;
     let exceeded = (watched_dirs as u64) > limit;
+    let count_label = if counted.truncated {
+        format!(">={watched_dirs}")
+    } else {
+        watched_dirs.to_string()
+    };
     let message = if exceeded {
         format!(
-            "Linux file watcher limit fs.inotify.max_user_watches={limit} is below workspace watched directory count ({watched_dirs}); raise fs.inotify.max_user_watches or sync with --with large-repo"
+            "Linux file watcher limit fs.inotify.max_user_watches={limit} is below workspace watched directory count ({count_label}); raise fs.inotify.max_user_watches or sync with --with large-repo"
+        )
+    } else if counted.truncated {
+        format!(
+            "Linux file watcher limit fs.inotify.max_user_watches={limit} covers workspace watched directory count ({count_label}, traversal bound reached)"
         )
     } else {
         format!(
-            "Linux file watcher limit fs.inotify.max_user_watches={limit} covers workspace watched directory count ({watched_dirs})"
+            "Linux file watcher limit fs.inotify.max_user_watches={limit} covers workspace watched directory count ({count_label})"
         )
     };
     LinuxWatcherAssessment {
         limit,
         watched_dirs,
         exceeded,
+        truncated: counted.truncated,
         message,
     }
 }
 
 /// Counts non-symlink directories beneath `workspace_root` that VS Code's file watcher tracks,
-/// skipping `.git`, `node_modules`, and `target` subtrees.
+/// skipping `.git`, `node_modules`, and `target` subtrees, bounded by [`MAX_LINUX_WATCHER_WALK_DIRS`]
+/// and [`MAX_LINUX_WATCHER_WALK_DEPTH`].
 #[must_use]
 pub fn count_watched_directories(workspace_root: &Path) -> usize {
-    let mut stack = vec![workspace_root.to_path_buf()];
+    count_watched_directories_bounded(workspace_root, MAX_LINUX_WATCHER_WALK_DIRS).count
+}
+
+/// Counts non-symlink directories beneath `workspace_root`, stopping as soon as the count exceeds
+/// `max_dirs` (or reaches [`MAX_LINUX_WATCHER_WALK_DIRS`] / [`MAX_LINUX_WATCHER_WALK_DEPTH`]) so
+/// `vsp doctor` never performs unbounded directory walks.
+#[must_use]
+pub fn count_watched_directories_bounded(
+    workspace_root: &Path,
+    max_dirs: usize,
+) -> WatchedDirectoryCount {
+    let stop_after = max_dirs.min(MAX_LINUX_WATCHER_WALK_DIRS);
+    let mut stack: Vec<(PathBuf, usize)> = vec![(workspace_root.to_path_buf(), 0)];
     let mut count = 0usize;
-    while let Some(dir) = stack.pop() {
+    let mut truncated = false;
+    while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -858,10 +918,25 @@ pub fn count_watched_directories(workspace_root: &Path) -> usize {
                 }
             }
             count += 1;
-            stack.push(path);
+            if count > stop_after {
+                truncated = true;
+                return WatchedDirectoryCount { count, truncated };
+            }
+            if depth + 1 >= MAX_LINUX_WATCHER_WALK_DEPTH {
+                truncated = true;
+            } else {
+                stack.push((path, depth + 1));
+            }
         }
     }
-    count
+    WatchedDirectoryCount { count, truncated }
+}
+
+fn looks_like_workspace_root(dir: &Path) -> bool {
+    if dir.parent().is_none() {
+        return false;
+    }
+    dir.join(".git").exists() || dir.join(".vscode").is_dir()
 }
 
 fn read_linux_inotify_max_user_watches() -> Option<u64> {
@@ -888,8 +963,9 @@ pub fn audit_linux_watcher_limit(
     let Some(limit) = limit_override.or_else(read_linux_inotify_max_user_watches) else {
         return;
     };
-    let watched_dirs = count_watched_directories(workspace_root);
-    let assessment = evaluate_linux_watcher_limit(limit, watched_dirs);
+    let bound = usize::try_from(limit).unwrap_or(MAX_LINUX_WATCHER_WALK_DIRS);
+    let counted = count_watched_directories_bounded(workspace_root, bound);
+    let assessment = evaluate_linux_watcher_limit_bounded(limit, counted);
     report.record(
         if assessment.exceeded {
             CheckSeverity::Warn
@@ -1094,11 +1170,15 @@ pub fn run_doctor_with_overrides(
     }
 
     // 3c. Linux file watcher limit (`fs.inotify.max_user_watches`) check for the selected workspace.
+    //     When `workspace_root` is omitted, only crawl `cwd` if it looks like a workspace root
+    //     (`.git` or `.vscode` present) so non-workspace roots like `$HOME` or `/` are never walked.
     if host_os.is_some_and(|h| h.os.eq_ignore_ascii_case("linux")) {
         if let Some(ws_root) = workspace_root {
             audit_linux_watcher_limit(ws_root, linux_watcher_limit, &mut report);
         } else if let Ok(cwd) = std::env::current_dir() {
-            audit_linux_watcher_limit(&cwd, linux_watcher_limit, &mut report);
+            if looks_like_workspace_root(&cwd) {
+                audit_linux_watcher_limit(&cwd, linux_watcher_limit, &mut report);
+            }
         }
     }
 
@@ -1850,5 +1930,48 @@ mod tests {
         assert!(prof_enabled.checks[0]
             .message
             .contains("profile 'rust' enables rtk-terminal"));
+    }
+
+    #[test]
+    fn linux_watcher_walk_bounds_count_depth_symlinks_and_workspace_root_guard() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+
+        // Non-workspace directory (no .git or .vscode) and filesystem root are never crawled by cwd fallback.
+        assert!(!looks_like_workspace_root(root));
+        assert!(!looks_like_workspace_root(Path::new("/")));
+        fs::create_dir_all(root.join(".vscode")).expect("mkdir .vscode");
+        assert!(looks_like_workspace_root(root));
+
+        // Build 20 directories plus a symlink cycle back to root.
+        for i in 0..20 {
+            fs::create_dir_all(root.join(format!("pkg/d-{i}"))).expect("mkdir sub");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root, root.join("pkg/cycle-to-root"))
+                .expect("create symlink cycle");
+        }
+
+        // Bounded walk stops immediately at max_dirs + 1 instead of traversing all 22 dirs.
+        let bounded = count_watched_directories_bounded(root, 4);
+        assert_eq!(bounded.count, 5);
+        assert!(bounded.truncated);
+
+        // Full walk skips symlink cycle and finishes cleanly with exact directory count (.vscode + pkg + 20 d-* = 22).
+        let full = count_watched_directories_bounded(root, 1_000);
+        assert_eq!(full.count, 22);
+        assert!(!full.truncated);
+
+        // Deep chain beyond MAX_LINUX_WATCHER_WALK_DEPTH sets `truncated = true` and terminates cleanly.
+        let deep_tmp = TempDir::new().expect("deep tempdir");
+        let mut cur = deep_tmp.path().to_path_buf();
+        for i in 0..(MAX_LINUX_WATCHER_WALK_DEPTH + 4) {
+            cur = cur.join(format!("l{i}"));
+            fs::create_dir(&cur).expect("mkdir deep");
+        }
+        let deep = count_watched_directories_bounded(deep_tmp.path(), 1_000);
+        assert_eq!(deep.count, MAX_LINUX_WATCHER_WALK_DEPTH);
+        assert!(deep.truncated);
     }
 }

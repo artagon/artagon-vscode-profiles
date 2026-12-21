@@ -2085,40 +2085,40 @@ fn validate_experimental_settings_register(
         }
     }
 
-    // When a register is active, every pack key explicitly marked experimental (`.experimental.`
-    // or `editor.textMateWebAssembly`) must have a matching register entry covering its pack.
-    if !policy.experimental_settings.is_empty() {
-        for (key, packs) in &pack_keys {
-            let requires_register = key.contains(".experimental.")
-                || key == "editor.textMateWebAssembly"
-                || key == "editor.experimentalGpuAcceleration";
-            if !requires_register {
-                continue;
+    // Fail closed: whenever `catalog/policy.jsonc` is present, every pack key explicitly marked
+    // experimental (`.experimental.`, `editor.textMateWebAssembly`, or
+    // `editor.experimentalGpuAcceleration`) must have a matching register entry covering its pack,
+    // even if `experimentalSettings` is empty.
+    for (key, packs) in &pack_keys {
+        let requires_register = key.contains(".experimental.")
+            || key == "editor.textMateWebAssembly"
+            || key == "editor.experimentalGpuAcceleration";
+        if !requires_register {
+            continue;
+        }
+        match policy.experimental_settings.get(key) {
+            None => {
+                violations.push(PolicyViolation::with_details(
+                    "catalog/policy.jsonc",
+                    format!("experimentalSettings.{key}"),
+                    ValidationCode::MissingRequired,
+                    format!(
+                        "experimental setting '{key}' carried by pack(s) {:?} is missing from catalog/policy.jsonc experimentalSettings register",
+                        packs
+                    ),
+                ));
             }
-            match policy.experimental_settings.get(key) {
-                None => {
-                    violations.push(PolicyViolation::with_details(
-                        "catalog/policy.jsonc",
-                        format!("experimentalSettings.{key}"),
-                        ValidationCode::MissingRequired,
-                        format!(
-                            "experimental setting '{key}' carried by pack(s) {:?} is missing from catalog/policy.jsonc experimentalSettings register",
-                            packs
-                        ),
-                    ));
-                }
-                Some(entry) => {
-                    for pack_id in packs {
-                        if !entry.packs.iter().any(|p| p == pack_id) {
-                            violations.push(PolicyViolation::with_details(
-                                "catalog/policy.jsonc",
-                                format!("experimentalSettings.{key}.packs"),
-                                ValidationCode::MissingRequired,
-                                format!(
-                                    "experimental setting '{key}' carried by pack '{pack_id}' is not listed under experimentalSettings['{key}'].packs"
-                                ),
-                            ));
-                        }
+            Some(entry) => {
+                for pack_id in packs {
+                    if !entry.packs.iter().any(|p| p == pack_id) {
+                        violations.push(PolicyViolation::with_details(
+                            "catalog/policy.jsonc",
+                            format!("experimentalSettings.{key}.packs"),
+                            ValidationCode::MissingRequired,
+                            format!(
+                                "experimental setting '{key}' carried by pack '{pack_id}' is not listed under experimentalSettings['{key}'].packs"
+                            ),
+                        ));
                     }
                 }
             }
