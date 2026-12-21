@@ -408,6 +408,13 @@ EOF
   run env VSPCLI_ROOT="${fix}" "${BASH}" "${SCRIPTS_DIR}/validate-json.sh"
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"retired legacy directory"* ]]
+
+  # A tree containing ONLY retired modules/ (zero JSON/JSONC files checked) must STILL fail closed (exit 1)!
+  only_retired="${TEST_TMP}/only-retired-modules"
+  mkdir -p "${only_retired}/modules"
+  run env VSPCLI_ROOT="${only_retired}" "${BASH}" "${SCRIPTS_DIR}/validate-json.sh"
+  [[ "${status}" -eq 1 ]]
+  [[ "${output}" == *"retired legacy directory"* ]]
 }
 
 @test "validate-security: H3 common.sh sha256_for_file propagates missing-file and digest-tool failures" {

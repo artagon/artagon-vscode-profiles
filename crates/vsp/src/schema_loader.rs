@@ -2210,14 +2210,15 @@ pub fn load_catalog_auto(cli_catalog: Option<&Path>) -> VspResult<WorkspaceCatal
 /// `catalog/policy.jsonc`, and `vsp.lock.json`).
 ///
 /// Fails closed with a migration diagnostic ([`VspError::UsageOrConfig`], exit `4`) if `dir`
-/// points to a retired v2 `modules/` + `profiles/` checkout, and never falls back to the
+/// points to a retired v2 `modules/` + `profiles/` checkout (including mixed checkouts that
+/// retain `modules/` or `profiles/` alongside `packs/`), and never falls back to the
 /// compile-time embedded snapshot.
 ///
 /// # Errors
 ///
 /// - [`VspError::TargetMissing`] (exit `2`) when `dir` does not exist.
 /// - [`VspError::UsageOrConfig`] (exit `4`) when `dir` is not a directory, is incomplete, or
-///   uses the retired v2 `modules/` + `profiles/` layout instead of `packs/`.
+///   contains the retired v2 `modules/` or `profiles/` layout instead of `packs/` only.
 /// - [`VspError::SafetyRefusal`] (exit `5`) on symlink escapes or security invariant failures.
 /// - [`VspError::Operational`] (exit `1`) on unreadable or malformed JSON/JSONC.
 pub fn load_explicit_catalog_dir(dir: &Path) -> VspResult<WorkspaceCatalog> {
@@ -2232,6 +2233,14 @@ pub fn load_explicit_catalog_dir(dir: &Path) -> VspResult<WorkspaceCatalog> {
             "catalog path is not a directory: {}",
             dir.display()
         )));
+    }
+
+    // Fail closed whenever retired `modules/` or `profiles/` paths are present — even in a
+    // mixed checkout that also contains `packs/`.
+    if dir.join("modules").symlink_metadata().is_ok()
+        || dir.join("profiles").symlink_metadata().is_ok()
+    {
+        return Err(crate::legacy_loader::retired_legacy_layout_error(dir));
     }
 
     let has_v2_markers = is_valid_v2_root(dir)

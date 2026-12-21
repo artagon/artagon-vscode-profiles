@@ -107,7 +107,7 @@ validate_file_doc() {
 }
 
 for retired_dir in modules profiles; do
-  if [[ -d "${ROOT}/${retired_dir}" ]]; then
+  if [[ -d "${ROOT}/${retired_dir}" || -L "${ROOT}/${retired_dir}" ]]; then
     err "retired legacy directory exists in repo: ${retired_dir}/ (use packs/ and presets.jsonc)"
   fi
 done
@@ -130,14 +130,14 @@ for root_manifest in presets.jsonc vsp.lock.json; do
   fi
 done
 
+if [[ "${FAILED}" -ne 0 ]]; then
+  echo "validate-json: syntax or retired-layout validation failed" >&2
+  exit 1
+fi
+
 if [[ "${CHECKED}" -eq 0 ]]; then
   echo "validate-json: no JSON/JSONC files found to validate" >&2
   exit 0
-fi
-
-if [[ "${FAILED}" -ne 0 ]]; then
-  echo "validate-json: syntax validation failed" >&2
-  exit 1
 fi
 
 # ---------------------------------------------------------------------------

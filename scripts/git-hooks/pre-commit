@@ -47,7 +47,16 @@ if [[ -n "${staged_added_modified}" ]]; then
   while IFS= read -r path; do
     [[ -n "${path}" ]] || continue
     case "${path}" in
-      _merged/*|exports/*|modules/*|profiles/*)
+      _merged/*|exports/*|modules/*|profiles/*|\
+      scripts/.vspcli-completion.zsh|scripts/.vspcli-completion.fish|\
+      scripts/setup-rust-toolchain.sh|scripts/setup-cpp-toolchain.sh|scripts/setup-java-toolchain.sh|\
+      scripts/compose-settings.sh|scripts/detect-toolchain.sh|scripts/export-profiles.sh|\
+      scripts/import-profile.sh|scripts/install-extensions.sh|scripts/install-workspace.sh|\
+      scripts/migrate-catalog.sh|scripts/open-profiles.sh|scripts/refresh-pins.sh|\
+      scripts/check-extension-compatibility.sh|\
+      scripts/lib/compiler.sh|scripts/lib/module-resolver.sh|scripts/lib/compose-extensions.sh|\
+      scripts/lib/catalog.sh|scripts/lib/extension-id.sh|scripts/lib/jsonc-merge.sh|\
+      scripts/lib/legacy-profile-name.sh|scripts/lib/vscode-storage.sh|scripts/lib/vsix-pin.sh)
         if [[ -z "${forbidden_staged}" ]]; then
           forbidden_staged="${path}"
         else

@@ -202,6 +202,29 @@ fn retired_legacy_catalog_fails_closed_and_pins_reject_unknown_fields() {
         );
     }
 
+    // 2b. Mixed checkouts containing valid `packs/` markers alongside retired `modules/` or
+    //     `profiles/` directories must also fail closed with UsageOrConfig (exit 4).
+    for retired in ["modules", "profiles"] {
+        let tmp = TempDir::new().expect("tmp");
+        fs::create_dir_all(tmp.path().join("packs")).expect("mkdir packs");
+        fs::create_dir_all(tmp.path().join("catalog")).expect("mkdir catalog");
+        fs::create_dir_all(tmp.path().join(retired)).expect("mkdir retired");
+        fs::write(tmp.path().join("presets.jsonc"), "{}").expect("write presets");
+        fs::write(tmp.path().join("catalog/extensions.jsonc"), "{}").expect("write exts");
+        fs::write(tmp.path().join("catalog/policy.jsonc"), "{}").expect("write policy");
+        fs::write(tmp.path().join("vsp.lock.json"), "{}").expect("write lock");
+
+        let err = load_explicit_catalog_dir(tmp.path()).expect_err(&format!(
+            "mixed packs/ + {retired}/ catalog must fail closed"
+        ));
+        assert_eq!(err.exit_code(), ExitCode::UsageOrConfig, "{retired}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("retired") && msg.contains("packs/"),
+            "{retired}: {msg}"
+        );
+    }
+
     // 3. Legacy extension-pins.json override (ARTAGON_VSCODE_PINS_FILE) still rejects unknown
     //    fields into PinsLoadState::Invalid.
     let tmp = TempDir::new().expect("tmp");

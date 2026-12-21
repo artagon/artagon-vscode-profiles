@@ -42,7 +42,7 @@ jobs:
             printf '%s\n' "${tracked_gen}" >&2
             exit 1
           fi
-          retired="$(git ls-files modules profiles scripts/.vspcli-completion.zsh scripts/.vspcli-completion.fish scripts/setup-rust-toolchain.sh scripts/setup-cpp-toolchain.sh scripts/setup-java-toolchain.sh scripts/compose-settings.sh scripts/detect-toolchain.sh scripts/export-profiles.sh scripts/import-profile.sh scripts/install-extensions.sh scripts/install-workspace.sh scripts/migrate-catalog.sh scripts/open-profiles.sh scripts/refresh-pins.sh scripts/check-extension-compatibility.sh scripts/lib/compiler.sh scripts/lib/module-resolver.sh scripts/lib/compose-extensions.sh)"
+          retired="$(git ls-files modules profiles scripts/.vspcli-completion.zsh scripts/.vspcli-completion.fish scripts/setup-rust-toolchain.sh scripts/setup-cpp-toolchain.sh scripts/setup-java-toolchain.sh scripts/compose-settings.sh scripts/detect-toolchain.sh scripts/export-profiles.sh scripts/import-profile.sh scripts/install-extensions.sh scripts/install-workspace.sh scripts/migrate-catalog.sh scripts/open-profiles.sh scripts/refresh-pins.sh scripts/check-extension-compatibility.sh scripts/lib/compiler.sh scripts/lib/module-resolver.sh scripts/lib/compose-extensions.sh scripts/lib/catalog.sh scripts/lib/extension-id.sh scripts/lib/jsonc-merge.sh scripts/lib/legacy-profile-name.sh scripts/lib/vscode-storage.sh scripts/lib/vsix-pin.sh)"
           if [[ -n "${retired}" ]]; then
             echo "ERROR: retired legacy files must not be tracked in git:" >&2
             printf '%s\n' "${retired}" >&2
@@ -222,7 +222,7 @@ jobs:
           done
           tracked_gen="$(git ls-files _merged exports)"
           test -z "${tracked_gen}"
-          retired="$(git ls-files modules profiles scripts/.vspcli-completion.zsh scripts/.vspcli-completion.fish scripts/setup-rust-toolchain.sh scripts/setup-cpp-toolchain.sh scripts/setup-java-toolchain.sh scripts/compose-settings.sh scripts/detect-toolchain.sh scripts/export-profiles.sh scripts/import-profile.sh scripts/install-extensions.sh scripts/install-workspace.sh scripts/migrate-catalog.sh scripts/open-profiles.sh scripts/refresh-pins.sh scripts/check-extension-compatibility.sh scripts/lib/compiler.sh scripts/lib/module-resolver.sh scripts/lib/compose-extensions.sh)"
+          retired="$(git ls-files modules profiles scripts/.vspcli-completion.zsh scripts/.vspcli-completion.fish scripts/setup-rust-toolchain.sh scripts/setup-cpp-toolchain.sh scripts/setup-java-toolchain.sh scripts/compose-settings.sh scripts/detect-toolchain.sh scripts/export-profiles.sh scripts/import-profile.sh scripts/install-extensions.sh scripts/install-workspace.sh scripts/migrate-catalog.sh scripts/open-profiles.sh scripts/refresh-pins.sh scripts/check-extension-compatibility.sh scripts/lib/compiler.sh scripts/lib/module-resolver.sh scripts/lib/compose-extensions.sh scripts/lib/catalog.sh scripts/lib/extension-id.sh scripts/lib/jsonc-merge.sh scripts/lib/legacy-profile-name.sh scripts/lib/vscode-storage.sh scripts/lib/vsix-pin.sh)"
           test -z "${retired}"
           loc="$(wc -l < bin/vsp | tr -d ' ')"
           test "${loc}" -le 400

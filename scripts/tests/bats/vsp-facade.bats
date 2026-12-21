@@ -28,8 +28,12 @@ vsp() {
   [[ "${loc_vspcli}" -le 400 ]]
 }
 
-@test "facade: VSP_FORCE_BASH=1 fails closed with exit 4 on bin/vsp" {
+@test "facade: VSP_FORCE_BASH=1 fails closed with exit 4 on bin/vsp and scripts/vspcli" {
   run --separate-stderr env VSP_FORCE_BASH=1 "${REPO_ROOT}/bin/vsp" --version
+  [[ "${status}" -eq 4 ]]
+  [[ "${stderr}" == *"VSP_FORCE_BASH=1 is no longer supported"* ]]
+
+  run --separate-stderr env VSP_FORCE_BASH=1 "${SCRIPTS_DIR}/vspcli" --list
   [[ "${status}" -eq 4 ]]
   [[ "${stderr}" == *"VSP_FORCE_BASH=1 is no longer supported"* ]]
 }
@@ -190,6 +194,8 @@ MOCK
 @test "facade: list, show, and dev docs --check succeed" {
   run vsp list
   [[ "${status}" -eq 0 ]]
+  count="$(printf '%s\n' "${output}" | wc -l | tr -d ' ')"
+  [[ "${count}" -eq 15 ]]
   [[ "${output}" == *"rust"* ]]
   [[ "${output}" == *"ai-copilot"* ]]
 
@@ -313,6 +319,10 @@ STUB
   done
 
   # VSP_BIN and VSP_USE_RUST_SHIM are unset before exec so a wrapper VSP_BIN invoking vspcli cannot loop.
+  # Expose compiled VSP_BIN via a temp PATH dir so this passes in CI isolated copies without target/.
+  real_vsp_bin="${TEST_TMP}/vsp-shim-path"
+  mkdir -p "${real_vsp_bin}"
+  ln -s "${VSP_BIN}" "${real_vsp_bin}/vsp"
   wrapper="${TEST_TMP}/vsp-shim-wrapper"
   cat > "${wrapper}" <<WRAP
 #!/usr/bin/env bash
@@ -322,7 +332,7 @@ exec "${SCRIPTS_DIR}/vspcli" --list
 WRAP
   chmod 0755 "${wrapper}"
 
-  run env VSP_USE_RUST_SHIM=1 VSP_BIN="${wrapper}" "${SCRIPTS_DIR}/vspcli" --list
+  run env PATH="${real_vsp_bin}:${PATH}" VSP_USE_RUST_SHIM=1 VSP_BIN="${wrapper}" "${SCRIPTS_DIR}/vspcli" --list
   [[ "${status}" -eq 0 ]]
   [[ "${output}" == *"WRAP bin=unset shim=unset compat=1"* ]]
   [[ "${output}" == *"rust"* ]]
@@ -356,6 +366,10 @@ WRAP
   [[ "${stderr}" == *"refusing recursive VSP_BIN"* ]]
 
   # Wrapper VSP_BIN calling bin/vsp must not loop because VSP_BIN is unset before exec.
+  # Expose compiled VSP_BIN via a temp PATH dir so this passes in CI isolated copies without target/.
+  real_vsp_bin="${TEST_TMP}/vsp-facade-path"
+  mkdir -p "${real_vsp_bin}"
+  ln -s "${VSP_BIN}" "${real_vsp_bin}/vsp"
   wrapper="${TEST_TMP}/vsp-facade-wrapper"
   cat > "${wrapper}" <<WRAP
 #!/usr/bin/env bash
@@ -365,7 +379,7 @@ exec "${REPO_ROOT}/bin/vsp" --version
 WRAP
   chmod 0755 "${wrapper}"
 
-  run env VSP_BIN="${wrapper}" "${REPO_ROOT}/bin/vsp" --version
+  run env PATH="${real_vsp_bin}:${PATH}" VSP_BIN="${wrapper}" "${REPO_ROOT}/bin/vsp" --version
   [[ "${status}" -eq 0 ]]
   [[ "${output}" == *"FACADE_WRAP vsp_bin=unset"* ]]
   [[ "${output}" == *"vsp 3.2.0"* ]]

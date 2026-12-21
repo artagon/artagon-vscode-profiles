@@ -2,7 +2,13 @@
 # vspcli — Unconditional thin Bash 3.2+ shim delegating to the compiled Rust `vsp`
 # binary in compatibility mode (`VSP_COMPAT_VSPCLI=1`).
 # Preserves exact argv, exit codes, 15 canonical presets, and 22 legacy aliases.
+# The legacy Bash compiler fallback has been retired; VSP_FORCE_BASH=1 fails closed.
 set -euo pipefail
+
+if [[ "${VSP_FORCE_BASH:-0}" == "1" ]]; then
+  printf 'vspcli: VSP_FORCE_BASH=1 is no longer supported; the legacy Bash compiler has been retired (build the Rust binary with "cargo build --release --locked" or set VSP_BIN)\n' >&2
+  exit 4
+fi
 
 _vspcli_resolve_real() {
   local p="${1}" hops=0 d t
