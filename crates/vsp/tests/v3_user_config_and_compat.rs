@@ -815,7 +815,8 @@ fn self_path_install_uninstall_and_non_symlink_refusal() {
         .output()
         .expect("run link");
     assert_exit(&via_vsp, 0, "vsp link --version");
-    assert_eq!(stdout(&via_vsp).trim_end(), "vsp 3.0.0");
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    assert_eq!(stdout(&via_vsp).trim_end(), format!("vsp {pkg_ver}"));
     let via_vspcli = sb
         .command(&bin_dir.join("vspcli"))
         .arg("--version")
@@ -823,7 +824,7 @@ fn self_path_install_uninstall_and_non_symlink_refusal() {
         .expect("run vspcli link");
     assert_exit(&via_vspcli, 0, "vspcli link --version");
     assert!(
-        stdout(&via_vspcli).starts_with("vspcli 3.0.0"),
+        stdout(&via_vspcli).starts_with(&format!("vspcli {pkg_ver}")),
         "{}",
         stdout(&via_vspcli)
     );
@@ -883,12 +884,15 @@ fn self_path_install_uninstall_and_non_symlink_refusal() {
     let update = sb.vsp(&["self", "update"]);
     assert_exit(&update, 0, "self update");
     let guidance = stdout(&update);
-    assert!(guidance.starts_with("vsp 3.0.0"), "{guidance}");
+    assert!(
+        guidance.starts_with(&format!("vsp {pkg_ver}")),
+        "{guidance}"
+    );
     assert!(guidance.contains("brew upgrade"));
     assert!(guidance.contains("does not use the network"));
     let update_json = sb.vsp(&["self", "update", "--json"]);
     assert_exit(&update_json, 0, "self update --json");
-    assert_eq!(json(&update_json)["current_version"], "3.0.0");
+    assert_eq!(json(&update_json)["current_version"], pkg_ver);
     assert_eq!(json(&update_json)["network_used"], false);
 }
 
@@ -987,7 +991,7 @@ fn vspcli_compat_mode_translates_legacy_commands_and_keeps_legacy_exit_codes() {
     let version = sb.vspcli(&["--version"]);
     assert_exit(&version, 0, "vspcli --version");
     assert!(
-        stdout(&version).starts_with("vspcli 3.0.0"),
+        stdout(&version).starts_with(&format!("vspcli {}", env!("CARGO_PKG_VERSION"))),
         "{}",
         stdout(&version)
     );
