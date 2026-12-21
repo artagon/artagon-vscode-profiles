@@ -14,7 +14,9 @@ use serde_json::{Map, Value};
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::jsonc::{default_parse_options, parse_jsonc_value};
-use crate::model::{WorkspaceExtensionsFile, COMPILER_UNION_KEYS};
+use crate::model::{
+    KeybindingEntry, KeybindingIdentity, WorkspaceExtensionsFile, COMPILER_UNION_KEYS,
+};
 use crate::resolver::to_canonical_json_string;
 use crate::types::ExtensionId;
 use crate::validation::FieldPath;
@@ -478,6 +480,177 @@ pub fn merge_workspace_tasks_jsonc(existing_text: &str, desired_doc: &Value) -> 
     }
     let _ = parse_jsonc_value(&out, ".vscode/tasks.json")?;
     Ok(out)
+}
+
+/// Outcome of a lossless CST merge of a profile's `keybindings.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeybindingsMergeResult {
+    /// Merged JSONC text preserving user entries and comments byte-for-byte.
+    pub content: String,
+    /// Ordered list of managed `(key, command, when)` identities to record in XDG provenance.
+    pub managed_identities: Vec<KeybindingIdentity>,
+    /// Number of newly appended managed entries.
+    pub added: usize,
+    /// Number of dropped previously-managed entries removed.
+    pub removed: usize,
+    /// `true` when `content` differs from `existing_text`.
+    pub changed: bool,
+}
+
+/// Losslessly merges managed profile `desired` keybindings into an existing VS Code
+/// `keybindings.json` JSONC array document using `jsonc-parser`'s CST.
+///
+/// - Identifies entries by `(key, command, when)` via [`KeybindingIdentity`] (case- and
+///   whitespace-normalized so user reformatting never causes duplicates or lost ownership).
+/// - Leaves every entry not in `previously_managed` and every comment byte-for-byte unchanged.
+/// - Removes an entry ONLY when it appears in `previously_managed` and is no longer present in
+///   `desired`.
+/// - Appends missing `desired` entries while repairing JSON string escapes (`fix_cst_strings`).
+/// - Self-verifies syntactic validity and post-merge presence/absence invariants before returning.
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] if `existing_text` is malformed JSONC, is not a JSON array,
+/// or fails post-merge verification.
+pub fn merge_keybindings_jsonc(
+    existing_text: &str,
+    desired: &[KeybindingEntry],
+    previously_managed: &[KeybindingIdentity],
+) -> VspResult<KeybindingsMergeResult> {
+    // Collapse duplicates in `desired` by identity (last wins, preserving first-seen order).
+    let mut collapsed_desired: Vec<(KeybindingIdentity, &KeybindingEntry)> =
+        Vec::with_capacity(desired.len());
+    let mut seen_desired: BTreeMap<KeybindingIdentity, usize> = BTreeMap::new();
+    for entry in desired {
+        let ident = entry.identity();
+        if let Some(&idx) = seen_desired.get(&ident) {
+            collapsed_desired[idx].1 = entry;
+        } else {
+            seen_desired.insert(ident.clone(), collapsed_desired.len());
+            collapsed_desired.push((ident, entry));
+        }
+    }
+    let desired_ids: BTreeSet<KeybindingIdentity> =
+        collapsed_desired.iter().map(|(id, _)| id.clone()).collect();
+    let managed_identities: Vec<KeybindingIdentity> =
+        collapsed_desired.iter().map(|(id, _)| id.clone()).collect();
+
+    if existing_text.trim().is_empty() {
+        if collapsed_desired.is_empty() {
+            return Ok(KeybindingsMergeResult {
+                content: existing_text.to_string(),
+                managed_identities,
+                added: 0,
+                removed: 0,
+                changed: false,
+            });
+        }
+        let arr: Vec<Value> = collapsed_desired
+            .iter()
+            .map(|(_, e)| e.to_vscode_json_value())
+            .collect();
+        let content = to_canonical_json_string(&arr)?;
+        return Ok(KeybindingsMergeResult {
+            content,
+            managed_identities,
+            added: collapsed_desired.len(),
+            removed: 0,
+            changed: true,
+        });
+    }
+
+    let parse_opts = default_parse_options();
+    let root = CstRootNode::parse(existing_text, &parse_opts)
+        .map_err(|err| VspError::Operational(format!("keybindings.json CST parse error: {err}")))?;
+    let root_arr = root.array_value().ok_or_else(|| {
+        VspError::Operational("keybindings.json root is not a JSON array".to_string())
+    })?;
+
+    // Snapshot pre-existing CST elements before mutating so synthetic appended nodes are never
+    // re-parsed via `cst_node_to_value`.
+    let mut existing_elems: Vec<(Option<KeybindingIdentity>, CstNode)> = Vec::new();
+    for elem in root_arr.elements() {
+        let elem_val = cst_node_to_value(&elem)?;
+        let ident = KeybindingIdentity::from_json_value(&elem_val);
+        existing_elems.push((ident, elem));
+    }
+
+    let prev_managed_set: BTreeSet<&KeybindingIdentity> = previously_managed.iter().collect();
+    let mut removed = 0usize;
+    let mut surviving_ids: BTreeSet<KeybindingIdentity> = BTreeSet::new();
+
+    for (ident_opt, elem) in existing_elems {
+        if let Some(ident) = ident_opt {
+            if prev_managed_set.contains(&ident) && !desired_ids.contains(&ident) {
+                elem.remove();
+                removed += 1;
+            } else {
+                surviving_ids.insert(ident);
+            }
+        }
+    }
+
+    let mut added = 0usize;
+    for (ident, entry) in &collapsed_desired {
+        if surviving_ids.contains(ident) {
+            continue;
+        }
+        let val = entry.to_vscode_json_value();
+        append_value_to_cst_array(&root_arr, &val)?;
+        surviving_ids.insert(ident.clone());
+        added += 1;
+    }
+
+    if added == 0 && removed == 0 {
+        return Ok(KeybindingsMergeResult {
+            content: existing_text.to_string(),
+            managed_identities,
+            added: 0,
+            removed: 0,
+            changed: false,
+        });
+    }
+
+    let mut out = root.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+
+    // Self-verify syntactic validity and post-merge semantic invariants.
+    let verified = parse_jsonc_value(&out, "keybindings.json")?;
+    let Value::Array(verified_items) = &verified else {
+        return Err(VspError::Operational(
+            "internal CST merge error: resulting keybindings.json is not a JSON array".to_string(),
+        ));
+    };
+    let verified_ids: BTreeSet<KeybindingIdentity> = verified_items
+        .iter()
+        .filter_map(KeybindingIdentity::from_json_value)
+        .collect();
+    for (ident, _) in &collapsed_desired {
+        if !verified_ids.contains(ident) {
+            return Err(VspError::Operational(format!(
+                "internal CST merge error: desired keybinding ({}, {}) missing from merged keybindings.json",
+                ident.key, ident.command
+            )));
+        }
+    }
+    for prev in previously_managed {
+        if !desired_ids.contains(prev) && verified_ids.contains(prev) {
+            return Err(VspError::Operational(format!(
+                "internal CST merge error: dropped keybinding ({}, {}) survived in merged keybindings.json",
+                prev.key, prev.command
+            )));
+        }
+    }
+
+    Ok(KeybindingsMergeResult {
+        content: out,
+        managed_identities,
+        added,
+        removed,
+        changed: true,
+    })
 }
 
 fn merge_into_cst_object(

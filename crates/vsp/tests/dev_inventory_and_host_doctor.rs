@@ -374,6 +374,7 @@ fn dev_inventory_write_synthetic_fixture_atomic_dry_run_and_symlink_refusal() {
     let catalog = load_from_dir(tmp.path()).expect("load temp catalog");
 
     // 1. `--write --dry-run` performs zero disk modifications.
+    let empty_cache = tmp.path().join("empty-vsix-cache");
     let dry_code = run_dev_inventory_with_options(
         &catalog,
         DevInventoryOptions {
@@ -382,6 +383,7 @@ fn dev_inventory_write_synthetic_fixture_atomic_dry_run_and_symlink_refusal() {
             quiet: true,
             vscode_app: Some(app_dir.clone()),
             extensions_dir: Some(ext_dir.clone()),
+            vsix_cache: Some(empty_cache.clone()),
             ..DevInventoryOptions::default()
         },
     )
@@ -401,6 +403,7 @@ fn dev_inventory_write_synthetic_fixture_atomic_dry_run_and_symlink_refusal() {
             quiet: true,
             vscode_app: Some(app_dir.clone()),
             extensions_dir: Some(ext_dir.clone()),
+            vsix_cache: Some(empty_cache),
             ..DevInventoryOptions::default()
         },
     )
@@ -575,6 +578,7 @@ fn dev_validate_unknown_pack_key_warns_when_incomplete_and_fails_when_complete()
                 ext_id.clone(),
                 InventoryExtensionRecord {
                     keybinding_commands: Vec::new(),
+                    keybindings: Vec::new(),
                     manifest_sha256: stub_sha.clone(),
                     settings: BTreeMap::new(),
                     source: "installed-extension".to_string(),

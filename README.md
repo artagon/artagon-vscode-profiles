@@ -109,6 +109,35 @@ Specify a catalog preset or pack in `extends`. Use `with` and `without` for arra
 - Use exact `publisher.name` IDs in `extraExtensions`. Wildcards and publisher trust keys (`trust`, `publishers`, `trustedPublishers`) exit `4`. Compromised or removed IDs exit `5`.
 - A catalog-external exact ID is Tier 3 `user-unlocked` and uses no VSIX pin. `vsp doctor` prints `WARN` and includes the ID in `user_unlocked_extensions` in JSON. Under `--strict`, the warning fails the audit with exit `1` when observation completes. The finding still displays as `WARN`.
 
+## Declarative Keybindings
+
+Packs declare profile-scoped shortcuts under `keybindings.profile` in `packs/*.jsonc`. Each entry carries `key`, `command`, and `when`, and may declare platform-specific keys (`mac`, `linux`, `win`) and `args` in the same object. Toolchain packs (`kind: "toolchain"`) must scope every `when` branch to their language (for example `editorLangId == rust`), and packs cannot bind commands already bound by a locked extension manifest; `vsp dev validate` enforces both rules. Removal entries (`-command`) are written only when the pack explicitly sets `"remove": true`.
+
+```jsonc
+// Example keybindings.profile block (excerpt from packs/rust.jsonc)
+{
+  "keybindings": {
+    "profile": [
+      {
+        "key": "ctrl+alt+f12",
+        "mac": "ctrl+f12",
+        "command": "editor.action.goToTypeDefinition",
+        "when": "editorTextFocus && editorLangId == rust"
+      },
+      {
+        "key": "ctrl+alt+r e",
+        "command": "rust-analyzer.expandMacro",
+        "when": "editorTextFocus && editorLangId == rust"
+      }
+    ]
+  }
+}
+```
+
+- **Ownership & lossless CST merge.** `vsp` identifies managed entries by `(key, command, when)` and records ownership outside `keybindings.json` in XDG provenance (`managed_keybindings`). Sync writes only the selected profile's `keybindings.json` (or Default's file only under `--user`), preserves user-written entries, comments, escapes, and user reformats byte-for-byte, removes only entries previously managed by `vsp` that no selected pack declares any more, and rolls back `settings.json` if writing `keybindings.json` fails.
+- **Conflict reporting & `--strict`.** `vsp diff` and `vsp sync --dry-run` check managed entries against VS Code default keybindings, locked extension manifests, and user-written entries in overlapping contexts, reporting both commands and the source (`core`, `builtin:<ext>`, `extension:<id>`, or `user`). `vsp` never removes, rewrites, or shadows a conflicting user binding. Without `--strict`, conflicts are reported without failing preview; passing `--strict` to `vsp diff` or `vsp sync` fails with exit `1` before any file is written.
+- **Bundles.** Exported `.code-profile` bundles include managed keybindings and round-trip through `vsp sync --from BUNDLE -p NAME`.
+
 ## Architecture & Capability Highlights
 
 The Rust engine in [`crates/vsp`](crates/vsp) resolves capability and toolchain packs from `packs/*.jsonc`. It reads recipes and legacy aliases from [`presets.jsonc`](presets.jsonc), and reads extension metadata and settings policy from [`catalog/`](catalog). The embedded snapshot lets the compiled binary work outside a clone. Use `--catalog DIR` to test a local catalog.
@@ -262,7 +291,7 @@ Need extra color or icon themes beyond Tokyo Night and Catppuccin Mocha? Include
 - **GlassWorm remediation.** Named-profile sync removes installed compromised or removed extensions in Step 0 before settings writes and extension installs. `vsp sync --all --compromised-only` sweeps every registered profile and Default. `vsp doctor` reports compromised extensions such as `jscearcy.rust-doc-viewer` and returns exit `7` if a required extension listing fails.
 - **Four-tier VSIX lock & selective `--allow-unlocked`.** Tier 0 records compromised or removed IDs in `catalog/extensions.jsonc` for Step 0. [`vsp.lock.json`](vsp.lock.json) records tiers 1–3. Tier 1 uses SHA-256 hashes and platform-specific VSIX URLs. Tier 2 records version locks for executable extensions. Tier 3 covers unlocked declarative extensions such as themes, grammars, and keymaps. Pre-write VSIX lock preflight runs before mutating `storage.json`, settings, extensions, or provenance and exits `5` with zero mutations on refusal. Passing `--allow-unlocked` selectively relaxes only `pending_refresh` or missing Tier 1 entries (recorded in provenance as `WARN` in `vsp doctor`) while continuing to enforce verified SHA-256 digests, approved HTTPS Marketplace hosts, and Tier 0 blocks.
 - **Bundle integrity.** Keep `SHA256SUMS` beside exported bundles. `vsp sync --from BUNDLE -p NAME` checks a matching checksum and rejects mismatches. Verify the release archive against its published checksum and attestation before extracting it.
-- **Lossless JSONC writes.** The concrete syntax tree (CST) merge preserves comments and formatting on untouched settings and keeps user-owned keys. Sync checks workspace symlink containment. Advisory locks and a SHA-256 compare-and-swap guard protect VS Code's `storage.json` updates.
+- **Lossless JSONC writes.** The concrete syntax tree (CST) merge preserves comments and formatting on untouched settings and `keybindings.json` entries and keeps user-owned keys and shortcuts. Sync checks workspace symlink containment, rolls back settings on keybindings write failure, and protects VS Code's `storage.json` updates with advisory locks and a SHA-256 compare-and-swap guard.
 
 ## Shell Formatting & RTK Terminal Wrappers
 
@@ -272,8 +301,8 @@ The shell pack ships syntax support for Bash, Fish, and Zsh. Use `shfmt` for POS
 
 | Command | Purpose |
 | --- | --- |
-| `vsp sync --workspace PATH` | Sync a workspace. Other selectors include positional `PATH`, `-p/--profile NAME`, `--preset NAME`, `--user`, `--from BUNDLE -p NAME`, `--extensions-only` (profile/`--all`), and `--all --compromised-only`. |
-| `vsp diff --workspace PATH --check` | Preview a workspace, profile, preset, or user plan and report confirmed drift with exit `3`. |
+| `vsp sync --workspace PATH` | Sync a workspace. Other selectors include positional `PATH`, `-p/--profile NAME`, `--preset NAME`, `--user`, `--from BUNDLE -p NAME`, `--extensions-only` (profile/`--all`), `--strict` (fail on keybinding conflicts), and `--all --compromised-only`. |
+| `vsp diff --workspace PATH --check` | Preview a workspace, profile, preset, or user plan (including keybinding changes and conflicts). `--check` exits `3` on drift; `--strict` exits `1` on keybinding conflicts. |
 | `vsp use PROFILE [PATH]` | Launch a named VS Code profile unconditionally (avoids ambiguity when `./<profile>` exists). |
 | `vsp open [PATH] -p NAME` | Open a workspace in a named profile. Add `--sync` to sync first. |
 | `vsp doctor --strict` | Audit VS Code profiles, extensions, and Default-profile settings (passes cleanly without opt-in `rtk-terminal` wrappers). |

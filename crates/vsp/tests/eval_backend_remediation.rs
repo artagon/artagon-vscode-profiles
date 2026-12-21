@@ -919,6 +919,7 @@ fn carbon03_opus11_doctor_strict_rtk_gating_and_fail_closed_lockfile() {
         resolved_modules: vec!["core-editor".to_string(), "rtk-terminal".to_string()],
         managed_settings_keys: Vec::new(),
         managed_extensions: Vec::new(),
+        managed_keybindings: Vec::new(),
         ux: None,
         ai_mode: None,
         unlocked_bypass: false,

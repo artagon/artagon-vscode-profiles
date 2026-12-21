@@ -278,6 +278,9 @@ pub struct WorkspaceCatalog {
     /// Declarative `pinnedByIntent` maps (`setting_key -> reason`) indexed by pack ID from v2.2
     /// `packs/*.jsonc`. Empty for the legacy repository layout.
     pub pinned_by_intent: BTreeMap<String, BTreeMap<String, String>>,
+    /// Declarative profile-layer keybindings indexed by pack ID from v2.2 `packs/*.jsonc`
+    /// (Rust-only per D4; empty for the legacy repository layout).
+    pub pack_keybindings: BTreeMap<String, Vec<KeybindingEntry>>,
     /// Parsed 4-tier per-platform VSIX lockfile from `vsp.lock.json` (`Some` for v2.2
     /// catalogs; `None` for the legacy repository layout).
     pub lockfile: Option<crate::schema_loader::LockfileManifest>,
@@ -363,6 +366,14 @@ impl WorkspaceCatalog {
     #[must_use]
     pub fn pinned_by_intent_for_pack(&self, pack_id: &str) -> Option<&BTreeMap<String, String>> {
         self.pinned_by_intent.get(pack_id)
+    }
+
+    /// Returns the profile-layer keybindings declared by `pack_id` (empty slice when absent).
+    #[must_use]
+    pub fn keybindings_for_pack(&self, pack_id: &str) -> &[KeybindingEntry] {
+        self.pack_keybindings
+            .get(pack_id)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Returns `true` when the publisher of `ext_id` is in
@@ -1931,10 +1942,98 @@ pub struct WorkspaceExtensionsFile {
     pub unwanted_recommendations: Vec<String>,
 }
 
+/// Ownership identity triple `(key, command, when)` recorded in XDG profile provenance.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct KeybindingIdentity {
+    /// Canonicalized default `key` chord (lowercased, single-space separated).
+    pub key: String,
+    /// Exact VS Code command identifier.
+    pub command: String,
+    /// Normalized `when` context clause (`""` when omitted).
+    #[serde(default)]
+    pub when: String,
+}
+
+impl KeybindingIdentity {
+    /// Constructs a canonical [`KeybindingIdentity`] from raw `(key, command, when)` components.
+    #[must_use]
+    pub fn new(key: &str, command: &str, when: Option<&str>) -> Self {
+        Self {
+            key: crate::keybindings::normalize_key_chord(key),
+            command: command.trim().to_string(),
+            when: when
+                .map(crate::keybindings::normalize_when_clause)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Extracts a [`KeybindingIdentity`] from a JSON object in `keybindings.json`.
+    ///
+    /// Returns `None` if `val` is not an object with non-empty string `key` and `command`.
+    #[must_use]
+    pub fn from_json_value(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let key = obj.get("key")?.as_str()?;
+        let command = obj.get("command")?.as_str()?;
+        let when = obj.get("when").and_then(Value::as_str);
+        if key.trim().is_empty() || command.trim().is_empty() {
+            return None;
+        }
+        Some(Self::new(key, command, when))
+    }
+}
+
+/// Single declarative VS Code keybinding entry in `packs/*.jsonc` (`keybindings.profile`)
+/// or an exported `.code-profile` bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct KeybindingEntry {
+    /// Default key chord (for example `"ctrl+alt+f12"` or `"ctrl+shift+d"`).
+    pub key: String,
+    /// Command identifier (for example `"rust-analyzer.childModules"` or `"-cmd"` with `remove: true`).
+    pub command: String,
+    /// Context expression scoping when this binding is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// Optional macOS-specific key chord emitted alongside `key` in the same entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    /// Optional Linux-specific key chord emitted alongside `key` in the same entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux: Option<String>,
+    /// Optional Windows-specific key chord emitted alongside `key` in the same entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win: Option<String>,
+    /// Optional command arguments payload passed to VS Code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+    /// Explicit removal opt-in required whenever `command` begins with `'-'`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove: bool,
+}
+
+impl KeybindingEntry {
+    /// Returns the canonical `(key, command, when)` ownership identity for this entry.
+    #[must_use]
+    pub fn identity(&self) -> KeybindingIdentity {
+        KeybindingIdentity::new(&self.key, &self.command, self.when.as_deref())
+    }
+
+    /// Serializes this entry into a VS Code `keybindings.json` JSON object (omitting internal
+    /// `remove` metadata).
+    #[must_use]
+    pub fn to_vscode_json_value(&self) -> Value {
+        crate::keybindings::keybinding_to_vscode_value(self)
+    }
+}
+
 /// Exported `.code-profile` bundle JSON structure matching `exports/*.code-profile` byte-for-byte.
 ///
-/// Field declaration order (`name`, `settings`, `extensions`) is intentionally preserved
-/// during serialization to match tracked bundles produced by `scripts/export-profiles.sh`.
+/// Field declaration order (`name`, `settings`, `extensions`, optional `keybindings`) is
+/// intentionally preserved during serialization.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodeProfileBundle {
     /// Canonical profile name.
@@ -1943,6 +2042,9 @@ pub struct CodeProfileBundle {
     pub settings: Map<String, Value>,
     /// Bundle extensions block.
     pub extensions: BundleExtensions,
+    /// Managed profile keybindings (omitted when empty so non-keybinding bundles stay unchanged).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keybindings: Vec<KeybindingEntry>,
 }
 
 /// Extensions section inside [`CodeProfileBundle`].

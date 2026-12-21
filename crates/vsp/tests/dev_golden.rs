@@ -766,6 +766,7 @@ fn dev_golden_cli_guardrails_diff_unit_matrix_and_draft_2020_12_json_schemas() {
             "b.second".to_string(),
             "c.removed".to_string(),
         ],
+        keybindings: Vec::new(),
     };
 
     let mut after_settings = Map::new();
@@ -783,6 +784,7 @@ fn dev_golden_cli_guardrails_diff_unit_matrix_and_draft_2020_12_json_schemas() {
             "a.first".to_string(),
             "d.added".to_string(),
         ],
+        keybindings: Vec::new(),
     };
 
     let (setting_diffs, ext_added, ext_removed, ext_reordered) =
@@ -924,7 +926,7 @@ fn dev_golden_cli_guardrails_diff_unit_matrix_and_draft_2020_12_json_schemas() {
     );
     assert_schema_props(
         &serde_json::to_value(schema_for!(ResolvedPresetSnapshot)).expect("ser"),
-        &["extensions", "settings"],
+        &["extensions", "keybindings", "settings"],
         "ResolvedPresetSnapshot",
     );
     let change_kind_schema = serde_json::to_value(schema_for!(GoldenChangeKind)).expect("ser");

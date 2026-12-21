@@ -978,6 +978,7 @@ fn lock_status_and_sync_report_kind_wire_serialization_snapshots() {
         unlocked_bypass: false,
         warnings: Vec::new(),
         ext_errors: Vec::new(),
+        keybinding_conflicts: Vec::new(),
     };
     let report_json = serde_json::to_value(&report).expect("serialize SyncReport");
     assert_eq!(

@@ -18,6 +18,10 @@ use serde_with::skip_serializing_none;
 use crate::detect::detect_workspace;
 use crate::exit_codes::{VspError, VspResult};
 use crate::jsonc::parse_jsonc_value;
+use crate::keybindings::{
+    compile_profile_keybindings, diff_profile_keybindings, parse_existing_keybindings_array,
+    KeybindingChange, KeybindingConflict,
+};
 use crate::model::{
     AiMode, ExtensionStatus, PinsLoadState, UxPreset, WorkspaceCatalog, COMPILER_UNION_KEYS,
 };
@@ -578,7 +582,14 @@ pub struct Plan {
     pub extension_changes: Vec<ExtensionChange>,
     /// Task label differences for workspace targets.
     pub task_changes: Vec<TaskChange>,
-    /// `true` if any setting, extension, or task differs from desired state.
+    /// Keybinding additions and removals planned for profile targets (`keybindings.json`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keybinding_changes: Vec<KeybindingChange>,
+    /// Keybinding conflicts detected against VS Code defaults, locked extension manifests, or
+    /// user-written bindings (`--strict` fails on conflicts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keybinding_conflicts: Vec<KeybindingConflict>,
+    /// `true` if any setting, extension, task, or keybinding differs from desired state.
     pub has_drift: bool,
     /// `true` when target observation completed without missing external probes.
     pub observation_complete: bool,
@@ -779,6 +790,8 @@ fn compute_workspace_plan(
         settings_changes,
         extension_changes,
         task_changes,
+        Vec::new(),
+        Vec::new(),
         incomplete,
         warnings,
         Vec::new(),
@@ -877,16 +890,21 @@ fn compute_profile_plan(
     let profiles_dir = store.user_dir.join("profiles");
     let profile_location = find_storage_profile_location(&store.user_dir, profile_name.as_str())?;
     let profile_registered = profile_location.is_some() || profile_name.is_default();
-    let (settings_path, current_settings) = if let Some(loc) = profile_location {
-        let path = profiles_dir.join(loc).join("settings.json");
-        let current = read_optional_jsonc_object(&path, &mut warnings, &mut incomplete);
-        (path, current)
-    } else {
-        let path = profiles_dir
-            .join(format!("<new:{profile_name}>"))
-            .join("settings.json");
-        (path, Map::new())
-    };
+    let (settings_path, keybindings_path, current_settings, current_keybindings) =
+        if let Some(loc) = profile_location {
+            let prof_dir = profiles_dir.join(loc);
+            let path = prof_dir.join("settings.json");
+            let kb_path = prof_dir.join("keybindings.json");
+            let current = read_optional_jsonc_object(&path, &mut warnings, &mut incomplete);
+            let current_kbs =
+                read_optional_keybindings_array(&kb_path, &mut warnings, &mut incomplete);
+            (path, kb_path, current, current_kbs)
+        } else {
+            let prof_dir = profiles_dir.join(format!("<new:{profile_name}>"));
+            let path = prof_dir.join("settings.json");
+            let kb_path = prof_dir.join("keybindings.json");
+            (path, kb_path, Map::new(), Vec::new())
+        };
 
     if req.ai == Some(AiMode::Off) {
         for k in retired_ai_off_keys(catalog, &current_settings) {
@@ -895,7 +913,8 @@ fn compute_profile_plan(
             }
         }
     }
-    if let Some(prev) = load_profile_provenance(&store.user_dir, profile_name.as_str()) {
+    let prev_prov = load_profile_provenance(&store.user_dir, profile_name.as_str());
+    if let Some(prev) = &prev_prov {
         for old_k in &prev.managed_settings_keys {
             if !desired_settings.contains_key(old_k) && !delete_keys.contains(old_k) {
                 delete_keys.push(old_k.clone());
@@ -1009,6 +1028,19 @@ fn compute_profile_plan(
         None => (Vec::new(), Vec::new()),
     };
 
+    let desired_keybindings = compile_profile_keybindings(catalog, &resolved_modules);
+    let prev_managed_kbs = prev_prov
+        .as_ref()
+        .map_or(&[][..], |p| p.managed_keybindings.as_slice());
+    let (keybinding_changes, keybinding_conflicts) = diff_profile_keybindings(
+        &keybindings_path.display().to_string(),
+        catalog,
+        &desired_ext_ids,
+        &current_keybindings,
+        prev_managed_kbs,
+        &desired_keybindings,
+    );
+
     Ok(finish_plan(
         PlanTargetSummary {
             kind: PlanScopeKind::Profile,
@@ -1022,6 +1054,8 @@ fn compute_profile_plan(
         settings_changes,
         extension_changes,
         Vec::new(),
+        keybinding_changes,
+        keybinding_conflicts,
         incomplete,
         warnings,
         would_refuse,
@@ -1100,8 +1134,11 @@ fn compute_user_plan(
     let mut incomplete = false;
     let store = resolve_vscode_store(req.vscode_data_dir.as_deref(), false)?;
     let settings_path = store.user_dir.join("settings.json");
+    let keybindings_path = store.user_dir.join("keybindings.json");
     let current_settings =
         read_optional_jsonc_object(&settings_path, &mut warnings, &mut incomplete);
+    let current_keybindings =
+        read_optional_keybindings_array(&keybindings_path, &mut warnings, &mut incomplete);
     if req.ai == Some(AiMode::Off) {
         for k in retired_ai_off_keys(catalog, &current_settings) {
             if !delete_keys.contains(&k) {
@@ -1109,7 +1146,8 @@ fn compute_user_plan(
             }
         }
     }
-    if let Some(prev) = load_profile_provenance(&store.user_dir, "default") {
+    let prev_prov = load_profile_provenance(&store.user_dir, "default");
+    if let Some(prev) = &prev_prov {
         for old_k in &prev.managed_settings_keys {
             if !desired_settings.contains_key(old_k) && !delete_keys.contains(old_k) {
                 delete_keys.push(old_k.clone());
@@ -1131,6 +1169,22 @@ fn compute_user_plan(
         &delete_keys,
         &delete_paths,
     );
+    let desired_ext_ids: Vec<String> = compile_profile_extensions(catalog, &resolved_modules)?
+        .into_iter()
+        .map(|entry| entry.identifier.id)
+        .collect();
+    let desired_keybindings = compile_profile_keybindings(catalog, &resolved_modules);
+    let prev_managed_kbs = prev_prov
+        .as_ref()
+        .map_or(&[][..], |p| p.managed_keybindings.as_slice());
+    let (keybinding_changes, keybinding_conflicts) = diff_profile_keybindings(
+        &keybindings_path.display().to_string(),
+        catalog,
+        &desired_ext_ids,
+        &current_keybindings,
+        prev_managed_kbs,
+        &desired_keybindings,
+    );
 
     Ok(finish_plan(
         PlanTargetSummary {
@@ -1145,6 +1199,8 @@ fn compute_user_plan(
         settings_changes,
         Vec::new(),
         Vec::new(),
+        keybinding_changes,
+        keybinding_conflicts,
         incomplete,
         warnings,
         Vec::new(),
@@ -1475,6 +1531,35 @@ fn read_optional_jsonc_object(
     }
 }
 
+fn read_optional_keybindings_array(
+    path: &Path,
+    warnings: &mut Vec<String>,
+    incomplete: &mut bool,
+) -> Vec<Value> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    let text = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            *incomplete = true;
+            warnings.push(format!(
+                "observation incomplete: failed to read {}: {err}",
+                path.display()
+            ));
+            return Vec::new();
+        }
+    };
+    match parse_existing_keybindings_array(&text, &path.display().to_string()) {
+        Ok(items) => items,
+        Err(err) => {
+            *incomplete = true;
+            warnings.push(format!("observation incomplete: {err}"));
+            Vec::new()
+        }
+    }
+}
+
 /// Builds the final [`Plan`]. When the observation is incomplete, no change is classified
 /// and `has_drift` is `false`: the caller must report exit `7`, not a drift result.
 #[allow(clippy::too_many_arguments)]
@@ -1484,6 +1569,8 @@ fn finish_plan(
     settings_changes: Vec<SettingChange>,
     extension_changes: Vec<ExtensionChange>,
     task_changes: Vec<TaskChange>,
+    keybinding_changes: Vec<KeybindingChange>,
+    keybinding_conflicts: Vec<KeybindingConflict>,
     incomplete: bool,
     warnings: Vec<String>,
     would_refuse: Vec<String>,
@@ -1496,14 +1583,18 @@ fn finish_plan(
             settings_changes: Vec::new(),
             extension_changes: Vec::new(),
             task_changes: Vec::new(),
+            keybinding_changes: Vec::new(),
+            keybinding_conflicts: Vec::new(),
             has_drift: false,
             observation_complete: false,
             warnings,
             would_refuse: Vec::new(),
         };
     }
-    let has_drift =
-        !settings_changes.is_empty() || !extension_changes.is_empty() || !task_changes.is_empty();
+    let has_drift = !settings_changes.is_empty()
+        || !extension_changes.is_empty()
+        || !task_changes.is_empty()
+        || !keybinding_changes.is_empty();
     Plan {
         schema: PLAN_SCHEMA_V1.to_string(),
         target,
@@ -1511,6 +1602,8 @@ fn finish_plan(
         settings_changes,
         extension_changes,
         task_changes,
+        keybinding_changes,
+        keybinding_conflicts,
         has_drift,
         observation_complete: true,
         warnings,
