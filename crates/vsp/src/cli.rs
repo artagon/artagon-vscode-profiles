@@ -539,9 +539,9 @@ pub enum Command {
 /// Resource categories accepted by `vsp list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ListKind {
-    /// Canonical profile recipes (`profiles/` / `presets.jsonc`).
+    /// Canonical profile recipes (`presets.jsonc`).
     Presets,
-    /// Composable capability and toolchain packs (`packs/` / `modules/`).
+    /// Composable capability and toolchain packs (`packs/`).
     Packs,
     /// Display UX presets (`crisp`, `retina`, `default`).
     Ux,

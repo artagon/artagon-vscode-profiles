@@ -3515,12 +3515,7 @@ pub fn install_rtk_xdg_wrappers(catalog_root: &Path) -> VspResult<PathBuf> {
         return Ok(dest_dir);
     }
 
-    let v2_src_dir = catalog_root.join("packs/rtk-terminal/scripts");
-    let src_dir = if v2_src_dir.is_dir() {
-        v2_src_dir
-    } else {
-        catalog_root.join("modules/capabilities/rtk-terminal/scripts")
-    };
+    let src_dir = catalog_root.join("packs/rtk-terminal/scripts");
 
     for fname in ["rtk-init.bash", "rtk-init.fish", "rtk-init.zsh"] {
         let src = src_dir.join(fname);

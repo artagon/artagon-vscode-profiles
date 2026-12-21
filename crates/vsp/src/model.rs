@@ -242,28 +242,27 @@ pub fn is_valid_module_id(id: &str) -> bool {
     bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Complete offline catalog loaded from the v2.2 consolidated layout or legacy repository layout
-/// (`catalog/`, `modules/`, and `profiles/`).
+/// Complete offline catalog loaded from the consolidated `packs/` layout
+/// (`packs/`, `presets.jsonc`, `catalog/`, and `vsp.lock.json`).
 #[derive(Debug, Clone)]
 pub struct WorkspaceCatalog {
     /// Canonical root directory from which the catalog was loaded.
     pub root: PathBuf,
-    /// Default capabilities and UX preset (`catalog/defaults.json` or `catalog/extensions.jsonc`).
+    /// Default capabilities and UX preset (`catalog/extensions.jsonc`).
     pub defaults: DefaultsManifest,
-    /// Extension lifecycle registry (`catalog/extensions.json` or `catalog/extensions.jsonc`).
+    /// Extension lifecycle registry (`catalog/extensions.jsonc`).
     pub extensions: ExtensionCatalog,
-    /// Publisher allowlist (`catalog/publishers.json` or derived from `catalog/extensions.jsonc`).
+    /// Publisher allowlist derived from `catalog/extensions.jsonc`.
     pub publishers: PublishersManifest,
-    /// VSIX SHA-256 pin manifest load state (`catalog/extension-pins.json` or mapped from `vsp.lock.json`).
+    /// VSIX SHA-256 pin manifest load state mapped from `vsp.lock.json` (or `ARTAGON_VSCODE_PINS_FILE`).
     pub pins: PinsLoadState,
-    /// VS Code setting scope and schema registry (`catalog/setting-scopes.json` or mapped from `catalog/policy.jsonc`).
+    /// VS Code setting scope and schema registry mapped from `catalog/policy.jsonc`.
     pub setting_scopes: Option<SettingScopesManifest>,
-    /// All discovered modules indexed by module ID (`packs/` or `modules/{capabilities,toolchains,ux}/`).
+    /// All discovered packs indexed by pack ID (`packs/`).
     pub modules: BTreeMap<String, ModuleDefinition>,
-    /// All discovered canonical profile recipes indexed by profile name (`presets.jsonc` or `profiles/`).
+    /// All discovered canonical profile recipes indexed by profile name (`presets.jsonc`).
     pub profiles: BTreeMap<String, ProfileRecipe>,
     /// Legacy aliases declared in `presets.jsonc` (`alias -> (canonical preset, UX preset)`).
-    /// Empty for the legacy repository layout, which uses the built-in alias table only.
     pub legacy_aliases: BTreeMap<String, (String, UxPreset)>,
     /// Lowercase publishers that are never trusted: the `blockedPublishers` list of
     /// `catalog/extensions.jsonc`, plus the publishers of `compromised` and `removed`
@@ -1263,20 +1262,20 @@ pub struct SettingScopesManifest {
     pub settings: BTreeMap<String, SettingScopeSpec>,
 }
 
-/// Category of a composable module under `packs/` or `modules/`.
+/// Category of a composable pack under `packs/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ModuleKind {
-    /// Cross-cutting developer capability (`modules/capabilities/`).
+    /// Cross-cutting developer capability pack.
     Capability,
-    /// Language or build-system toolchain (`modules/toolchains/`).
+    /// Language or build-system toolchain pack.
     Toolchain,
-    /// Display/font/theme UX preset (`modules/ux/`).
+    /// Display/font/theme UX preset pack.
     Ux,
 }
 
 impl ModuleKind {
-    /// Returns the subdirectory name under `modules/` for this kind.
+    /// Returns the plural category directory label (`capabilities`, `toolchains`, or `ux`).
     #[must_use]
     pub const fn dir_name(self) -> &'static str {
         match self {

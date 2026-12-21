@@ -8,7 +8,7 @@
 //! 3. The hidden subcommand `vsp compat-vspcli ...` is used.
 //!
 //! `VSP_COMPAT_VSPCLI=1` applies to each `vsp` process that inherits it, also when
-//! `argv[0]` is `vsp`. The repository shim `scripts/vspcli` (with `VSP_USE_RUST_SHIM=1`) and
+//! `argv[0]` is `vsp`. The repository shim `scripts/vspcli` and
 //! the test suite depend on this behavior. Set the variable for one command only, and do
 //! not export it in a shell profile: with the variable set, a native command line such as
 //! `vsp sync -p rust` is read as a legacy command and exits `4`. For that case,

@@ -1783,8 +1783,8 @@ fn check_shipped_pack_value_and_policy_lints(
 /// Runs the complete repository & security validation suite backing `vsp dev validate`.
 ///
 /// Validates:
-/// 1. Single-document strict JSON/JSONC syntax across `catalog/`, `packs/` / `modules/`,
-///    `profiles/`, `_merged/`, and `exports/` (when present).
+/// 1. Single-document strict JSON/JSONC syntax across `catalog/`, `packs/`,
+///    `presets.jsonc`, `vsp.lock.json`, and local `_merged/` / `exports/` (when present).
 /// 2. Pack/module manifests, sibling file references, symmetric `conflicts[]`, and DAG acyclicity.
 /// 3. Extension catalog schema, active-module parity, group-order coverage, and exact
 ///    `LC_ALL=C` sorted publisher allowlist parity.
@@ -1807,9 +1807,7 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
     if is_embedded {
         checked_files += embedded_snapshot_files().len();
     } else {
-        for dir_name in [
-            "catalog", "packs", "modules", "profiles", "_merged", "exports",
-        ] {
+        for dir_name in ["catalog", "packs", "_merged", "exports"] {
             let dir = catalog.root.join(dir_name);
             if dir.is_dir() {
                 validate_tree_syntax(&catalog.root, &dir, &mut checked_files, &mut violations);
@@ -3462,7 +3460,7 @@ fn json_type_name(val: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::legacy_loader::load_legacy_catalog;
+    use crate::schema_loader::load_from_dir;
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -3519,7 +3517,7 @@ mod tests {
         let good = json!({"tasks": [{"label": "ok", "runOptions": {"runOn": "default"}}]});
         assert!(check_tasks_denylist(&good, "t").is_empty());
 
-        let mut catalog = load_legacy_catalog(&repo_root()).expect("catalog");
+        let mut catalog = load_from_dir(&repo_root()).expect("catalog");
         catalog.modules.get_mut("rust").expect("rust").tasks_doc = Some(bad);
         let report = validate_repository(&catalog);
         assert!(report
@@ -3560,7 +3558,7 @@ mod tests {
             );
         }
 
-        let catalog = load_legacy_catalog(&repo_root()).expect("catalog");
+        let catalog = load_from_dir(&repo_root()).expect("catalog");
         let ux_keys = catalog.ux_managed_keys();
         let ux_key = ux_keys.first().expect("a UX key").clone();
         let (head, tail) = ux_key.split_once('.').expect("dotted UX key");
@@ -3623,19 +3621,19 @@ mod tests {
 
     #[test]
     fn missing_pins_file_fails_closed_in_validate_repository() {
-        let mut catalog = load_legacy_catalog(&repo_root()).expect("catalog");
-        catalog.pins = PinsLoadState::Missing(PathBuf::from("/nonexistent/extension-pins.json"));
+        let mut catalog = load_from_dir(&repo_root()).expect("catalog");
+        catalog.pins = PinsLoadState::Missing(PathBuf::from("/nonexistent/vsp.lock.json"));
         let report = validate_repository(&catalog);
         assert!(!report.is_ok());
         assert!(report
             .violations
             .iter()
-            .any(|v| v.message.contains("extension-pins.json is missing")));
+            .any(|v| v.message.contains("vsp.lock.json is missing")));
     }
 
     #[test]
     fn collision_checker_catches_leaf_and_object_prefix_conflicts() {
-        let mut catalog = load_legacy_catalog(&repo_root()).expect("catalog");
+        let mut catalog = load_from_dir(&repo_root()).expect("catalog");
         // Mutate two jointly selectable non-ancestor capabilities (`git-pro` and `dx-pro`).
         catalog
             .modules

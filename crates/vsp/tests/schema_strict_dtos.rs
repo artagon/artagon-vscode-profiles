@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use vsp::exit_codes::ExitCode;
-use vsp::legacy_loader::{load_legacy_catalog, load_pins_state};
+use vsp::legacy_loader::load_pins_state;
 use vsp::model::{
     ExtensionLifecycle, ExtensionRecord, ExtensionStatus, PinsLoadState, RawDetectSpecDto,
     ScopedOverrides, SettingScope, TypedJsonValue,
@@ -20,10 +20,10 @@ use vsp::model::{
 use vsp::policy::{check_vsix_url, validate_repository, PolicyViolation, ValidationReport};
 use vsp::resolver::{build_dist, sha256_hex, to_canonical_json_string};
 use vsp::schema_loader::{
-    embedded_snapshot_files, load_embedded, load_embedded_schema, load_from_snapshot,
-    parse_lockfile_manifest_bytes, resolve_preset_or_toolchain, LockEntry, LockTargetDigest,
-    PresetResolutionSource, RawExtensionsFile, RawLockfileDto, RawPackFile, RawPolicyFile,
-    RawPresetsFile, Tier1Lock,
+    embedded_snapshot_files, load_embedded, load_embedded_schema, load_explicit_catalog_dir,
+    load_from_snapshot, parse_lockfile_manifest_bytes, resolve_preset_or_toolchain, LockEntry,
+    LockTargetDigest, PresetResolutionSource, RawExtensionsFile, RawLockfileDto, RawPackFile,
+    RawPolicyFile, RawPresetsFile, Tier1Lock,
 };
 use vsp::types::{
     HostPlatform, MarketplaceVsixUrl, Rfc3339Timestamp, SemverVersion, Sha256Hex, TargetPlatform,
@@ -147,90 +147,63 @@ fn v2_catalog_files_reject_unknown_fields_with_serde_path_to_error_paths() {
 }
 
 #[test]
-fn legacy_catalog_files_reject_unknown_fields_with_field_paths() {
-    fn seed_legacy_root(root: &Path) {
-        fs::create_dir_all(root.join("catalog")).expect("catalog");
-        fs::create_dir_all(root.join("modules/capabilities/demo")).expect("module");
-        fs::create_dir_all(root.join("profiles/demo")).expect("profile");
+fn retired_legacy_catalog_fails_closed_and_pins_reject_unknown_fields() {
+    // 1. Full retired v2 layout (`catalog/extensions.json` + `modules/` + `profiles/`, no `packs/`)
+    //    must fail closed with UsageOrConfig (exit 4) naming the required `packs/` layout (D3).
+    {
+        let tmp = TempDir::new().expect("tmp");
+        fs::create_dir_all(tmp.path().join("catalog")).expect("catalog");
+        fs::create_dir_all(tmp.path().join("modules/capabilities/demo")).expect("module");
+        fs::create_dir_all(tmp.path().join("profiles/demo")).expect("profile");
         fs::write(
-            root.join("catalog/defaults.json"),
-            r#"{"version":1,"capabilities":["demo"],"ux":"crisp"}"#,
-        )
-        .expect("defaults");
-        fs::write(
-            root.join("catalog/extensions.json"),
+            tmp.path().join("catalog/extensions.json"),
             r#"{"version":1,"extensions":{}}"#,
         )
         .expect("extensions");
         fs::write(
-            root.join("catalog/publishers.json"),
-            r#"{"version":1,"publishers":[]}"#,
-        )
-        .expect("publishers");
-        fs::write(
-            root.join("catalog/setting-scopes.json"),
-            r#"{"version":1,"vscodeVersion":"1.147.0","settings":{}}"#,
-        )
-        .expect("scopes");
-        fs::write(
-            root.join("modules/capabilities/demo/module.json"),
+            tmp.path().join("modules/capabilities/demo/module.json"),
             r#"{"version":1,"id":"demo","kind":"capability"}"#,
         )
         .expect("module");
         fs::write(
-            root.join("profiles/demo/profile.json"),
+            tmp.path().join("profiles/demo/profile.json"),
             r#"{"version":1,"name":"demo","modules":["demo"],"ux":"default"}"#,
         )
         .expect("profile");
+
+        let err = load_explicit_catalog_dir(tmp.path())
+            .expect_err("retired legacy catalog layout must fail closed");
+        assert_eq!(err.exit_code(), ExitCode::UsageOrConfig, "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("retired legacy catalog layout"), "{msg}");
+        assert!(msg.contains("packs/"), "{msg}");
+        assert!(msg.contains("presets.jsonc"), "{msg}");
     }
 
-    let cases: [(&str, &str, &str); 6] = [
-        (
-            "catalog/defaults.json",
-            r#"{"version":1,"capabilities":[],"ux":"crisp","bogus":1}"#,
-            "unknown field",
-        ),
-        (
-            "catalog/extensions.json",
-            r#"{"version":1,"extensions":{"a.b":{"publisher":"a","status":"active","bogus":1}}}"#,
-            "extensions.a.b",
-        ),
-        (
-            "catalog/publishers.json",
-            r#"{"version":1,"publishers":[],"bogus":1}"#,
-            "unknown field",
-        ),
-        (
-            "catalog/setting-scopes.json",
-            r#"{"version":1,"vscodeVersion":"1.147.0","settings":{"a.b":{"type":"string","scope":"workspace","bogus":1}}}"#,
-            "settings.a.b",
-        ),
-        (
-            "modules/capabilities/demo/module.json",
-            r#"{"version":1,"id":"demo","kind":"capability","settings":{"workspace":"a.jsonc","bogus":1}}"#,
-            "settings",
-        ),
-        (
-            "profiles/demo/profile.json",
-            r#"{"version":1,"name":"demo","ux":"default","bogus":1}"#,
-            "unknown field",
-        ),
-    ];
-
-    for (rel, body, expected_needle) in cases {
+    // 2. Partial retired legacy layouts (`modules/` only, `profiles/` only, or
+    //    `catalog/extensions.json` only) also fail closed naming `packs/`.
+    for marker in ["modules", "profiles", "catalog/extensions.json"] {
         let tmp = TempDir::new().expect("tmp");
-        seed_legacy_root(tmp.path());
-        fs::write(tmp.path().join(rel), body).expect("write bad file");
-        let err = load_legacy_catalog(tmp.path())
-            .expect_err(&format!("expected unknown-field rejection for {rel}"));
-        assert_eq!(err.exit_code(), ExitCode::UsageOrConfig, "{rel}: {err}");
+        if marker.ends_with(".json") {
+            fs::create_dir_all(tmp.path().join("catalog")).expect("mkdir catalog");
+            fs::write(tmp.path().join(marker), r#"{"version":1,"extensions":{}}"#)
+                .expect("write extensions");
+        } else {
+            fs::create_dir_all(tmp.path().join(marker)).expect("mkdir marker");
+        }
+        let err = load_explicit_catalog_dir(tmp.path()).expect_err(&format!(
+            "partial legacy marker '{marker}' must fail closed"
+        ));
+        assert_eq!(err.exit_code(), ExitCode::UsageOrConfig, "{marker}: {err}");
+        let msg = err.to_string();
         assert!(
-            err.to_string().contains(expected_needle),
-            "{rel}: expected '{expected_needle}' in: {err}"
+            msg.contains("retired") && msg.contains("packs/"),
+            "{marker}: {msg}"
         );
     }
 
-    // Legacy extension-pins.json rejects unknown fields into PinsLoadState::Invalid.
+    // 3. Legacy extension-pins.json override (ARTAGON_VSCODE_PINS_FILE) still rejects unknown
+    //    fields into PinsLoadState::Invalid.
     let tmp = TempDir::new().expect("tmp");
     let pins_path = tmp.path().join("extension-pins.json");
     fs::write(

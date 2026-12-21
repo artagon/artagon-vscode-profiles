@@ -2099,7 +2099,7 @@ fn module_sort_key<'cat>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::legacy_loader::load_legacy_catalog;
+    use crate::schema_loader::load_from_dir;
     use serde_json::json;
 
     fn repo_root() -> PathBuf {
@@ -2112,7 +2112,7 @@ mod tests {
 
     #[test]
     fn order_extensions_by_group_follows_group_order() {
-        let catalog = load_legacy_catalog(&repo_root()).expect("catalog");
+        let catalog = load_from_dir(&repo_root()).expect("catalog");
         let input = vec![
             "editorconfig.editorconfig".to_string(), // General
             "rust-lang.rust-analyzer".to_string(),   // Rust
@@ -2133,7 +2133,7 @@ mod tests {
 
     #[test]
     fn compile_tasks_supports_plain_and_rtk_modes() {
-        let catalog = load_legacy_catalog(&repo_root()).expect("catalog");
+        let catalog = load_from_dir(&repo_root()).expect("catalog");
         let mods = vec!["rust".to_string()];
 
         let plain = compile_tasks(&catalog, RtkTaskMode::Plain, &mods)

@@ -627,7 +627,7 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::legacy_loader::load_legacy_catalog;
+    use crate::schema_loader::load_from_dir;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -695,7 +695,7 @@ mod tests {
         assert_eq!(err.exit_code().as_i32(), 7, "{err}");
 
         // The whole-workspace detector propagates it: exit 7, not a "no match" result.
-        let catalog = load_legacy_catalog(&repo_root()).expect("catalog");
+        let catalog = load_from_dir(&repo_root()).expect("catalog");
         let err = detect_workspace(&catalog, ws).expect_err("incomplete detect");
         assert_eq!(err.exit_code().as_i32(), 7, "{err}");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore dir");
@@ -717,7 +717,7 @@ mod tests {
 
     #[test]
     fn detect_handles_supersedes_and_pruned_dirs() {
-        let catalog = load_legacy_catalog(&repo_root()).expect("catalog");
+        let catalog = load_from_dir(&repo_root()).expect("catalog");
         let tmp = TempDir::new().expect("tmp");
 
         // Astro + tsconfig.json -> astro supersedes ts-base.
@@ -747,7 +747,7 @@ mod tests {
 
     #[test]
     fn detect_handles_file_and_grep_for_spring_boot() {
-        let catalog = load_legacy_catalog(&repo_root()).expect("catalog");
+        let catalog = load_from_dir(&repo_root()).expect("catalog");
         let tmp = TempDir::new().expect("tmp");
         fs::write(tmp.path().join("build.gradle.kts"), "").expect("gradle");
         fs::write(tmp.path().join("pom.xml"), "").expect("pom");

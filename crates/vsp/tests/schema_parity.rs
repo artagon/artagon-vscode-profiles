@@ -9,8 +9,11 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use tempfile::TempDir;
 
-use vsp::legacy_loader::load_legacy_catalog;
-use vsp::model::{ExtensionStatus, PinsLoadState, UxPreset, LEGACY_BUNDLE_ALIASES};
+use vsp::jsonc::read_strict_json_typed;
+use vsp::legacy_loader::load_pins_state;
+use vsp::model::{
+    ExtensionStatus, PinsLoadState, PublishersManifest, UxPreset, LEGACY_BUNDLE_ALIASES,
+};
 use vsp::policy::validate_repository;
 use vsp::resolver::{
     build_dist, compile_canonical_profile_settings, compile_code_profile_bundle,
@@ -41,26 +44,18 @@ fn clone_embedded_map() -> BTreeMap<String, Vec<u8>> {
 #[test]
 fn parity_all_15_profiles_settings_extensions_and_bundles_byte_identical() {
     let root = repo_root();
-    let legacy = load_legacy_catalog(&root).expect("load legacy catalog");
     let from_dir = load_from_dir(&root).expect("load v2.2 schema from dir");
     let embedded = load_embedded().expect("load embedded v2.2 snapshot");
 
-    assert_eq!(legacy.profiles.len(), 15);
     assert_eq!(from_dir.profiles.len(), 15);
     assert_eq!(embedded.profiles.len(), 15);
 
-    let legacy_names: Vec<&String> = legacy.profiles.keys().collect();
     let dir_names: Vec<&String> = from_dir.profiles.keys().collect();
     let emb_names: Vec<&String> = embedded.profiles.keys().collect();
-    assert_eq!(legacy_names, dir_names);
-    assert_eq!(legacy_names, emb_names);
+    assert_eq!(dir_names, emb_names);
 
-    for profile_name in legacy.profiles.keys() {
+    for profile_name in embedded.profiles.keys() {
         // 1. Canonical UX-agnostic profile settings byte-for-byte parity.
-        let leg_settings = to_canonical_json_string(
-            &compile_canonical_profile_settings(&legacy, profile_name).expect("legacy settings"),
-        )
-        .expect("ser legacy settings");
         let dir_settings = to_canonical_json_string(
             &compile_canonical_profile_settings(&from_dir, profile_name).expect("dir settings"),
         )
@@ -71,24 +66,11 @@ fn parity_all_15_profiles_settings_extensions_and_bundles_byte_identical() {
         .expect("ser emb settings");
 
         assert_eq!(
-            dir_settings, leg_settings,
-            "load_from_dir settings mismatch for profile '{profile_name}'"
-        );
-        assert_eq!(
-            emb_settings, leg_settings,
-            "load_embedded settings mismatch for profile '{profile_name}'"
+            dir_settings, emb_settings,
+            "load_from_dir vs load_embedded settings mismatch for profile '{profile_name}'"
         );
 
         // 2. Profile extensions byte-for-byte parity (and resolved module order parity).
-        let leg_mods = resolve_profile_recipe(
-            &legacy,
-            profile_name,
-            &[],
-            &[],
-            Some(UxPreset::Default),
-            None,
-        )
-        .expect("legacy resolve");
         let dir_mods = resolve_profile_recipe(
             &from_dir,
             profile_name,
@@ -108,18 +90,10 @@ fn parity_all_15_profiles_settings_extensions_and_bundles_byte_identical() {
         )
         .expect("emb resolve");
         assert_eq!(
-            dir_mods, leg_mods,
+            dir_mods, emb_mods,
             "resolved modules mismatch for '{profile_name}'"
         );
-        assert_eq!(
-            emb_mods, leg_mods,
-            "embedded resolved modules mismatch for '{profile_name}'"
-        );
 
-        let leg_exts = to_canonical_json_string(
-            &compile_profile_extensions(&legacy, &leg_mods).expect("legacy exts"),
-        )
-        .expect("ser legacy exts");
         let dir_exts = to_canonical_json_string(
             &compile_profile_extensions(&from_dir, &dir_mods).expect("dir exts"),
         )
@@ -129,19 +103,11 @@ fn parity_all_15_profiles_settings_extensions_and_bundles_byte_identical() {
         )
         .expect("ser emb exts");
         assert_eq!(
-            dir_exts, leg_exts,
-            "dir extensions mismatch for '{profile_name}'"
-        );
-        assert_eq!(
-            emb_exts, leg_exts,
-            "embedded extensions mismatch for '{profile_name}'"
+            dir_exts, emb_exts,
+            "dir vs embedded extensions mismatch for '{profile_name}'"
         );
 
         // 3. Workspace settings, workspace extensions, and tasks parity.
-        let leg_ws = to_canonical_json_string(
-            &compile_settings(&legacy, SettingsScope::Workspace, &leg_mods, None).expect("leg ws"),
-        )
-        .expect("ser leg ws");
         let dir_ws = to_canonical_json_string(
             &compile_settings(&from_dir, SettingsScope::Workspace, &dir_mods, None)
                 .expect("dir ws"),
@@ -153,78 +119,33 @@ fn parity_all_15_profiles_settings_extensions_and_bundles_byte_identical() {
         )
         .expect("ser emb ws");
         assert_eq!(
-            dir_ws, leg_ws,
-            "dir workspace settings mismatch for '{profile_name}'"
-        );
-        assert_eq!(
-            emb_ws, leg_ws,
-            "emb workspace settings mismatch for '{profile_name}'"
+            dir_ws, emb_ws,
+            "dir vs embedded workspace settings mismatch for '{profile_name}'"
         );
 
-        let leg_wext = compile_workspace_extensions(&legacy, &leg_mods).expect("leg wext");
         let dir_wext = compile_workspace_extensions(&from_dir, &dir_mods).expect("dir wext");
         let emb_wext = compile_workspace_extensions(&embedded, &emb_mods).expect("emb wext");
         assert_eq!(
-            dir_wext, leg_wext,
-            "dir workspace extensions mismatch for '{profile_name}'"
-        );
-        assert_eq!(
-            emb_wext, leg_wext,
-            "emb workspace extensions mismatch for '{profile_name}'"
+            dir_wext, emb_wext,
+            "dir vs embedded workspace extensions mismatch for '{profile_name}'"
         );
 
-        let leg_tasks = compile_tasks(&legacy, RtkTaskMode::Plain, &leg_mods).expect("leg tasks");
         let dir_tasks = compile_tasks(&from_dir, RtkTaskMode::Plain, &dir_mods).expect("dir tasks");
         let emb_tasks = compile_tasks(&embedded, RtkTaskMode::Plain, &emb_mods).expect("emb tasks");
         assert_eq!(
-            dir_tasks, leg_tasks,
-            "dir tasks mismatch for '{profile_name}'"
-        );
-        assert_eq!(
-            emb_tasks, leg_tasks,
-            "emb tasks mismatch for '{profile_name}'"
+            dir_tasks, emb_tasks,
+            "dir vs embedded tasks mismatch for '{profile_name}'"
         );
 
-        // 4. Exported `.code-profile` bundle parity (`dir == embedded` byte-for-byte; legacy
-        //    modules/ matches name/settings/extensions identically, and full bytes whenever the
-        //    preset carries no Rust-only D4 keybindings).
-        let leg_obj = compile_code_profile_bundle(&legacy, profile_name).expect("leg bundle");
+        // 4. Exported `.code-profile` bundle parity (`dir == embedded` byte-for-byte).
         let dir_obj = compile_code_profile_bundle(&from_dir, profile_name).expect("dir bundle");
         let emb_obj = compile_code_profile_bundle(&embedded, profile_name).expect("emb bundle");
-        let leg_bundle = to_canonical_json_string(&leg_obj).expect("ser leg bundle");
         let dir_bundle = to_canonical_json_string(&dir_obj).expect("ser dir bundle");
         let emb_bundle = to_canonical_json_string(&emb_obj).expect("ser emb bundle");
         assert_eq!(
             dir_bundle, emb_bundle,
             "dir vs embedded bundle mismatch for '{profile_name}'"
         );
-        assert_eq!(
-            emb_obj.name, leg_obj.name,
-            "embedded vs legacy bundle name mismatch for '{profile_name}'"
-        );
-        assert_eq!(
-            emb_obj.settings, leg_obj.settings,
-            "embedded vs legacy bundle settings mismatch for '{profile_name}'"
-        );
-        assert_eq!(
-            emb_obj.extensions, leg_obj.extensions,
-            "embedded vs legacy bundle extensions mismatch for '{profile_name}'"
-        );
-        if emb_obj.keybindings.is_empty() {
-            assert_eq!(
-                dir_bundle, leg_bundle,
-                "dir bundle mismatch for '{profile_name}'"
-            );
-            assert_eq!(
-                emb_bundle, leg_bundle,
-                "emb bundle mismatch for '{profile_name}'"
-            );
-        } else {
-            assert!(
-                leg_obj.keybindings.is_empty(),
-                "legacy modules/ must not declare keybindings for '{profile_name}'"
-            );
-        }
     }
 
     // Decision D5 & shell == general SHA-256 verification.
@@ -253,19 +174,15 @@ fn parity_all_15_profiles_settings_extensions_and_bundles_byte_identical() {
 #[test]
 fn parity_37_entry_dev_dist_sha256sums_and_22_legacy_aliases_identical() {
     let root = repo_root();
-    let legacy = load_legacy_catalog(&root).expect("legacy");
     let from_dir = load_from_dir(&root).expect("from_dir");
     let embedded = load_embedded().expect("embedded");
 
-    let d_leg = TempDir::new().expect("d_leg");
     let d_dir = TempDir::new().expect("d_dir");
     let d_emb = TempDir::new().expect("d_emb");
 
-    let r_leg = build_dist(&legacy, d_leg.path()).expect("dist legacy");
     let r_dir = build_dist(&from_dir, d_dir.path()).expect("dist dir");
     let r_emb = build_dist(&embedded, d_emb.path()).expect("dist emb");
 
-    assert_eq!(r_leg.checksums.len(), 37);
     assert_eq!(r_dir.checksums.len(), 37);
     assert_eq!(r_emb.checksums.len(), 37);
 
@@ -276,27 +193,6 @@ fn parity_37_entry_dev_dist_sha256sums_and_22_legacy_aliases_identical() {
         sums_dir, sums_emb,
         "load_from_dir SHA256SUMS drifted from load_embedded"
     );
-    // Every dist bundle whose preset carries no Rust-only D4 keybindings matches legacy byte-for-byte.
-    let leg_map: std::collections::BTreeMap<&str, &str> = r_leg
-        .checksums
-        .iter()
-        .map(|(h, f)| (f.as_str(), h.as_str()))
-        .collect();
-    for (emb_hash, fname) in &r_emb.checksums {
-        if matches!(
-            fname.as_str(),
-            "rust.code-profile"
-                | "rust-profile-crisp.code-profile"
-                | "rust-profile-retina.code-profile"
-        ) {
-            continue;
-        }
-        assert_eq!(
-            Some(emb_hash.as_str()),
-            leg_map.get(fname.as_str()).copied(),
-            "non-keybinding dist bundle {fname} drifted from legacy_loader"
-        );
-    }
 
     // Anchor embedded + dir SHA256SUMS against the snapshotted v2.1 golden oracle fixture!
     let oracle_raw = fs::read_to_string(
@@ -362,18 +258,20 @@ fn parity_37_entry_dev_dist_sha256sums_and_22_legacy_aliases_identical() {
 #[test]
 fn derived_publishers_match_catalog_publishers_json_100_percent() {
     let root = repo_root();
-    let legacy = load_legacy_catalog(&root).expect("legacy");
+    let tracked_pubs: PublishersManifest =
+        read_strict_json_typed(&root.join("catalog/publishers.json"))
+            .expect("read catalog/publishers.json");
     let dir_schema = load_schema_from_dir(&root).expect("dir schema");
     let emb_schema = load_embedded_schema().expect("emb schema");
 
     assert_eq!(dir_schema.blocked_publishers, vec!["jscearcy".to_string()]);
     assert_eq!(
-        dir_schema.catalog.publishers.publishers, legacy.publishers.publishers,
+        dir_schema.catalog.publishers.publishers, tracked_pubs.publishers,
         "derived publishers from catalog/extensions.jsonc must match catalog/publishers.json 100%"
     );
     assert_eq!(
         emb_schema.catalog.publishers.publishers,
-        legacy.publishers.publishers
+        tracked_pubs.publishers
     );
     assert_eq!(emb_schema.catalog.publishers.publishers.len(), 82);
 }
@@ -381,7 +279,7 @@ fn derived_publishers_match_catalog_publishers_json_100_percent() {
 #[test]
 fn four_tier_lockfile_covers_all_103_active_and_preserves_8_universal_pins_verbatim() {
     let root = repo_root();
-    let legacy = load_legacy_catalog(&root).expect("legacy");
+    let legacy_pins_state = load_pins_state(&root.join("catalog/extension-pins.json"));
     let schema = load_embedded_schema().expect("embedded schema");
 
     let active_ids: BTreeSet<String> = schema
@@ -460,7 +358,7 @@ fn four_tier_lockfile_covers_all_103_active_and_preserves_8_universal_pins_verba
     // All 24 Tier 1 universal SHA-256 VSIX pins must map cleanly into catalog.pins, covering
     // every legacy universal pin ID from catalog/extension-pins.json with verified digests
     // (tamasfe.even-better-toml was swapped to platform-specific tombi-toml.tombi in Group 7).
-    let PinsLoadState::Loaded(legacy_pins) = &legacy.pins else {
+    let PinsLoadState::Loaded(legacy_pins) = &legacy_pins_state else {
         panic!("legacy pins should be loaded");
     };
     let PinsLoadState::Loaded(new_pins) = &schema.catalog.pins else {
@@ -571,22 +469,20 @@ impl Drop for CwdGuard {
 fn embedded_snapshot_loads_cleanly_from_empty_temp_cwd_and_includes_7_rtk_scripts() {
     let root = repo_root();
 
-    // Verify all 7 RTK scripts are embedded verbatim matching modules/capabilities/rtk-terminal/scripts/.
+    // Verify all 7 RTK scripts are embedded verbatim matching packs/rtk-terminal/scripts/.
     let scripts = embedded_rtk_scripts();
     assert_eq!(scripts.len(), 7, "expected exact 7 embedded RTK scripts");
     for (rel_path, embedded_bytes) in &scripts {
         let suffix = rel_path
             .strip_prefix("packs/rtk-terminal/scripts/")
             .expect("rtk script prefix");
-        let legacy_file = root
-            .join("modules/capabilities/rtk-terminal/scripts")
-            .join(suffix);
-        let legacy_bytes = fs::read(&legacy_file)
-            .unwrap_or_else(|e| panic!("read legacy {}: {e}", legacy_file.display()));
+        let pack_file = root.join("packs/rtk-terminal/scripts").join(suffix);
+        let pack_bytes = fs::read(&pack_file)
+            .unwrap_or_else(|e| panic!("read pack script {}: {e}", pack_file.display()));
         assert_eq!(
             *embedded_bytes,
-            legacy_bytes.as_slice(),
-            "embedded RTK script '{rel_path}' differs from legacy copy"
+            pack_bytes.as_slice(),
+            "embedded RTK script '{rel_path}' differs from packs/rtk-terminal/scripts copy"
         );
     }
 
