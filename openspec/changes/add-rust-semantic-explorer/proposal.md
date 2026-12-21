@@ -2,7 +2,7 @@
 
 ## Why
 
-No existing VS Code extension provides a workspace -> package -> target -> module -> type -> member tree for Rust workspaces (as documented in [`adopt-vscode-tweaks-skills-and-extension-vetting/research/research-rust-symbol-navigation.md`](../adopt-vscode-tweaks-skills-and-extension-vetting/research/research-rust-symbol-navigation.md)). This change splits the prototype out of `adopt-vscode-tweaks-skills-and-extension-vetting` so it can be designed, built, and optionally moved to its own repository without blocking the v3.1.0/v3.2.0 profile and policy releases.
+No existing VS Code extension provides a workspace -> package -> target -> module -> type -> member tree for Rust workspaces (as documented in [`2026-12-21-adopt-vscode-tweaks-skills-and-extension-vetting/research/research-rust-symbol-navigation.md`](../archive/2026-12-21-adopt-vscode-tweaks-skills-and-extension-vetting/research/research-rust-symbol-navigation.md)). This change splits the prototype out of `adopt-vscode-tweaks-skills-and-extension-vetting` so it can be designed, built, and optionally moved to its own repository without blocking the v3.1.0/v3.2.0 profile and policy releases.
 
 ## What Changes
 
