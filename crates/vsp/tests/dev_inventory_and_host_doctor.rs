@@ -373,6 +373,7 @@ fn dev_inventory_write_synthetic_fixture_atomic_dry_run_and_symlink_refusal() {
     let catalog = load_from_dir(tmp.path()).expect("load temp catalog");
 
     // 1. `--write --dry-run` performs zero disk modifications.
+    let empty_cache = tmp.path().join("empty-vsix-cache");
     let dry_code = run_dev_inventory_with_options(
         &catalog,
         DevInventoryOptions {
@@ -381,7 +382,7 @@ fn dev_inventory_write_synthetic_fixture_atomic_dry_run_and_symlink_refusal() {
             quiet: true,
             vscode_app: Some(app_dir.clone()),
             extensions_dir: Some(ext_dir.clone()),
-            vsix_cache: Some(tmp.path().join("empty-vsix-cache")),
+            vsix_cache: Some(empty_cache.clone()),
             ..DevInventoryOptions::default()
         },
     )
@@ -401,7 +402,7 @@ fn dev_inventory_write_synthetic_fixture_atomic_dry_run_and_symlink_refusal() {
             quiet: true,
             vscode_app: Some(app_dir.clone()),
             extensions_dir: Some(ext_dir.clone()),
-            vsix_cache: Some(tmp.path().join("empty-vsix-cache")),
+            vsix_cache: Some(empty_cache),
             ..DevInventoryOptions::default()
         },
     )

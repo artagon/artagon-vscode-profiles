@@ -7667,6 +7667,39 @@
         "vadimcn.vscode-lldb",
         "fill-labs.dependi",
         "ryanluker.vscode-coverage-gutters"
+      ],
+      "keybindings": [
+        {
+          "key": "ctrl+alt+f12",
+          "command": "editor.action.goToTypeDefinition",
+          "when": "editorTextFocus && editorLangId == rust",
+          "mac": "ctrl+f12"
+        },
+        {
+          "key": "ctrl+alt+r m",
+          "command": "rust-analyzer.childModules",
+          "when": "editorTextFocus && editorLangId == rust"
+        },
+        {
+          "key": "ctrl+alt+r e",
+          "command": "rust-analyzer.expandMacro",
+          "when": "editorTextFocus && editorLangId == rust"
+        },
+        {
+          "key": "ctrl+alt+r d",
+          "command": "rust-analyzer.openDocs",
+          "when": "editorTextFocus && editorLangId == rust"
+        },
+        {
+          "key": "ctrl+alt+r c",
+          "command": "rust-analyzer.openCargoToml",
+          "when": "editorTextFocus && editorLangId == rust"
+        },
+        {
+          "key": "ctrl+alt+r t",
+          "command": "rust-analyzer.peekTests",
+          "when": "editorTextFocus && editorLangId == rust"
+        }
       ]
     },
     "shell": {

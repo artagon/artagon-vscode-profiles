@@ -212,15 +212,34 @@ fn golden_parity_all_15_exported_bundles_and_sha256sums() {
             .unwrap_or_else(|e| panic!("embedded bundle {profile_name}: {e}"));
         let emb_str = to_canonical_json_string(&emb_bundle).expect("serialize embedded bundle");
 
+        // Keybindings management is Rust-pack-only (D4: no legacy modules/ keybindings).
+        // Presets without managed keybindings remain byte-identical to legacy modules/, while
+        // presets carrying managed keybindings match legacy name/settings/extensions identically.
         assert_eq!(
-            emb_str, leg_str,
-            "embedded vs legacy bundle mismatch for exports/{fname}"
+            emb_bundle.name, leg_bundle.name,
+            "embedded vs legacy bundle name mismatch for exports/{fname}"
         );
+        assert_eq!(
+            emb_bundle.settings, leg_bundle.settings,
+            "embedded vs legacy bundle settings mismatch for exports/{fname}"
+        );
+        assert_eq!(
+            emb_bundle.extensions, leg_bundle.extensions,
+            "embedded vs legacy bundle extensions mismatch for exports/{fname}"
+        );
+        if emb_bundle.keybindings.is_empty() {
+            assert_eq!(
+                emb_str, leg_str,
+                "embedded vs legacy bundle mismatch for exports/{fname}"
+            );
+        } else {
+            assert!(
+                leg_bundle.keybindings.is_empty(),
+                "legacy catalog must not declare keybindings for exports/{fname}"
+            );
+        }
         let actual_sha = sha256_hex(emb_str.as_bytes());
-        assert_eq!(
-            actual_sha, exp_sha,
-            "v2.1 golden SHA-256 mismatch for {fname}"
-        );
+        assert_eq!(actual_sha, exp_sha, "golden SHA-256 mismatch for {fname}");
         lines_15.push(format!("{actual_sha}  {fname}\n"));
     }
 
@@ -1366,10 +1385,45 @@ fn golden_snapshot_and_baseline_fixture_match_embedded_and_legacy_byte_for_byte(
     let leg_compiled =
         compile_golden_snapshot(&legacy, Some(&expected_oracle)).expect("compile legacy");
 
+    // Keybindings management is Rust-pack-only (D4: no legacy modules/ keybindings).
+    // Settings, extensions, and all presets without managed keybindings must remain identical
+    // between embedded v2.2 packs and legacy modules/.
     assert_eq!(
-        emb_compiled, leg_compiled,
-        "embedded and legacy golden compilations must remain identical"
+        emb_compiled.fixture.merged_settings, leg_compiled.fixture.merged_settings,
+        "embedded and legacy merged_settings digests must remain identical"
     );
+    assert_eq!(
+        emb_compiled.fixture.profile_extensions, leg_compiled.fixture.profile_extensions,
+        "embedded and legacy profile_extensions digests must remain identical"
+    );
+    for (preset, emb_snap) in &emb_compiled.baseline.presets {
+        let leg_snap = leg_compiled
+            .baseline
+            .presets
+            .get(preset)
+            .unwrap_or_else(|| panic!("legacy baseline missing preset '{preset}'"));
+        assert_eq!(
+            emb_snap.settings, leg_snap.settings,
+            "embedded vs legacy baseline settings mismatch for '{preset}'"
+        );
+        assert_eq!(
+            emb_snap.extensions, leg_snap.extensions,
+            "embedded vs legacy baseline extensions mismatch for '{preset}'"
+        );
+        if emb_snap.keybindings.is_empty() {
+            let fname = format!("{preset}.code-profile");
+            assert_eq!(
+                emb_compiled.fixture.canonical_bundles.get(&fname),
+                leg_compiled.fixture.canonical_bundles.get(&fname),
+                "embedded vs legacy canonical bundle digest mismatch for '{fname}'"
+            );
+        } else {
+            assert!(
+                leg_snap.keybindings.is_empty(),
+                "legacy modules/ must not declare keybindings for '{preset}'"
+            );
+        }
+    }
     assert_eq!(
         emb_compiled.baseline, tracked_baseline,
         "tracked v2_1_golden_baseline.json must match compiled canonical snapshots"

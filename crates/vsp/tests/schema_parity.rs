@@ -185,27 +185,46 @@ fn parity_all_15_profiles_settings_extensions_and_bundles_byte_identical() {
             "emb tasks mismatch for '{profile_name}'"
         );
 
-        // 4. Exported `.code-profile` bundle byte-for-byte parity.
-        let leg_bundle = to_canonical_json_string(
-            &compile_code_profile_bundle(&legacy, profile_name).expect("leg bundle"),
-        )
-        .expect("ser leg bundle");
-        let dir_bundle = to_canonical_json_string(
-            &compile_code_profile_bundle(&from_dir, profile_name).expect("dir bundle"),
-        )
-        .expect("ser dir bundle");
-        let emb_bundle = to_canonical_json_string(
-            &compile_code_profile_bundle(&embedded, profile_name).expect("emb bundle"),
-        )
-        .expect("ser emb bundle");
+        // 4. Exported `.code-profile` bundle parity (`dir == embedded` byte-for-byte; legacy
+        //    modules/ matches name/settings/extensions identically, and full bytes whenever the
+        //    preset carries no Rust-only D4 keybindings).
+        let leg_obj = compile_code_profile_bundle(&legacy, profile_name).expect("leg bundle");
+        let dir_obj = compile_code_profile_bundle(&from_dir, profile_name).expect("dir bundle");
+        let emb_obj = compile_code_profile_bundle(&embedded, profile_name).expect("emb bundle");
+        let leg_bundle = to_canonical_json_string(&leg_obj).expect("ser leg bundle");
+        let dir_bundle = to_canonical_json_string(&dir_obj).expect("ser dir bundle");
+        let emb_bundle = to_canonical_json_string(&emb_obj).expect("ser emb bundle");
         assert_eq!(
-            dir_bundle, leg_bundle,
-            "dir bundle mismatch for '{profile_name}'"
+            dir_bundle, emb_bundle,
+            "dir vs embedded bundle mismatch for '{profile_name}'"
         );
         assert_eq!(
-            emb_bundle, leg_bundle,
-            "emb bundle mismatch for '{profile_name}'"
+            emb_obj.name, leg_obj.name,
+            "embedded vs legacy bundle name mismatch for '{profile_name}'"
         );
+        assert_eq!(
+            emb_obj.settings, leg_obj.settings,
+            "embedded vs legacy bundle settings mismatch for '{profile_name}'"
+        );
+        assert_eq!(
+            emb_obj.extensions, leg_obj.extensions,
+            "embedded vs legacy bundle extensions mismatch for '{profile_name}'"
+        );
+        if emb_obj.keybindings.is_empty() {
+            assert_eq!(
+                dir_bundle, leg_bundle,
+                "dir bundle mismatch for '{profile_name}'"
+            );
+            assert_eq!(
+                emb_bundle, leg_bundle,
+                "emb bundle mismatch for '{profile_name}'"
+            );
+        } else {
+            assert!(
+                leg_obj.keybindings.is_empty(),
+                "legacy modules/ must not declare keybindings for '{profile_name}'"
+            );
+        }
     }
 
     // Decision D5 & shell == general SHA-256 verification.
@@ -250,18 +269,34 @@ fn parity_37_entry_dev_dist_sha256sums_and_22_legacy_aliases_identical() {
     assert_eq!(r_dir.checksums.len(), 37);
     assert_eq!(r_emb.checksums.len(), 37);
 
-    let sums_leg = fs::read(&r_leg.sha256sums_path).expect("read sums leg");
     let sums_dir = fs::read(&r_dir.sha256sums_path).expect("read sums dir");
     let sums_emb = fs::read(&r_emb.sha256sums_path).expect("read sums emb");
 
     assert_eq!(
-        sums_dir, sums_leg,
-        "load_from_dir SHA256SUMS drifted from legacy_loader"
+        sums_dir, sums_emb,
+        "load_from_dir SHA256SUMS drifted from load_embedded"
     );
-    assert_eq!(
-        sums_emb, sums_leg,
-        "load_embedded SHA256SUMS drifted from legacy_loader"
-    );
+    // Every dist bundle whose preset carries no Rust-only D4 keybindings matches legacy byte-for-byte.
+    let leg_map: std::collections::BTreeMap<&str, &str> = r_leg
+        .checksums
+        .iter()
+        .map(|(h, f)| (f.as_str(), h.as_str()))
+        .collect();
+    for (emb_hash, fname) in &r_emb.checksums {
+        if matches!(
+            fname.as_str(),
+            "rust.code-profile"
+                | "rust-profile-crisp.code-profile"
+                | "rust-profile-retina.code-profile"
+        ) {
+            continue;
+        }
+        assert_eq!(
+            Some(emb_hash.as_str()),
+            leg_map.get(fname.as_str()).copied(),
+            "non-keybinding dist bundle {fname} drifted from legacy_loader"
+        );
+    }
 
     // Anchor embedded + dir SHA256SUMS against the snapshotted v2.1 golden oracle fixture!
     let oracle_raw = fs::read_to_string(

@@ -150,6 +150,44 @@
       }
     }
   },
+  "keybindings": {
+    // Profile-scoped Rust navigation & rust-analyzer shortcuts.
+    // All commands are verified unbound in VS Code 1.151.0 defaults and locked
+    // rust-lang.rust-analyzer@0.4.3134 (which binds parentModule and joinLines).
+    "profile": [
+      {
+        "key": "ctrl+alt+f12",
+        "mac": "ctrl+f12",
+        "command": "editor.action.goToTypeDefinition",
+        "when": "editorTextFocus && editorLangId == rust"
+      },
+      {
+        "key": "ctrl+alt+r m",
+        "command": "rust-analyzer.childModules",
+        "when": "editorTextFocus && editorLangId == rust"
+      },
+      {
+        "key": "ctrl+alt+r e",
+        "command": "rust-analyzer.expandMacro",
+        "when": "editorTextFocus && editorLangId == rust"
+      },
+      {
+        "key": "ctrl+alt+r d",
+        "command": "rust-analyzer.openDocs",
+        "when": "editorTextFocus && editorLangId == rust"
+      },
+      {
+        "key": "ctrl+alt+r c",
+        "command": "rust-analyzer.openCargoToml",
+        "when": "editorTextFocus && editorLangId == rust"
+      },
+      {
+        "key": "ctrl+alt+r t",
+        "command": "rust-analyzer.peekTests",
+        "when": "editorTextFocus && editorLangId == rust"
+      }
+    ]
+  },
   "tasks": {
     "version": "2.0.0",
     "tasks": [

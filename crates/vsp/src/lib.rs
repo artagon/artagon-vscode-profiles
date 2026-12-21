@@ -11,6 +11,7 @@
 //! - [`settings`]: Typed `envconfig`-backed [`RuntimeSettings`](settings::RuntimeSettings) consolidating all 21 runtime environment variables.
 //! - [`marketplace`]: Typed forward-compatible Visual Studio Marketplace & Open VSX Registry API DTOs and registry preference logic.
 //! - [`jsonc`]: Neutral strict JSONC and JSON parsing helpers shared across loaders, CST merging, and validators.
+//! - [`keybindings`]: Declarative profile keybindings compilation, `(key, command, when)` ownership identity, toolchain scope validation, and conflict detection.
 //! - [`model`]: Typed catalog, module, profile recipe, extension, and bundle structs.
 //! - [`legacy_loader`]: Offline reader for `catalog/`, `modules/`, and `profiles/` using strict JSONC parsing.
 //! - [`schema_loader`]: Consolidated v2.2 schema loader supporting embedded build snapshots and explicit catalog directories.
@@ -42,6 +43,7 @@ pub mod dev_ops;
 pub mod doctor;
 pub mod exit_codes;
 pub mod jsonc;
+pub mod keybindings;
 pub mod legacy_loader;
 pub mod marketplace;
 pub mod model;

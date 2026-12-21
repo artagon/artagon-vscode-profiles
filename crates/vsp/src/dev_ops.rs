@@ -3292,9 +3292,11 @@ fn extract_vscode_app_inventory(app_dir: &Path) -> VspResult<VsCodeAppInventory>
                             default_keybindings.push(InventoryKeybindingEntry {
                                 command: cmd.to_string(),
                                 key: kb.get("key").and_then(Value::as_str).map(str::to_string),
+                                linux: kb.get("linux").and_then(Value::as_str).map(str::to_string),
                                 mac: kb.get("mac").and_then(Value::as_str).map(str::to_string),
                                 source: source_tag.clone(),
                                 when: kb.get("when").and_then(Value::as_str).map(str::to_string),
+                                win: kb.get("win").and_then(Value::as_str).map(str::to_string),
                             });
                         }
                     }
@@ -3601,6 +3603,7 @@ fn parse_extension_manifest_record(
     extract_contributes_configuration(&doc, &source_tag, &mut settings);
 
     let mut kb_cmds: BTreeSet<String> = BTreeSet::new();
+    let mut kb_entries: Vec<InventoryKeybindingEntry> = Vec::new();
     if let Some(kbs) = doc
         .get("contributes")
         .and_then(|c| c.get("keybindings"))
@@ -3610,14 +3613,34 @@ fn parse_extension_manifest_record(
             if let Some(cmd) = kb.get("command").and_then(Value::as_str) {
                 if !cmd.is_empty() {
                     kb_cmds.insert(cmd.to_string());
+                    kb_entries.push(InventoryKeybindingEntry {
+                        command: cmd.to_string(),
+                        key: kb.get("key").and_then(Value::as_str).map(str::to_string),
+                        linux: kb.get("linux").and_then(Value::as_str).map(str::to_string),
+                        mac: kb.get("mac").and_then(Value::as_str).map(str::to_string),
+                        source: source_tag.clone(),
+                        when: kb.get("when").and_then(Value::as_str).map(str::to_string),
+                        win: kb.get("win").and_then(Value::as_str).map(str::to_string),
+                    });
                 }
             }
         }
     }
+    kb_entries.sort_by(|a, b| {
+        a.command
+            .cmp(&b.command)
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.mac.cmp(&b.mac))
+            .then_with(|| a.linux.cmp(&b.linux))
+            .then_with(|| a.win.cmp(&b.win))
+            .then_with(|| a.when.cmp(&b.when))
+    });
+    kb_entries.dedup();
 
     let manifest_sha256 = Sha256Hex::try_new(sha256_hex(raw_bytes))?;
     Ok(InventoryExtensionRecord {
         keybinding_commands: kb_cmds.into_iter().collect(),
+        keybindings: kb_entries,
         manifest_sha256,
         settings,
         source: source_label.to_string(),
@@ -4469,9 +4492,11 @@ fn extract_workbench_core_keybindings(wb: &str, out: &mut Vec<InventoryKeybindin
             out.push(InventoryKeybindingEntry {
                 command: cmd.to_string(),
                 key: Some(key.to_string()),
+                linux: None,
                 mac: Some(mac.to_string()),
                 source: "core".to_string(),
                 when: None,
+                win: None,
             });
         }
     }

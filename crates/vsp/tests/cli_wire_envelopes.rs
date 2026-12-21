@@ -481,6 +481,7 @@ fn golden_json_key_sets_and_exact_casing_for_all_cli_commands() {
         &[
             "extension_changes",
             "has_drift",
+            "keybinding_changes",
             "observation_complete",
             "resolved_modules",
             "schema",

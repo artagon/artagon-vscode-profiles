@@ -2002,6 +2002,11 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
     // 10. Experimental settings register baseline re-check and pack coverage validation.
     validate_experimental_settings_register(catalog, &mut violations);
 
+    // 11. Declarative profile keybindings validation (toolchain language scoping, explicit
+    //     removal guards, and prohibition on rebinding commands already bound by locked
+    //     extension manifests).
+    validate_pack_keybindings(catalog, &mut violations);
+
     ValidationReport {
         checked_files,
         violations,
@@ -2120,6 +2125,98 @@ fn validate_experimental_settings_register(
                             ),
                         ));
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Validates declarative `keybindings.profile` entries declared across all packs in `catalog`.
+///
+/// Enforces:
+/// 1. Every toolchain pack binding MUST restrict its `when` clause to that toolchain's language
+///    (for example `editorLangId == rust` or `resourceExtname == .rs` for `rust`).
+/// 2. Unbinding entries (`command` starting with `'-'`) MUST declare explicit `remove: true`.
+/// 3. Non-removal pack bindings MUST NOT target a command already bound by a locked extension
+///    manifest contributed by that pack (checked via `catalog.settings_inventory`).
+pub fn validate_pack_keybindings(
+    catalog: &WorkspaceCatalog,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    for (pack_id, entries) in &catalog.pack_keybindings {
+        if entries.is_empty() {
+            continue;
+        }
+        let Some(def) = catalog.modules.get(pack_id) else {
+            continue;
+        };
+        let src = format!("packs/{pack_id}.jsonc");
+        let is_toolchain = def.manifest.kind == crate::model::ModuleKind::Toolchain;
+
+        // Collect all commands already bound by locked extension manifests contributed by this pack.
+        let mut manifest_bound_cmds: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(inv) = &catalog.settings_inventory {
+            for ext_id in def
+                .manifest
+                .extensions
+                .workspace
+                .iter()
+                .chain(def.manifest.extensions.profile.iter())
+            {
+                let lc = ext_id.to_ascii_lowercase();
+                if let Some(ext_rec) = inv.extensions.get(&lc) {
+                    for cmd in &ext_rec.keybinding_commands {
+                        manifest_bound_cmds
+                            .entry(cmd.clone())
+                            .or_insert_with(|| format!("{lc}@{}", ext_rec.version));
+                    }
+                    for kb in &ext_rec.keybindings {
+                        manifest_bound_cmds
+                            .entry(kb.command.clone())
+                            .or_insert_with(|| format!("{lc}@{}", ext_rec.version));
+                    }
+                }
+            }
+        }
+
+        for (idx, entry) in entries.iter().enumerate() {
+            let field = format!("keybindings.profile[{idx}]");
+            let cmd = entry.command.trim();
+            if cmd.starts_with('-') && !entry.remove {
+                violations.push(PolicyViolation::with_details(
+                    &src,
+                    &field,
+                    ValidationCode::PolicyViolation,
+                    format!(
+                        "pack '{pack_id}' keybinding '{cmd}' unbinds a command without explicit \"remove\": true"
+                    ),
+                ));
+            }
+            if is_toolchain {
+                let when = entry.when.as_deref().unwrap_or("");
+                if !crate::keybindings::validate_toolchain_when_scope(pack_id, when) {
+                    violations.push(PolicyViolation::with_details(
+                        &src,
+                        &field,
+                        ValidationCode::PolicyViolation,
+                        format!(
+                            "toolchain pack '{pack_id}' keybinding '{}' ({}) lacks a language-scoped 'when' clause (got {:?})",
+                            entry.command, entry.key, when
+                        ),
+                    ));
+                }
+            }
+            if !entry.remove && !cmd.starts_with('-') {
+                if let Some(ext_label) = manifest_bound_cmds.get(cmd) {
+                    violations.push(PolicyViolation::with_details(
+                        &src,
+                        &field,
+                        ValidationCode::PolicyViolation,
+                        format!(
+                            "pack '{pack_id}' keybinding '{cmd}' ({}) binds a command already bound by locked extension manifest '{ext_label}'",
+                            entry.key
+                        ),
+                    ));
                 }
             }
         }

@@ -21,9 +21,9 @@ use sha2::{Digest, Sha256};
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::model::{
-    is_valid_module_id, AiMode, BundleExtensions, CodeProfileBundle, ExtensionStatus, ModuleKind,
-    ProfileRecipe, UxPreset, VsCodeExtensionEntry, VsCodeExtensionIdentifier, WorkspaceCatalog,
-    WorkspaceExtensionsFile, COMPILER_UNION_KEYS,
+    is_valid_module_id, AiMode, BundleExtensions, CodeProfileBundle, ExtensionStatus,
+    KeybindingEntry, ModuleKind, ProfileRecipe, UxPreset, VsCodeExtensionEntry,
+    VsCodeExtensionIdentifier, WorkspaceCatalog, WorkspaceExtensionsFile, COMPILER_UNION_KEYS,
 };
 use crate::provenance::write_file_atomic;
 use crate::types::ExtensionId;
@@ -794,11 +794,13 @@ pub fn compile_code_profile_bundle(
         .into_iter()
         .map(|entry| entry.identifier.id)
         .collect();
+    let keybindings = crate::keybindings::compile_profile_keybindings(catalog, &resolved);
 
     Ok(CodeProfileBundle {
         name: profile_name.to_string(),
         settings,
         extensions: BundleExtensions { enabled },
+        keybindings,
     })
 }
 
@@ -1290,6 +1292,9 @@ pub struct ResolvedPresetSnapshot {
     pub settings: Map<String, Value>,
     /// Ordered profile extension IDs (`profiles/<preset>/extensions.json` and bundle `extensions.enabled`).
     pub extensions: Vec<String>,
+    /// Ordered managed profile keybindings (`bundle.keybindings`, omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keybindings: Vec<KeybindingEntry>,
 }
 
 impl ResolvedPresetSnapshot {
@@ -1315,6 +1320,7 @@ impl ResolvedPresetSnapshot {
             extensions: BundleExtensions {
                 enabled: self.extensions.clone(),
             },
+            keybindings: self.keybindings.clone(),
         };
         let bundle_json = to_canonical_json_string(&bundle)?;
         Ok((
@@ -1491,6 +1497,7 @@ pub fn compile_golden_snapshot(
         let snapshot = ResolvedPresetSnapshot {
             settings: bundle.settings,
             extensions: bundle.extensions.enabled,
+            keybindings: bundle.keybindings,
         };
         let (settings_sha, ext_sha, bundle_sha) = snapshot.digests(profile_name)?;
         merged_settings.insert(profile_name.clone(), settings_sha);

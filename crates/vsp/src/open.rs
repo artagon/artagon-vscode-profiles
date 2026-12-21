@@ -398,6 +398,7 @@ pub fn run_validated_open_report(
                 yes: req.yes,
                 no_batch: false,
                 no_rtk: false,
+                strict: false,
                 vscode_data_dir: req.vscode_data_dir.clone(),
                 user_overlay: UserOverlay::default(),
             };
@@ -424,6 +425,7 @@ pub fn run_validated_open_report(
                 yes: req.yes,
                 no_batch: false,
                 no_rtk: req.no_rtk,
+                strict: false,
                 vscode_data_dir: req.vscode_data_dir.clone(),
                 user_overlay: req.user_overlay.clone(),
             };
