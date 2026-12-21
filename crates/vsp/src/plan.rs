@@ -947,6 +947,12 @@ fn compute_profile_plan(
         }
     }
 
+    if resolved_modules.iter().any(|m| m == "perf-experimental") {
+        warnings.push(
+            "perf-experimental: window reload required (Developer: Reload Window) for editor.textMateWebAssembly and editor.experimentalGpuAcceleration to take effect".to_string(),
+        );
+    }
+
     let retired_switch_exts =
         retired_switch_extensions_from_set(catalog, &resolved_modules, &desired_lc);
     let allow_unlocked = unlocked_bypass_active(req.allow_unlocked);
@@ -1097,6 +1103,11 @@ fn compute_user_plan(
     }
 
     let mut warnings = req.user_overlay.warnings.clone();
+    if resolved_modules.iter().any(|m| m == "perf-experimental") {
+        warnings.push(
+            "perf-experimental: window reload required (Developer: Reload Window) for editor.textMateWebAssembly and editor.experimentalGpuAcceleration to take effect".to_string(),
+        );
+    }
     let mut incomplete = false;
     let store = resolve_vscode_store(req.vscode_data_dir.as_deref(), false)?;
     let settings_path = store.user_dir.join("settings.json");

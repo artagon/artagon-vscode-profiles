@@ -247,6 +247,10 @@ check_autonomy_denylist_json() {
                  and (($e.value | type) == "string")
                  and (($e.value | ascii_downcase) == "on") then
               "forbidden autonomy setting: \($path)=on"
+            elif matches_key($e.key; $path; "chat.tools.terminal.blockDetectedFileWrites")
+                 and (($e.value | type) == "string")
+                 and (($e.value | ascii_downcase) == "never") then
+              "forbidden autonomy setting: \($path)=never"
             elif matches_key($e.key; $path; "chat.mcp.autostart")
                  and (((($e.value | type) != "string") or (($e.value | ascii_downcase) != "never"))) then
               "forbidden autonomy setting: \($path)=\($e.value | tojson)"

@@ -422,16 +422,17 @@ fn four_tier_lockfile_covers_all_103_active_and_preserves_8_universal_pins_verba
         assert!(!schema.lockfile.extensions.contains_key(blocked));
     }
 
-    // All 25 Tier 1 universal SHA-256 VSIX pins must map cleanly into catalog.pins, covering
-    // every legacy universal pin ID from catalog/extension-pins.json with verified digests.
+    // All 24 Tier 1 universal SHA-256 VSIX pins must map cleanly into catalog.pins, covering
+    // every legacy universal pin ID from catalog/extension-pins.json with verified digests
+    // (tamasfe.even-better-toml was swapped to platform-specific tombi-toml.tombi in Group 7).
     let PinsLoadState::Loaded(legacy_pins) = &legacy.pins else {
         panic!("legacy pins should be loaded");
     };
     let PinsLoadState::Loaded(new_pins) = &schema.catalog.pins else {
         panic!("v2.2 mapped pins should be loaded");
     };
-    assert_eq!(legacy_pins.pins.len(), 8);
-    assert_eq!(new_pins.pins.len(), 25);
+    assert_eq!(legacy_pins.pins.len(), 7);
+    assert_eq!(new_pins.pins.len(), 24);
     for id in legacy_pins.pins.keys() {
         let new_pin = new_pins
             .pins
@@ -571,7 +572,7 @@ fn embedded_snapshot_loads_cleanly_from_empty_temp_cwd_and_includes_7_rtk_script
 
     assert_eq!(schema.catalog.profiles.len(), 15);
     assert_eq!(catalog.profiles.len(), 15);
-    assert_eq!(schema.catalog.modules.len(), 32); // 31 packs + virtual default UX
+    assert_eq!(schema.catalog.modules.len(), 35); // 34 packs (31 + 3 Group 7 opt-in packs) + virtual default UX
     assert_eq!(schema.pack_scripts["rtk-terminal"].len(), 7);
 }
 

@@ -575,6 +575,57 @@ pub struct UxPolicy {
     pub managed_keys: Vec<String>,
 }
 
+/// Evidence strength backing an experimental or preview setting in `catalog/policy.jsonc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ExperimentalEvidence {
+    /// Performance or behavioral benefit published by the upstream vendor (for example Microsoft).
+    MeasuredByVendor,
+    /// Benefit and fallback behavior empirically measured locally against the declared baseline.
+    MeasuredLocally,
+    /// Anecdotal or qualitative benefit without reproducible benchmark measurements.
+    Anecdotal,
+}
+
+impl ExperimentalEvidence {
+    /// Returns the canonical camelCase string label for this evidence grade.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MeasuredByVendor => "measuredByVendor",
+            Self::MeasuredLocally => "measuredLocally",
+            Self::Anecdotal => "anecdotal",
+        }
+    }
+}
+
+/// Experimental or preview setting registered in `catalog/policy.jsonc`'s `experimentalSettings`.
+///
+/// Every register entry MUST be re-verified whenever `catalog/policy.jsonc`'s `vscodeVersion`
+/// baseline advances; `vsp dev validate` fails closed on stale entries.
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExperimentalSettingEntry {
+    /// Pack identifiers that carry this experimental or preview setting.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(length(min = 1))]
+    pub packs: Vec<String>,
+    /// Upstream stability status (`"experimental"` or `"preview"`).
+    #[garde(length(min = 1))]
+    pub status: String,
+    /// Evidence grade supporting retention of this experimental setting.
+    #[garde(skip)]
+    pub evidence: ExperimentalEvidence,
+    /// VS Code baseline version (`MAJOR.MINOR.PATCH`) on which this entry was last re-checked.
+    #[garde(length(min = 1))]
+    pub baseline_checked: String,
+    /// Concise rationale explaining why the setting is carried and how it behaves.
+    #[garde(length(min = 1))]
+    pub rationale: String,
+}
+
 /// Strict Phase 1 wire DTO for `catalog/policy.jsonc` (Draft 2020-12 JSON Schema enabled).
 #[serde_as]
 #[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
@@ -616,6 +667,12 @@ pub struct RawPolicyFile {
     #[serde_as(as = "DefaultOnNull")]
     #[garde(skip)]
     pub tier1_privileged: Vec<String>,
+    /// Register of experimental and preview settings carried by packs, checked against
+    /// [`Self::vscode_version`] during `vsp dev validate`.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub experimental_settings: BTreeMap<String, ExperimentalSettingEntry>,
     /// Authoritative VS Code setting scope and schema rules.
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
@@ -643,6 +700,9 @@ pub struct PolicyManifest {
     pub ux: UxPolicy,
     /// Privileged extension IDs guaranteed Tier 1 hash-locking.
     pub tier1_privileged: Vec<String>,
+    /// Register of experimental and preview settings carried by packs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub experimental_settings: BTreeMap<String, ExperimentalSettingEntry>,
     /// Authoritative VS Code setting scope and schema rules.
     pub scopes: BTreeMap<String, SettingScopeSpec>,
 }
@@ -2628,6 +2688,32 @@ fn convert_raw_policy_file(raw: RawPolicyFile) -> VspResult<PolicyManifest> {
         }
     }
 
+    let exp_reg_root = FieldPath::from_key("experimentalSettings");
+    for (key, entry) in &raw.experimental_settings {
+        if SemverVersion::parse(entry.baseline_checked.as_str()).is_err() {
+            acc.push(
+                exp_reg_root.with_key(key).with_key("baselineChecked"),
+                ValidationCode::InvalidFormat,
+                ErrorClass::Config,
+                format!(
+                    "experimentalSettings['{key}'].baselineChecked '{}' must be a valid semantic version",
+                    entry.baseline_checked
+                ),
+            );
+        }
+        if !matches!(entry.status.as_str(), "experimental" | "preview") {
+            acc.push(
+                exp_reg_root.with_key(key).with_key("status"),
+                ValidationCode::ValueConstraint,
+                ErrorClass::Config,
+                format!(
+                    "experimentalSettings['{key}'].status '{}' must be 'experimental' or 'preview'",
+                    entry.status
+                ),
+            );
+        }
+    }
+
     acc.finish_vsp()?;
 
     let vscode_version = vscode_version.ok_or_else(|| {
@@ -2643,6 +2729,7 @@ fn convert_raw_policy_file(raw: RawPolicyFile) -> VspResult<PolicyManifest> {
         default_profile_expectations: typed_expectations,
         ux: raw.ux,
         tier1_privileged: raw.tier1_privileged,
+        experimental_settings: raw.experimental_settings,
         scopes: raw.scopes,
     })
 }

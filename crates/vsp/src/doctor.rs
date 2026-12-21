@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -16,9 +16,7 @@ use serde_json::Value;
 use crate::exit_codes::{ExitCode, VspError};
 use crate::jsonc::parse_jsonc_value;
 use crate::model::{JsonValueType, TypedJsonValue, WorkspaceCatalog};
-use crate::policy::{
-    audit_workspace_autonomy_settings, is_legacy_autoupdate_false, validate_repository,
-};
+use crate::policy::{audit_workspace_autonomy_settings, validate_repository};
 use crate::provenance::{load_profile_provenance, ProfileProvenance};
 use crate::schema_loader::{LockEntry, LockEntryStatus, LockfileManifest, Tier1Lock, Tier2Lock};
 use crate::settings::RuntimeSettings;
@@ -273,8 +271,8 @@ impl DoctorReport {
 /// 3. Default-profile APPLICATION-scope security keys derived from
 ///    `catalog.policy.default_profile_expectations` layered on the built-in floor
 ///    (`telemetry.telemetryLevel == "off"`,
-///    `security.workspace.trust.untrustedFiles == "prompt"`, and exact JSON boolean
-///    `extensions.autoUpdate == false`).
+///    `security.workspace.trust.untrustedFiles == "prompt"`, and exact JSON string
+///    `extensions.autoUpdate == "off"`).
 /// 4. Conditional XDG RTK shell wrapper audit: emits `PASS` (`optional rtk-terminal wrappers
 ///    not enabled`) when wrappers are absent unless `user_config.defaults.rtk_terminal == true`
 ///    or any synced profile provenance includes `rtk-terminal`.
@@ -800,6 +798,210 @@ pub fn run_doctor_with_host(
     )
 }
 
+/// Maximum directory depth traversed by [`count_watched_directories_bounded`].
+pub const MAX_LINUX_WATCHER_WALK_DEPTH: usize = 32;
+/// Hard ceiling on directories traversed by [`count_watched_directories_bounded`] even when the
+/// host `fs.inotify.max_user_watches` limit is very high.
+pub const MAX_LINUX_WATCHER_WALK_DIRS: usize = 200_000;
+
+/// Result of counting watched directories beneath a workspace root with early-exit bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchedDirectoryCount {
+    /// Number of non-symlink directories counted before completing or stopping at the bound.
+    pub count: usize,
+    /// `true` when traversal stopped early because the directory bound or depth cap was reached.
+    pub truncated: bool,
+}
+
+/// Evaluation result for Linux `fs.inotify.max_user_watches` vs workspace directory count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxWatcherAssessment {
+    /// Current Linux inotify watcher limit (`fs.inotify.max_user_watches`).
+    pub limit: u64,
+    /// Number of watched subdirectories counted under the selected workspace root (a lower bound
+    /// when [`Self::truncated`] is `true`).
+    pub watched_dirs: usize,
+    /// `true` when `watched_dirs` exceeds `limit`.
+    pub exceeded: bool,
+    /// `true` when traversal stopped early due to the limit, hard directory ceiling, or depth cap.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Human-readable diagnostic message naming both the limit and watched directory count.
+    pub message: String,
+}
+
+/// Evaluates whether a Linux host's `fs.inotify.max_user_watches` `limit` can cover
+/// `watched_dirs` watched directories in a workspace.
+#[must_use]
+pub fn evaluate_linux_watcher_limit(limit: u64, watched_dirs: usize) -> LinuxWatcherAssessment {
+    evaluate_linux_watcher_limit_bounded(
+        limit,
+        WatchedDirectoryCount {
+            count: watched_dirs,
+            truncated: false,
+        },
+    )
+}
+
+/// Evaluates whether a Linux host's `fs.inotify.max_user_watches` `limit` can cover a
+/// [`WatchedDirectoryCount`] result, formatting capped counts as `>=N`.
+#[must_use]
+pub fn evaluate_linux_watcher_limit_bounded(
+    limit: u64,
+    counted: WatchedDirectoryCount,
+) -> LinuxWatcherAssessment {
+    let watched_dirs = counted.count;
+    let exceeded = (watched_dirs as u64) > limit;
+    let count_label = if counted.truncated {
+        format!(">={watched_dirs}")
+    } else {
+        watched_dirs.to_string()
+    };
+    let message = if exceeded {
+        format!(
+            "Linux file watcher limit fs.inotify.max_user_watches={limit} is below workspace watched directory count ({count_label}); raise fs.inotify.max_user_watches or sync with --with large-repo"
+        )
+    } else if counted.truncated {
+        format!(
+            "Linux file watcher limit fs.inotify.max_user_watches={limit} covers workspace watched directory count ({count_label}, traversal bound reached)"
+        )
+    } else {
+        format!(
+            "Linux file watcher limit fs.inotify.max_user_watches={limit} covers workspace watched directory count ({count_label})"
+        )
+    };
+    LinuxWatcherAssessment {
+        limit,
+        watched_dirs,
+        exceeded,
+        truncated: counted.truncated,
+        message,
+    }
+}
+
+/// Counts non-symlink directories beneath `workspace_root` that VS Code's file watcher tracks,
+/// skipping `.git`, `node_modules`, and `target` subtrees, bounded by [`MAX_LINUX_WATCHER_WALK_DIRS`]
+/// and [`MAX_LINUX_WATCHER_WALK_DEPTH`].
+#[must_use]
+pub fn count_watched_directories(workspace_root: &Path) -> usize {
+    count_watched_directories_bounded(workspace_root, MAX_LINUX_WATCHER_WALK_DIRS).count
+}
+
+/// Counts non-symlink directories beneath `workspace_root`, stopping as soon as the count exceeds
+/// `max_dirs` (or reaches [`MAX_LINUX_WATCHER_WALK_DIRS`] / [`MAX_LINUX_WATCHER_WALK_DEPTH`]) so
+/// `vsp doctor` never performs unbounded directory walks.
+#[must_use]
+pub fn count_watched_directories_bounded(
+    workspace_root: &Path,
+    max_dirs: usize,
+) -> WatchedDirectoryCount {
+    let stop_after = max_dirs.min(MAX_LINUX_WATCHER_WALK_DIRS);
+    let mut stack: Vec<(PathBuf, usize)> = vec![(workspace_root.to_path_buf(), 0)];
+    let mut count = 0usize;
+    let mut truncated = false;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if matches!(name, ".git" | "node_modules" | "target") {
+                    continue;
+                }
+            }
+            count += 1;
+            if count > stop_after {
+                truncated = true;
+                return WatchedDirectoryCount { count, truncated };
+            }
+            if depth + 1 >= MAX_LINUX_WATCHER_WALK_DEPTH {
+                truncated = true;
+            } else {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    WatchedDirectoryCount { count, truncated }
+}
+
+fn looks_like_workspace_root(dir: &Path) -> bool {
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    looks_like_workspace_root_with_home(dir, home_dir.as_deref())
+}
+
+fn looks_like_workspace_root_with_home(dir: &Path, home_dir: Option<&Path>) -> bool {
+    if dir.parent().is_none() {
+        return false;
+    }
+    if let Some(home) = home_dir {
+        let same_as_home = match (fs::canonicalize(dir), fs::canonicalize(home)) {
+            (Ok(d), Ok(h)) => d == h,
+            _ => dir == home,
+        };
+        if same_as_home {
+            return false;
+        }
+    }
+    if dir.join(".git").exists() {
+        return true;
+    }
+    let vscode_dir = dir.join(".vscode");
+    [
+        "settings.json",
+        "extensions.json",
+        "tasks.json",
+        "launch.json",
+    ]
+    .iter()
+    .any(|name| vscode_dir.join(name).is_file())
+}
+
+fn read_linux_inotify_max_user_watches() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Audits Linux `fs.inotify.max_user_watches` against `workspace_root` and records a
+/// [`DoctorCategory::Host`] finding when `limit_override` or `/proc/sys/fs/inotify/max_user_watches`
+/// is available.
+pub fn audit_linux_watcher_limit(
+    workspace_root: &Path,
+    limit_override: Option<u64>,
+    report: &mut DoctorReport,
+) {
+    let Some(limit) = limit_override.or_else(read_linux_inotify_max_user_watches) else {
+        return;
+    };
+    let bound = usize::try_from(limit).unwrap_or(MAX_LINUX_WATCHER_WALK_DIRS);
+    let counted = count_watched_directories_bounded(workspace_root, bound);
+    let assessment = evaluate_linux_watcher_limit_bounded(limit, counted);
+    report.record(
+        if assessment.exceeded {
+            CheckSeverity::Warn
+        } else {
+            CheckSeverity::Pass
+        },
+        DoctorCategory::Host,
+        assessment.message,
+    );
+}
+
 /// Runs the full read-only `vsp doctor` audit with explicit [`HostOsInfo`],
 /// [`SandboxHostCapability`], and optional workspace root overrides for deterministic offline
 /// testing without mutating process-global state.
@@ -812,6 +1014,32 @@ pub fn run_doctor_with_host_and_sandbox(
     host_os: Option<&HostOsInfo>,
     sandbox_capability: Option<&SandboxHostCapability>,
     workspace_root: Option<&Path>,
+) -> DoctorReport {
+    run_doctor_with_overrides(
+        catalog,
+        vscode_data_dir,
+        strict,
+        user_config,
+        host_os,
+        sandbox_capability,
+        workspace_root,
+        None,
+    )
+}
+
+/// Runs the full read-only `vsp doctor` audit with explicit host, sandbox, workspace, and
+/// Linux `fs.inotify.max_user_watches` overrides for deterministic offline testing.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn run_doctor_with_overrides(
+    catalog: &WorkspaceCatalog,
+    vscode_data_dir: Option<&Path>,
+    strict: bool,
+    user_config: Option<&UserConfig>,
+    host_os: Option<&HostOsInfo>,
+    sandbox_capability: Option<&SandboxHostCapability>,
+    workspace_root: Option<&Path>,
+    linux_watcher_limit: Option<u64>,
 ) -> DoctorReport {
     let settings = RuntimeSettings::from_env();
     let mut report = DoctorReport {
@@ -964,6 +1192,19 @@ pub fn run_doctor_with_host_and_sandbox(
         audit_workspace_autonomy(catalog, ws_root, &mut report);
     } else if let Ok(cwd) = std::env::current_dir() {
         audit_workspace_autonomy(catalog, &cwd, &mut report);
+    }
+
+    // 3c. Linux file watcher limit (`fs.inotify.max_user_watches`) check for the selected workspace.
+    //     When `workspace_root` is omitted, only crawl `cwd` if it looks like a workspace root
+    //     (`.git` or `.vscode` present) so non-workspace roots like `$HOME` or `/` are never walked.
+    if host_os.is_some_and(|h| h.os.eq_ignore_ascii_case("linux")) {
+        if let Some(ws_root) = workspace_root {
+            audit_linux_watcher_limit(ws_root, linux_watcher_limit, &mut report);
+        } else if let Ok(cwd) = std::env::current_dir() {
+            if looks_like_workspace_root(&cwd) {
+                audit_linux_watcher_limit(&cwd, linux_watcher_limit, &mut report);
+            }
+        }
     }
 
     // Collect and validate profile names + provenance upfront so both the conditional RTK wrapper
@@ -1547,7 +1788,7 @@ fn audit_default_profile_settings(
         ExpectationSpec {
             key: "extensions.autoUpdate".to_string(),
             expected: TypedJsonValue::String("off".to_string()),
-            reason: "application-scope requires \"off\" (legacy boolean false accepted with migration warning in v3.1.0) to prevent auto-updates advancing install-time VSIX pins".to_string(),
+            reason: "application-scope requires \"off\" to prevent auto-updates advancing install-time VSIX pins".to_string(),
         },
     ];
 
@@ -1593,15 +1834,6 @@ fn audit_default_profile_settings(
                     format!("Default profile {} == {expected_disp}", spec.key),
                 );
             }
-            Some(actual) if is_legacy_autoupdate_false(&spec.key, actual) => {
-                // One-minor v3.1.0 migration grace: Default-profile check passes even under
-                // `--strict` while explicitly warning the user to migrate `false` -> `"off"`.
-                report.record(
-                    CheckSeverity::Pass,
-                    DoctorCategory::DefaultProfile,
-                    "Default profile extensions.autoUpdate == false (migration warning: legacy boolean false is accepted during v3.1.0; set \"off\" before v3.2.0)",
-                );
-            }
             Some(actual) => {
                 let vtype = json_value_type(actual);
                 let actual_disp = if matches!(spec.expected, TypedJsonValue::String(_)) {
@@ -1638,9 +1870,9 @@ fn audit_default_profile_settings(
     }
 
     // Update cooldown expectation (`extensions.autoUpdateDelay >= 24` hours).
-    let auto_update_disabled = obj.get("extensions.autoUpdate").is_some_and(|val| {
-        val.as_str() == Some("off") || is_legacy_autoupdate_false("extensions.autoUpdate", val)
-    });
+    let auto_update_disabled = obj
+        .get("extensions.autoUpdate")
+        .is_some_and(|val| val.as_str() == Some("off"));
     match obj.get("extensions.autoUpdateDelay") {
         Some(actual) => {
             let assessment = evaluate_auto_update_delay(Some(actual));
@@ -1723,5 +1955,79 @@ mod tests {
         assert!(prof_enabled.checks[0]
             .message
             .contains("profile 'rust' enables rtk-terminal"));
+    }
+
+    #[test]
+    fn linux_watcher_walk_bounds_count_depth_symlinks_and_workspace_root_guard() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+
+        // Non-workspace directory, filesystem root, bare `.vscode/extensions/`, and `$HOME`
+        // (even with `.vscode/extensions/` or `.vscode/settings.json`) are never crawled by cwd fallback.
+        let fake_home = TempDir::new().expect("fake home");
+        fs::create_dir_all(fake_home.path().join(".vscode/extensions"))
+            .expect("mkdir home .vscode");
+        fs::write(fake_home.path().join(".vscode/argv.json"), "{}\n").expect("write argv.json");
+        assert!(!looks_like_workspace_root_with_home(
+            fake_home.path(),
+            Some(fake_home.path())
+        ));
+        fs::write(fake_home.path().join(".vscode/settings.json"), "{}\n")
+            .expect("write home settings");
+        assert!(!looks_like_workspace_root_with_home(
+            fake_home.path(),
+            Some(fake_home.path())
+        ));
+
+        assert!(!looks_like_workspace_root_with_home(
+            root,
+            Some(fake_home.path())
+        ));
+        assert!(!looks_like_workspace_root_with_home(
+            Path::new("/"),
+            Some(fake_home.path())
+        ));
+        fs::create_dir_all(root.join(".vscode/extensions")).expect("mkdir .vscode/extensions");
+        assert!(
+            !looks_like_workspace_root_with_home(root, Some(fake_home.path())),
+            "bare .vscode/extensions without workspace config file must not trigger workspace crawl"
+        );
+        fs::write(root.join(".vscode/settings.json"), "{}\n").expect("write ws settings");
+        assert!(looks_like_workspace_root_with_home(
+            root,
+            Some(fake_home.path())
+        ));
+        fs::remove_dir_all(root.join(".vscode/extensions")).expect("clean .vscode/extensions");
+
+        // Build 20 directories plus a symlink cycle back to root.
+        for i in 0..20 {
+            fs::create_dir_all(root.join(format!("pkg/d-{i}"))).expect("mkdir sub");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root, root.join("pkg/cycle-to-root"))
+                .expect("create symlink cycle");
+        }
+
+        // Bounded walk stops immediately at max_dirs + 1 instead of traversing all 22 dirs.
+        let bounded = count_watched_directories_bounded(root, 4);
+        assert_eq!(bounded.count, 5);
+        assert!(bounded.truncated);
+
+        // Full walk skips symlink cycle and finishes cleanly with exact directory count (.vscode + pkg + 20 d-* = 22).
+        let full = count_watched_directories_bounded(root, 1_000);
+        assert_eq!(full.count, 22);
+        assert!(!full.truncated);
+
+        // Deep chain beyond MAX_LINUX_WATCHER_WALK_DEPTH sets `truncated = true` and terminates cleanly.
+        let deep_tmp = TempDir::new().expect("deep tempdir");
+        let mut cur = deep_tmp.path().to_path_buf();
+        for i in 0..(MAX_LINUX_WATCHER_WALK_DEPTH + 4) {
+            cur = cur.join(format!("l{i}"));
+            fs::create_dir(&cur).expect("mkdir deep");
+        }
+        let deep = count_watched_directories_bounded(deep_tmp.path(), 1_000);
+        assert_eq!(deep.count, MAX_LINUX_WATCHER_WALK_DEPTH);
+        assert!(deep.truncated);
     }
 }

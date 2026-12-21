@@ -16,7 +16,6 @@ PIN_IDS=(
   "miguelsolorio.fluent-icons"
   "pkief.material-icon-theme"
   "pkief.material-product-icons"
-  "tamasfe.even-better-toml"
 )
 
 if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then

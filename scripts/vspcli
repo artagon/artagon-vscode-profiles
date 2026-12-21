@@ -757,8 +757,6 @@ cmd_doctor() {
       fi
       if [[ "${auto_upd_type}" == "string" && "${auto_upd_val}" == '"off"' ]]; then
         pass_msg "Default profile extensions.autoUpdate == off"
-      elif [[ "${auto_upd_type}" == "boolean" && "${auto_upd_val}" == "false" ]]; then
-        pass_msg "Default profile extensions.autoUpdate == false (migration warning: legacy boolean false is accepted during v3.1.0; set \"off\" before v3.2.0)"
       else
         warn_msg "Default profile (${user_settings}) has extensions.autoUpdate=${auto_upd_val} (type=${auto_upd_type}; application-scope requires \"off\" to prevent auto-updates advancing install-time VSIX pins)"
       fi

@@ -43,7 +43,7 @@ setup() {
   # Seed ai-copilot with full AI suite + openai.codex-audio packMember + core extensions.
   seed_code_mock_exts "ai-copilot" "${data_root}" -- \
     "google.google-antigravity" "github.copilot-chat" "anthropic.claude-code" "openai.chatgpt" "openai.codex-audio" \
-    "editorconfig.editorconfig" "tamasfe.even-better-toml" "dotenv.dotenv-vscode" "redhat.vscode-yaml" \
+    "editorconfig.editorconfig" "tombi-toml.tombi" "dotenv.dotenv-vscode" "redhat.vscode-yaml" \
     "redhat.vscode-xml" "mechatroner.rainbow-csv" \
     "usernamehw.errorlens" "streetsidesoftware.code-spell-checker" "enkia.tokyo-night" \
     "pkief.material-icon-theme" "pkief.material-product-icons" \
@@ -63,7 +63,7 @@ setup() {
   : > "${CODE_LOG}"
   seed_code_mock_exts "ai" "${data_root}" -- \
     "google.google-antigravity" "github.copilot-chat" "anthropic.claude-code" "openai.chatgpt" "openai.codex-audio" \
-    "editorconfig.editorconfig" "tamasfe.even-better-toml" "dotenv.dotenv-vscode" "redhat.vscode-yaml" \
+    "editorconfig.editorconfig" "tombi-toml.tombi" "dotenv.dotenv-vscode" "redhat.vscode-yaml" \
     "redhat.vscode-xml" "mechatroner.rainbow-csv" \
     "usernamehw.errorlens" "streetsidesoftware.code-spell-checker" "enkia.tokyo-night" \
     "pkief.material-icon-theme" "pkief.material-product-icons" \
@@ -159,7 +159,7 @@ WRAP
   grep -q 'action=list profile=other-prof' "${CODE_LOG}"
 }
 
-@test "doctor: extensions.autoUpdate passes ONLY on boolean false; missing, true, onlyEnabledExtensions, and string false warn and fail --strict" {
+@test "doctor: extensions.autoUpdate passes ONLY on string off; missing, true, legacy boolean false, onlyEnabledExtensions, and string false warn and fail --strict" {
   mkdir -p "${XDG_CONFIG_HOME}/artagon-vscode/rtk"
   : > "${XDG_CONFIG_HOME}/artagon-vscode/rtk/rtk-init.bash"
   : > "${XDG_CONFIG_HOME}/artagon-vscode/rtk/rtk-init.fish"
@@ -192,7 +192,16 @@ WRAP
   run vspcli doctor --strict
   [[ "${status}" -eq 1 ]]
 
-  # 4. String "false" (wrong JSON type) -> WARN and fail --strict.
+  # 4. Legacy boolean false (v3.1.0 migration grace ended) -> WARN and fail --strict.
+  printf '{"telemetry.telemetryLevel":"off","security.workspace.trust.untrustedFiles":"prompt","extensions.autoUpdate":false}\n' \
+    > "${VSCODE_USER_DIR}/settings.json"
+  run vspcli doctor
+  [[ "${status}" -eq 0 ]]
+  [[ "${output}" == *"WARN: Default profile"*"extensions.autoUpdate=false"* ]]
+  run vspcli doctor --strict
+  [[ "${status}" -eq 1 ]]
+
+  # 5. String "false" -> WARN and fail --strict.
   printf '{"telemetry.telemetryLevel":"off","security.workspace.trust.untrustedFiles":"prompt","extensions.autoUpdate":"false"}\n' \
     > "${VSCODE_USER_DIR}/settings.json"
   run vspcli doctor
@@ -201,11 +210,11 @@ WRAP
   run vspcli doctor --strict
   [[ "${status}" -eq 1 ]]
 
-  # 5. Exact boolean false -> PASS and --strict exits 0.
-  printf '{"telemetry.telemetryLevel":"off","security.workspace.trust.untrustedFiles":"prompt","extensions.autoUpdate":false}\n' \
+  # 6. Exact string "off" -> PASS and --strict exits 0.
+  printf '{"telemetry.telemetryLevel":"off","security.workspace.trust.untrustedFiles":"prompt","extensions.autoUpdate":"off"}\n' \
     > "${VSCODE_USER_DIR}/settings.json"
   run vspcli doctor --strict
   [[ "${status}" -eq 0 ]]
-  [[ "${output}" == *"PASS: Default profile extensions.autoUpdate == false"* ]]
+  [[ "${output}" == *"PASS: Default profile extensions.autoUpdate == off"* ]]
   [[ "${output}" == *"0 fail(s), 0 warning(s)"* ]]
 }

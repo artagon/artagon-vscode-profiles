@@ -381,6 +381,7 @@ fn dev_inventory_write_synthetic_fixture_atomic_dry_run_and_symlink_refusal() {
             quiet: true,
             vscode_app: Some(app_dir.clone()),
             extensions_dir: Some(ext_dir.clone()),
+            vsix_cache: Some(tmp.path().join("empty-vsix-cache")),
             ..DevInventoryOptions::default()
         },
     )
@@ -400,6 +401,7 @@ fn dev_inventory_write_synthetic_fixture_atomic_dry_run_and_symlink_refusal() {
             quiet: true,
             vscode_app: Some(app_dir.clone()),
             extensions_dir: Some(ext_dir.clone()),
+            vsix_cache: Some(tmp.path().join("empty-vsix-cache")),
             ..DevInventoryOptions::default()
         },
     )

@@ -34,6 +34,7 @@
   "rust-analyzer.workspace.symbol.search.excludeImports": true,
   "rust-analyzer.references.excludeImports": true,
   "rust-analyzer.gotoImplementations.filterAdjacentDerives": true,
+  "rust-analyzer.debug.sourceFileMap": "auto",
 
   "lldb.showDisassembly": "never",
   "lldb.launch.terminal": "integrated",
@@ -53,6 +54,10 @@
   },
 
   "testing.automaticallyOpenPeekView": "failureInVisibleDocument",
+  "sessions.changes.testFilePatterns": {
+    "**/tests.rs": true,
+    "**/*_tests.rs": true
+  },
 
   "[rust]": {
     "editor.defaultFormatter": "rust-lang.rust-analyzer",

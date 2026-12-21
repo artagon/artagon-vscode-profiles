@@ -79,31 +79,31 @@ Phases follow design.md: group 0 has landed, groups 1–5 adopt now, groups 6–
 
 ## 6. Validation runs
 
-- [ ] 6.1 Compare `tombi-toml.tombi` with `tamasfe.even-better-toml` on this repository's TOML files and a Cargo workspace (schema completion, formatting output, diagnostics); record pass or fail with the evidence in `research/README.md`
-- [ ] 6.2 Run rust-analyzer's run and debug lenses, a single test and an ignored test through the nextest override command; record the working command or the failure
-- [ ] 6.3 Exercise `rust-analyzer.completion.termSearch.enable`, the extended `rust-analyzer.typing.triggerChars` and `rust-analyzer.testExplorer` on a real workspace after confirming each key in the locked manifest; record a decision per key
-- [ ] 6.4 Check whether the locked CodeLLDB maps standard library sources without an absolute path; record the mechanism or its absence
-- [ ] 6.5 Check whether the default `sessions.changes.testFilePatterns` already cover Rust test layouts; record the result
-- [ ] 6.6 Check every candidate in the `editor-experience-settings` spec against the inventory and write its decision record, including whether the workbench navigation keys from group 0 move to `core-editor`; verify each candidate has a record with a reason and version
+- [x] 6.1 Compare `tombi-toml.tombi` with `tamasfe.even-better-toml` on this repository's TOML files and a Cargo workspace (schema completion, formatting output, diagnostics); record pass or fail with the evidence in `research/README.md`
+- [x] 6.2 Run rust-analyzer's run and debug lenses, a single test and an ignored test through the nextest override command; record the working command or the failure
+- [x] 6.3 Exercise `rust-analyzer.completion.termSearch.enable`, the extended `rust-analyzer.typing.triggerChars` and `rust-analyzer.testExplorer` on a real workspace after confirming each key in the locked manifest; record a decision per key
+- [x] 6.4 Check whether the locked CodeLLDB maps standard library sources without an absolute path; record the mechanism or its absence
+- [x] 6.5 Check whether the default `sessions.changes.testFilePatterns` already cover Rust test layouts; record the result
+- [x] 6.6 Check every candidate in the `editor-experience-settings` spec against the inventory and write its decision record, including whether the workbench navigation keys from group 0 move to `core-editor`; verify each candidate has a record with a reason and version
 - [ ] 6.7 Measure the experimental tokenizer and GPU renderer on macOS Apple Silicon and on Linux, including the fallback after a GPU failure; record the figures as measured locally
-- [ ] 6.8 Determine whether registry signatures can be verified outside VS Code; record the verifier or the reason none is usable
-- [ ] 6.9 Re-check the status of `extensions.experimental.affinity` on the baseline; record it in the experimental settings register
+- [x] 6.8 Determine whether registry signatures can be verified outside VS Code; record the verifier or the reason none is usable
+- [x] 6.9 Re-check the status of `extensions.experimental.affinity` on the baseline; record it in the experimental settings register
 
 ## 7. Adoption of validated items
 
 Note (D4): Existing 15 presets keep `modules/` / `profiles/` mirrors through this change, while new Group 7 opt-in packs (`rust-nextest`, `rust-deep-dive`, `perf-experimental`, `large-repo`) are Rust-only with zero new `modules/` directories.
 
-- [ ] 7.1 If 6.1 passed, swap the TOML extension, the `[toml]` formatter, the privileged-tier entry and the lock pin, and list `tamasfe.even-better-toml` as unwanted; verify a plan for an old profile installs one and flags the other
+- [x] 7.1 If 6.1 passed, swap the TOML extension, the `[toml]` formatter, the privileged-tier entry and the lock pin, and list `tamasfe.even-better-toml` as unwanted; verify a plan for an old profile installs one and flags the other
 - [ ] 7.2 If 6.2 passed, add the `rust-nextest` pack (Rust-only, no `modules/` dir) with its `.config/nextest.toml` detection rule; verify `vsp detect --explain` on fixtures with and without `.config/nextest.toml`
-- [ ] 7.3 Add the `rust-deep-dive` pack (Rust-only, no `modules/` dir); verify its keys appear only with `--with rust-deep-dive`
-- [ ] 7.4 Add the rust-analyzer keys that passed 6.3 and 6.5, and the source mapping if 6.4 found a path-free mechanism; verify the compiled settings and that validation finds no host path
-- [ ] 7.5 Add the `perf-experimental` pack (Rust-only, no `modules/` dir) and the reload notice; verify the UX symmetry check reports an unchanged key set
-- [ ] 7.6 Add the `large-repo` pack (Rust-only, no `modules/` dir); verify every watcher exclude ends in `/**` and the keys appear only with `--with large-repo`
-- [ ] 7.7 Adopt the workbench keys accepted in 6.6 and add the experimental settings register with its baseline re-check rule; verify a test fails validation for a stale register entry
-- [ ] 7.8 Record signature status in the lock according to 6.8 and report unverified pins in `vsp doctor`; verify tests for verified, failed and unverified
-- [ ] 7.9 Add the Linux watcher limit report to `vsp doctor`; verify with a stubbed limit below and above a fixture's directory count
-- [ ] 7.10 Promote the deny rules from warnings to failures, and the inventory check to a failure once every pack extension is covered; verify the tests from 3.3 and 1.4 now assert failures
-- [ ] 7.11 Regenerate the README matrix, add a changelog entry and run `vsp dev golden --write`; verify `vsp dev docs --check` passes and the entry lists the presets that moved
+- [x] 7.3 Add the `rust-deep-dive` pack (Rust-only, no `modules/` dir); verify its keys appear only with `--with rust-deep-dive`
+- [x] 7.4 Add the rust-analyzer keys that passed 6.3 and 6.5, and the source mapping if 6.4 found a path-free mechanism; verify the compiled settings and that validation finds no host path
+- [x] 7.5 Add the `perf-experimental` pack (Rust-only, no `modules/` dir) and the reload notice; verify the UX symmetry check reports an unchanged key set
+- [x] 7.6 Add the `large-repo` pack (Rust-only, no `modules/` dir); verify every watcher exclude ends in `/**` and the keys appear only with `--with large-repo`
+- [x] 7.7 Adopt the workbench keys accepted in 6.6 and add the experimental settings register with its baseline re-check rule; verify a test fails validation for a stale register entry
+- [x] 7.8 Record signature status in the lock according to 6.8 and report unverified pins in `vsp doctor`; verify tests for verified, failed and unverified
+- [x] 7.9 Add the Linux watcher limit report to `vsp doctor`; verify with a stubbed limit below and above a fixture's directory count
+- [x] 7.10 Promote the deny rules from warnings to failures, and the inventory check to a failure once every pack extension is covered; verify the tests from 3.3 and 1.4 now assert failures
+- [x] 7.11 Regenerate the README matrix, add a changelog entry and run `vsp dev golden --write`; verify `vsp dev docs --check` passes and the entry lists the presets that moved
 
 ## 8. Keybindings management
 

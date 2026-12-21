@@ -928,7 +928,7 @@ fn doctor_exits_7_on_failing_code_stub_and_enforces_strict_autoupdate() {
         r#"{
   "telemetry.telemetryLevel": "off",
   "security.workspace.trust.untrustedFiles": "prompt",
-  "extensions.autoUpdate": false
+  "extensions.autoUpdate": "off"
 }
 "#,
     )
@@ -967,7 +967,7 @@ fn doctor_exits_7_on_failing_code_stub_and_enforces_strict_autoupdate() {
     );
     assert!(String::from_utf8_lossy(&out_fail.stdout).contains("audit incomplete"));
 
-    // 2. Clean `code` stub + boolean `false` autoUpdate -> doctor --strict exits 0!
+    // 2. Clean `code` stub + string `"off"` autoUpdate -> doctor --strict exits 0!
     write_executable_stub(
         stub_bin.path(),
         "code",
@@ -993,7 +993,36 @@ fn doctor_exits_7_on_failing_code_stub_and_enforces_strict_autoupdate() {
         String::from_utf8_lossy(&out_clean.stdout)
     );
 
-    // 3. String "false" for extensions.autoUpdate -> WARN in normal mode, FAIL (exit 1) under --strict!
+    // 3. Legacy boolean `false` for extensions.autoUpdate -> WARN in normal mode, FAIL (exit 1) under --strict!
+    fs::write(
+        user_dir.join("settings.json"),
+        r#"{
+  "telemetry.telemetryLevel": "off",
+  "security.workspace.trust.untrustedFiles": "prompt",
+  "extensions.autoUpdate": false
+}
+"#,
+    )
+    .expect("write boolean false autoUpdate");
+    let out_legacy_strict = vsp_cmd()
+        .args([
+            "--catalog",
+            catalog_arg,
+            "--vscode-data-dir",
+            fake_data.path().to_str().expect("utf8"),
+            "doctor",
+            "--strict",
+        ])
+        .env("PATH", stub_bin.path())
+        .env("XDG_CONFIG_HOME", fake_xdg.path())
+        .output()
+        .expect("run strict doctor on legacy boolean false");
+    assert_eq!(out_legacy_strict.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_legacy_strict.stdout).contains("extensions.autoUpdate=false")
+    );
+
+    // 3b. String "false" for extensions.autoUpdate -> WARN in normal mode, FAIL (exit 1) under --strict!
     fs::write(
         user_dir.join("settings.json"),
         r#"{
@@ -1164,7 +1193,7 @@ fn doctor_pin_drift_and_multi_profile_partial_failure_handling() {
         r#"{
   "telemetry.telemetryLevel": "off",
   "security.workspace.trust.untrustedFiles": "prompt",
-  "extensions.autoUpdate": false
+  "extensions.autoUpdate": "off"
 }
 "#,
     )

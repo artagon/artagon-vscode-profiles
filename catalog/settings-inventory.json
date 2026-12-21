@@ -4,7 +4,7 @@
   "baselineCommit": "b0a88f1ae0e77a6c2f8c67a67ff4f514ab307a97",
   "platform": "darwin-arm64",
   "source": "vscode-app-bundle+locked-manifests+marketplace-manifest",
-  "contentSha256": "db1671eeaea6bdec5c00049f0dc6a169fe195148783c4ad783710a1c1feace1d",
+  "contentSha256": "6964266d1a85b86bdedf675f73cf71098dae7cc6e452ac4f5132dfa0a48ee8db",
   "builtinLanguages": [
     "bat",
     "bibtex",
@@ -33807,226 +33807,6 @@
       "tier": 2,
       "version": "3.0.0"
     },
-    "tamasfe.even-better-toml": {
-      "manifestSha256": "1978b60cc2930623c328ce6149e6df8da0dac98718e8c9d29e34d07f3e291f56",
-      "settings": {
-        "evenBetterToml.completion.maxKeys": {
-          "default": 5,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "integer"
-        },
-        "evenBetterToml.formatter.alignComments": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.alignEntries": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.allowedBlankLines": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "number"
-        },
-        "evenBetterToml.formatter.arrayAutoCollapse": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.arrayAutoExpand": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.arrayTrailingComma": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.columnWidth": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "number"
-        },
-        "evenBetterToml.formatter.compactArrays": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.compactEntries": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.compactInlineTables": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.crlf": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.indentEntries": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.indentString": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "string"
-        },
-        "evenBetterToml.formatter.indentTables": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.inlineTableExpand": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.reorderArrays": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.reorderInlineTables": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.reorderKeys": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.formatter.trailingNewline": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.rules": {
-          "default": [],
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "array"
-        },
-        "evenBetterToml.schema.associations": {
-          "default": {},
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "object"
-        },
-        "evenBetterToml.schema.cache.diskExpiration": {
-          "default": 600,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "integer"
-        },
-        "evenBetterToml.schema.cache.memoryExpiration": {
-          "default": 60,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "integer"
-        },
-        "evenBetterToml.schema.catalogs": {
-          "default": [
-            "https://www.schemastore.org/api/json/catalog.json"
-          ],
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "array"
-        },
-        "evenBetterToml.schema.enabled": {
-          "default": true,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.schema.links": {
-          "default": false,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.semanticTokens": {
-          "default": false,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.syntax.semanticTokens": {
-          "default": true,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.taplo.bundled": {
-          "default": true,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.taplo.configFile.enabled": {
-          "default": true,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "boolean"
-        },
-        "evenBetterToml.taplo.configFile.path": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "string"
-        },
-        "evenBetterToml.taplo.environment": {
-          "default": {},
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "object"
-        },
-        "evenBetterToml.taplo.extraArgs": {
-          "default": [],
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "array|null"
-        },
-        "evenBetterToml.taplo.path": {
-          "default": null,
-          "scope": "resource",
-          "source": "extension:tamasfe.even-better-toml",
-          "type": "string|null"
-        }
-      },
-      "source": "installed-extension",
-      "tier": 1,
-      "version": "0.21.2"
-    },
     "teabyii.ayu": {
       "manifestSha256": "cd41a98660a1a3a0846ff430a92893fc25dd1d93f3128582871fcd940d5dfd52",
       "settings": {},
@@ -34191,6 +33971,44 @@
       "source": "installed-extension",
       "tier": 1,
       "version": "0.48.4"
+    },
+    "tombi-toml.tombi": {
+      "manifestSha256": "29d9639f4ab5adcd9aa82932c4a600c31b22ea1f8b9f36bce1a7f755be430062",
+      "settings": {
+        "tombi.args": {
+          "default": null,
+          "scope": "machine",
+          "source": "extension:tombi-toml.tombi",
+          "type": "array"
+        },
+        "tombi.env": {
+          "default": null,
+          "scope": "machine",
+          "source": "extension:tombi-toml.tombi",
+          "type": "object"
+        },
+        "tombi.path": {
+          "default": null,
+          "scope": "machine",
+          "source": "extension:tombi-toml.tombi",
+          "type": "string|null"
+        },
+        "tombi.semanticTokens.comments.enabled": {
+          "default": true,
+          "scope": "window",
+          "source": "extension:tombi-toml.tombi",
+          "type": "boolean"
+        },
+        "tombi.semanticTokens.strings.enabled": {
+          "default": true,
+          "scope": "window",
+          "source": "extension:tombi-toml.tombi",
+          "type": "boolean"
+        }
+      },
+      "source": "installed-extension",
+      "tier": 1,
+      "version": "1.12.1"
     },
     "usernamehw.errorlens": {
       "manifestSha256": "ba1ad86fd3fde912c1d9dac8497a452f6c3637b88ea6d05321fe9898c46bb33c",

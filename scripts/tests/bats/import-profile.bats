@@ -85,14 +85,15 @@ profile_settings() {
   [[ -f "${fixture}" ]]
   run --separate-stderr import_profile legacy-gen "${fixture}"
   [[ "${status}" -eq 0 ]]
-  # Retired/superseded IDs (foxundermoon.shell-format, mikestead.dotenv, mutantdino.resourcemonitor, oderwat.indent-rainbow) skipped!
+  # Retired/superseded IDs (foxundermoon.shell-format, mikestead.dotenv, mutantdino.resourcemonitor, oderwat.indent-rainbow, tamasfe.even-better-toml) skipped!
   ! grep -q 'ext=foxundermoon.shell-format' "${CODE_LOG}"
   ! grep -q 'ext=mikestead.dotenv' "${CODE_LOG}"
   ! grep -q 'ext=mutantdino.resourcemonitor' "${CODE_LOG}"
   ! grep -q 'ext=oderwat.indent-rainbow' "${CODE_LOG}"
+  ! grep -q 'ext=tamasfe.even-better-toml' "${CODE_LOG}"
   # Active IDs still installed!
   grep -q 'ext=enkia.tokyo-night' "${CODE_LOG}"
-  grep -q 'ext=tamasfe.even-better-toml' "${CODE_LOG}"
+  grep -q 'ext=redhat.vscode-yaml' "${CODE_LOG}"
 }
 
 @test "import: skips compromised extension with security warning and never installs it" {
