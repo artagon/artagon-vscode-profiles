@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -642,7 +643,10 @@ fn verify_downloaded_vsix_admission(
     // 1. Optional VSIX signature verification when Marketplace publishes a `.sigzip` archive
     //    and a `vsce-sign` binary is available on this host.
     if let (Some(sig_url), Some(bin)) = (signature_url, ctx.verifier_bin.as_deref()) {
-        let sig_tmp = cache_dir.join(format!("{ext_id}-{new_sha}.sigzip.tmp"));
+        static SIGZIP_STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = SIGZIP_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let sig_tmp = cache_dir.join(format!("{ext_id}-{new_sha}.{pid}.{seq}.sigzip.tmp"));
         let download_res = download_vsix_signature_archive(
             ctx.vsix_agent,
             sig_url,

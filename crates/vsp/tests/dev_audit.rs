@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -126,9 +126,36 @@ fn build_store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// Spawns a single-purpose loopback HTTP/1.1 mock server serving `max_requests` requests via
-/// `handler(method, path) -> (status_code, content_type, body_bytes)`.
-fn spawn_mock_http_server<F>(max_requests: usize, handler: F) -> (String, thread::JoinHandle<()>)
+struct MockServerGuard {
+    addr: SocketAddr,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockServerGuard {
+    fn join(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            if let Ok(mut s) = TcpStream::connect(self.addr) {
+                let _ = s.write_all(b"GET /__shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MockServerGuard {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+/// Spawns a single-purpose loopback HTTP/1.1 mock server serving up to `max_requests` requests via
+/// `handler(method, path) -> (status_code, content_type, body_bytes)`, shutting down cleanly on
+/// `GET /__shutdown` (automatically sent when [`MockServerGuard`] drops or `.join()` is called).
+fn spawn_mock_http_server<F>(max_requests: usize, handler: F) -> (String, MockServerGuard)
 where
     F: Fn(&str, &str) -> (u16, &'static str, Vec<u8>) + Send + 'static,
 {
@@ -171,6 +198,12 @@ where
             let mut parts = first_line.split_whitespace();
             let method = parts.next().unwrap_or("GET");
             let path = parts.next().unwrap_or("/");
+            if path == "/__shutdown" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                break;
+            }
             let (status, ct, body) = handler(method, path);
             let reason = match status {
                 200 => "OK",
@@ -187,7 +220,13 @@ where
             let _ = stream.flush();
         }
     });
-    (base_url, handle)
+    (
+        base_url,
+        MockServerGuard {
+            addr,
+            handle: Some(handle),
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -309,8 +348,8 @@ fn dev_audit_mock_registries_collects_metadata_startup_activation_and_registry_p
         .output()
         .expect("run vsp dev audit");
 
-    mp_handle.join().expect("mp thread");
-    ovsx_handle.join().expect("ovsx thread");
+    mp_handle.join();
+    ovsx_handle.join();
 
     assert!(
         output.status.success(),
@@ -489,8 +528,8 @@ fn dev_audit_offline_and_registry_outage_exit_7_with_unobserved_fields() {
         .output()
         .expect("run dev audit partial outage");
 
-    mp_handle.join().expect("mp");
-    ovsx_handle.join().expect("ovsx");
+    mp_handle.join();
+    ovsx_handle.join();
 
     assert_eq!(
         partial_out.status.code(),
@@ -573,6 +612,19 @@ fn vsix_manifest_admission_diff_refusal_acceptance_and_bounded_zip_safety() {
     let size_err = extract_vsix_manifest_facts_from_bytes(&huge, &[])
         .expect_err("oversize manifest must fail closed");
     assert_eq!(size_err.exit_code(), ExitCode::SafetyRefusal);
+
+    // Regression (#161 fix 1): on-disk VSIX with traversal entry and NO extension/package.json
+    // must fail closed with SafetyRefusal (exit 5) BEFORE attempting `unzip -p`.
+    let trav_zip = build_store_zip(&[("../evil.so", b"bad-payload")]);
+    let trav_path = tmp.path().join("malicious-traversal.vsix");
+    fs::write(&trav_path, &trav_zip).expect("write traversal vsix");
+    let disk_trav_err = extract_vsix_manifest_facts(&trav_path)
+        .expect_err("on-disk traversal archive without package.json must fail closed with exit 5");
+    assert_eq!(disk_trav_err.exit_code(), ExitCode::SafetyRefusal);
+    assert!(
+        disk_trav_err.to_string().contains("traversal"),
+        "expected traversal safety refusal: {disk_trav_err}"
+    );
 }
 
 #[test]
@@ -664,12 +716,13 @@ fn dev_pins_refresh_enforces_manifest_admission_and_bad_signature_exit_5() {
     let base_for_handler = Arc::clone(&base_holder);
     let v2_for_handler = Arc::clone(&v2_arc);
 
-    // Server serves 3 scenarios:
+    // Server serves 5 scenarios:
     // 1. manifest refusal (query + vsix = 2 reqs)
     // 2. manifest accepted (query + vsix = 2 reqs)
     // 3. bad signature refusal (query + vsix + sigzip = 3 reqs)
-    // 4. unsafe off-host URL refusal (query = 1 req, no allow_test_pin_urls)
-    let (base_url, handle) = spawn_mock_http_server(8, move |_method, path| {
+    // 4. stale `.sigzip.tmp` leftover does not block unique-staging verified refresh (query + vsix + sigzip = 3 reqs)
+    // 5. unsafe off-host URL refusal (query = 1 req, no allow_test_pin_urls)
+    let (base_url, handle) = spawn_mock_http_server(11, move |_method, path| {
         let base = base_for_handler.lock().expect("lock base").clone();
         if path == "/extensionquery-sig" {
             let body = serde_json::to_vec(&json!({
@@ -839,9 +892,51 @@ fn dev_pins_refresh_enforces_manifest_admission_and_bad_signature_exit_5() {
             fs::read_to_string(&lock_path).expect("lock unchanged"),
             initial_lock
         );
+
+        // 4. Regression (#161 fix 3): pre-existing leftover `.sigzip.tmp` does not cause EEXIST
+        //    because signature downloads use a unique PID+counter staging filename.
+        let leftover_sig = cache_dir.join(format!("acme.tool-{v2_sha}.sigzip.tmp"));
+        fs::write(&leftover_sig, b"stale-partial-sigzip").expect("seed leftover sigzip.tmp");
+        let ok_sign = tmp.path().join("ok-vsce-sign");
+        write_executable_script(&ok_sign, "#!/bin/sh\nexit 0\n");
+        let sig_ok = Command::new(vsp_bin())
+            .args([
+                "--catalog",
+                tmp.path().to_str().expect("utf8"),
+                "dev",
+                "pins",
+                "--refresh",
+                "--accept-manifest-changes",
+            ])
+            .env(
+                "VSP_MARKETPLACE_API_URL",
+                format!("{base_url}/extensionquery-sig"),
+            )
+            .env("ARTAGON_VSCODE_ALLOW_TEST_PIN_URL", "1")
+            .env("VSCODE_VSIX_CACHE_DIR", &cache_dir)
+            .env("VSP_VSCE_SIGN_BIN", &ok_sign)
+            .output()
+            .expect("run pins --refresh with valid vsce-sign and stale sigzip.tmp");
+        assert!(
+            sig_ok.status.success(),
+            "refresh with unique sigzip staging must succeed despite stale .sigzip.tmp; stderr={}",
+            String::from_utf8_lossy(&sig_ok.stderr)
+        );
+        // Unique staging file must have been cleaned up (only our manually seeded stale file remains).
+        let remaining_sigzips: Vec<String> = fs::read_dir(&cache_dir)
+            .expect("ls cache")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".sigzip.tmp"))
+            .collect();
+        assert_eq!(
+            remaining_sigzips,
+            vec![format!("acme.tool-{v2_sha}.sigzip.tmp")],
+            "unique PID+counter sigzip staging file must be cleaned up"
+        );
     }
 
-    // 4. Unsafe off-host VSIX URL -> exit 5 (SafetyRefusal)!
+    // 5. Unsafe off-host VSIX URL -> exit 5 (SafetyRefusal)!
     let unsafe_out = Command::new(vsp_bin())
         .args([
             "--catalog",
@@ -865,7 +960,7 @@ fn dev_pins_refresh_enforces_manifest_admission_and_bad_signature_exit_5() {
         String::from_utf8_lossy(&unsafe_out.stderr)
     );
 
-    handle.join().expect("mock server thread");
+    handle.join();
 }
 
 #[test]
@@ -1051,6 +1146,16 @@ fn version_scoped_compromise_advisory_and_builtin_supersession() {
         "feature": "VS Code built-in PDF preview",
         "sinceVersion": "1.150.0"
       }
+    },
+    "acme.retired-pdf": {
+      "publisher": "acme",
+      "group": "General",
+      "status": "retired",
+      "universal": true,
+      "supersededByBuiltin": {
+        "feature": "VS Code built-in PDF preview",
+        "sinceVersion": "1.150.0"
+      }
     }
   }
 }"#,
@@ -1106,11 +1211,16 @@ fn version_scoped_compromise_advisory_and_builtin_supersession() {
             std::env::var("PATH").unwrap_or_default()
         );
 
-        // 1. Profile with compromised release 1.2.3 + built-in superseded PDF viewer:
-        //    plans `uninstall-compromised` for acme.versioned and `uninstall` for acme.pdf-viewer!
+        // 1. Profile with compromised release 1.2.3 + built-in superseded PDF viewers (both
+        //    `superseded` and `retired` statuses): `vsp diff` plans uninstall AND `vsp sync`
+        //    (without `--prune`) executes both removals (regression for #161 fix 2).
+        let code_log = tmp.path().join("code-invocations.log");
         write_executable_script(
             &fake_bin.path().join("code"),
-            "#!/bin/sh\nprintf 'acme.versioned@1.2.3\\nacme.pdf-viewer@0.5.0\\n'\n",
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--list-extensions\" ]; then\n    printf 'acme.versioned@1.2.3\\nacme.pdf-viewer@0.5.0\\nacme.retired-pdf@0.4.0\\n'\n    exit 0\n  fi\ndone\nexit 0\n",
+                code_log.display()
+            ),
         );
         let diff_bad = Command::new(vsp_bin())
             .args([
@@ -1149,6 +1259,46 @@ fn version_scoped_compromise_advisory_and_builtin_supersession() {
                 .iter()
                 .any(|c| c["id"] == "acme.pdf-viewer" && c["action"] == "uninstall"),
             "built-in superseded extension must schedule uninstall: {ext_changes_bad:?}"
+        );
+        assert!(
+            ext_changes_bad
+                .iter()
+                .any(|c| c["id"] == "acme.retired-pdf" && c["action"] == "uninstall"),
+            "retired built-in superseded extension must schedule uninstall: {ext_changes_bad:?}"
+        );
+
+        let state_home = tmp.path().join("xdg-state");
+        let sync_bad = Command::new(vsp_bin())
+            .args([
+                "--catalog",
+                tmp.path().to_str().expect("utf8"),
+                "sync",
+                "--profile",
+                "general",
+                "--preset",
+                "general",
+                "--vscode-data-dir",
+                fake_data.path().to_str().expect("utf8"),
+                "--json",
+            ])
+            .env("PATH", &path_env)
+            .env("XDG_STATE_HOME", &state_home)
+            .env("VSP_DISABLE_USER_CONFIG", "1")
+            .output()
+            .expect("run sync without --prune");
+        assert!(
+            sync_bad.status.success(),
+            "sync failed: {}",
+            String::from_utf8_lossy(&sync_bad.stderr)
+        );
+        let log_contents = fs::read_to_string(&code_log).expect("read code log");
+        assert!(
+            log_contents.contains("--uninstall-extension acme.versioned"),
+            "sync Step 0 must uninstall compromised version 1.2.3: {log_contents}"
+        );
+        assert!(
+            log_contents.contains("--uninstall-extension acme.retired-pdf"),
+            "sync without --prune must align with diff and uninstall retired superseded-by-builtin: {log_contents}"
         );
 
         // 2. Profile with clean release 1.2.4: acme.versioned stays installed with no finding!

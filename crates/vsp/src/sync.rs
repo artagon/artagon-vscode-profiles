@@ -2579,7 +2579,7 @@ fn execute_step3_prune(
     if !prune_retired {
         for ext in observed_installed {
             if let Some(rec) = catalog.extension_record(&ext.id) {
-                if rec.status == ExtensionStatus::Retired {
+                if rec.status == ExtensionStatus::Retired && !rec.is_superseded_by_builtin() {
                     for pm in &rec.pack_members {
                         retained_pack_members.insert(normalize_ext_id_key(pm));
                     }
@@ -2619,7 +2619,9 @@ fn execute_step3_prune(
                     }
                 }
                 ExtensionStatus::Retired => {
-                    if prune_retired {
+                    if rec.is_superseded_by_builtin() {
+                        candidates.push((lc, "superseded-by-builtin"));
+                    } else if prune_retired {
                         candidates.push((lc, "retired"));
                     }
                 }

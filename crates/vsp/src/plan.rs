@@ -1558,7 +1558,7 @@ fn diff_profile_extensions(
     if !prune_retired {
         for lc in &installed_norm {
             if let Some(rec) = catalog.extension_record(lc) {
-                if rec.status == ExtensionStatus::Retired {
+                if rec.status == ExtensionStatus::Retired && !rec.is_superseded_by_builtin() {
                     for pm in &rec.pack_members {
                         retained_pack_members.insert(normalize_ext_id_key(pm));
                     }

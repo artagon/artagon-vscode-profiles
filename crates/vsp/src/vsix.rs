@@ -1904,6 +1904,17 @@ pub fn extract_vsix_manifest_facts(vsix_path: &Path) -> VspResult<ManifestFacts>
         .map(str::to_string)
         .collect();
 
+    // Enforce entry-count and path-traversal guards BEFORE extracting any file from the archive.
+    if zip_entries.len() > MAX_VSIX_ZIP_ENTRIES {
+        return Err(VspError::SafetyRefusal(format!(
+            "vsix: archive exceeds maximum permitted entry count ({} > {MAX_VSIX_ZIP_ENTRIES})",
+            zip_entries.len()
+        )));
+    }
+    for entry in &zip_entries {
+        validate_safe_vsix_entry_path(entry)?;
+    }
+
     let pkg_bytes = run_bounded_unzip_stdout(
         &[
             std::ffi::OsStr::new("-p"),
