@@ -354,15 +354,20 @@ pub fn audit_settings_inventory(
                             }
                         }
                     }
-                } else if seen_keys.insert(top_key.clone()) {
-                    check_inventory_pack_key(
-                        inventory,
-                        &def.manifest.id,
-                        &src,
-                        top_key,
-                        top_key,
-                        &mut out,
-                    );
+                } else {
+                    if seen_keys.insert(top_key.clone()) {
+                        check_inventory_pack_key(
+                            inventory,
+                            &def.manifest.id,
+                            &src,
+                            top_key,
+                            top_key,
+                            &mut out,
+                        );
+                    }
+                    // Decoupled from `seen_keys`: `[lang]` override blocks sort before lowercase
+                    // top-level keys (`[` ASCII 91 < `a` ASCII 97) and must never mask a redundant
+                    // top-level default-valued setting with the same name.
                     if enforce_no_redundant {
                         check_inventory_redundant_pack_key(
                             inventory,
@@ -1945,7 +1950,7 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
     }
 
     // 3. Catalog integrity, active-module parity, publisher allowlist parity, and group order.
-    validate_catalog_and_publishers(catalog, &mut violations);
+    validate_catalog_and_publishers(catalog, &mut violations, &mut warnings);
 
     // 4. Fail-closed pins/lockfile & declarative policy manifest validation.
     validate_pins(catalog, &mut violations);
@@ -2068,6 +2073,7 @@ fn validate_tree_syntax(
 fn validate_catalog_and_publishers(
     catalog: &WorkspaceCatalog,
     violations: &mut Vec<PolicyViolation>,
+    warnings: &mut Vec<PolicyViolation>,
 ) {
     let is_v2 = catalog.is_v2_layout();
     let ext_src = if is_v2 {
@@ -2081,6 +2087,11 @@ fn validate_catalog_and_publishers(
         "catalog/publishers.json"
     };
     let group_order = catalog.effective_group_order();
+    let vetting_enforced = catalog
+        .extensions
+        .extensions
+        .values()
+        .any(|rec| rec.vetting.is_some());
     for (k, rec) in &catalog.extensions.extensions {
         if k != &k.to_ascii_lowercase() {
             violations.push(PolicyViolation::with_details(
@@ -2102,18 +2113,113 @@ fn validate_catalog_and_publishers(
                 ),
             ));
         }
-        if let ExtensionLifecycle::Superseded { replaced_by } = rec.lifecycle() {
-            let valid_replacement = replaced_by
+        if !rec.has_valid_compromise_advisory() {
+            violations.push(PolicyViolation::with_details(
+                ext_src,
+                format!("extensions.{k}.advisory"),
+                ValidationCode::MissingRequired,
+                format!(
+                    "compromised extension record '{k}' must cite a non-empty primary advisory reference"
+                ),
+            ));
+        } else if rec
+            .impersonates
+            .as_deref()
+            .is_some_and(|imp| !imp.trim().is_empty())
+            && rec
+                .advisory
                 .as_deref()
-                .and_then(|r| catalog.extensions.extensions.get(r))
-                .is_some_and(|target| target.status == ExtensionStatus::Active);
-            if !valid_replacement {
+                .is_none_or(|adv| adv.trim().is_empty())
+        {
+            violations.push(PolicyViolation::with_details(
+                ext_src,
+                format!("extensions.{k}.advisory"),
+                ValidationCode::MissingRequired,
+                format!(
+                    "impersonator extension record '{k}' must cite a non-empty primary advisory reference"
+                ),
+            ));
+        }
+        if let Some(ref builtin) = rec.superseded_by_builtin {
+            if builtin.feature.trim().is_empty() || builtin.since_version.trim().is_empty() {
                 violations.push(PolicyViolation::with_details(
                     ext_src,
-                    format!("extensions.{k}.replacedBy"),
-                    ValidationCode::CrossFieldConflict,
-                    format!("superseded {k} missing active replacedBy"),
+                    format!("extensions.{k}.supersededByBuiltin"),
+                    ValidationCode::MissingRequired,
+                    format!(
+                        "supersededByBuiltin record for '{k}' must declare non-empty feature and sinceVersion"
+                    ),
                 ));
+            }
+        }
+        if let Some(ref vetting) = rec.vetting {
+            if !vetting.publisher.eq_ignore_ascii_case(&rec.publisher) {
+                violations.push(PolicyViolation::with_details(
+                    ext_src,
+                    format!("extensions.{k}.vetting.publisher"),
+                    ValidationCode::CrossFieldConflict,
+                    format!(
+                        "vetting record publisher '{}' does not match extension publisher '{}' for '{k}'",
+                        vetting.publisher, rec.publisher
+                    ),
+                ));
+            }
+            if vetting
+                .license
+                .as_deref()
+                .is_none_or(|lic| lic.trim().is_empty())
+            {
+                violations.push(PolicyViolation::with_details(
+                    ext_src,
+                    format!("extensions.{k}.vetting.license"),
+                    ValidationCode::MissingRequired,
+                    format!("vetting record for '{k}' must declare a non-empty license"),
+                ));
+            }
+            if !matches!(
+                vetting.maintenance_status.as_str(),
+                "active" | "maintained" | "low-activity" | "archived"
+            ) {
+                violations.push(PolicyViolation::with_details(
+                    ext_src,
+                    format!("extensions.{k}.vetting.maintenanceStatus"),
+                    ValidationCode::ValueConstraint,
+                    format!(
+                        "vetting record for '{k}' has invalid maintenanceStatus '{}' (expected active, maintained, low-activity, or archived)",
+                        vetting.maintenance_status
+                    ),
+                ));
+            }
+            if vetting.registries.is_empty()
+                || vetting
+                    .registries
+                    .iter()
+                    .any(|reg| !matches!(reg.as_str(), "marketplace" | "open-vsx"))
+            {
+                violations.push(PolicyViolation::with_details(
+                    ext_src,
+                    format!("extensions.{k}.vetting.registries"),
+                    ValidationCode::ValueConstraint,
+                    format!(
+                        "vetting record for '{k}' must list at least one valid registry ('marketplace' or 'open-vsx')"
+                    ),
+                ));
+            }
+        }
+        if let ExtensionLifecycle::Superseded { replaced_by } = rec.lifecycle() {
+            if !rec.is_superseded_by_builtin() {
+                let valid_replacement = replaced_by
+                    .as_deref()
+                    .and_then(|r| catalog.extensions.extensions.get(r))
+                    .is_some_and(|target| target.status == ExtensionStatus::Active);
+                if !valid_replacement {
+                    violations.push(PolicyViolation::with_details(
+                        ext_src,
+                        format!("extensions.{k}.replacedBy"),
+                        ValidationCode::CrossFieldConflict,
+                        format!("superseded {k} missing active replacedBy"),
+                    ));
+                }
             }
         }
         if rec.status == ExtensionStatus::Active
@@ -2147,20 +2253,63 @@ fn validate_catalog_and_publishers(
         }
     }
 
+    let mut unvetted_active_count = 0usize;
     for id in &active_mod_ids {
-        let is_active = catalog
-            .extensions
-            .extensions
-            .get(id)
-            .is_some_and(|rec| rec.status == ExtensionStatus::Active);
-        if !is_active {
-            violations.push(PolicyViolation::with_details(
-                ext_src,
-                format!("extensions.{id}"),
-                ValidationCode::MissingRequired,
-                format!("module extension not active in catalog: {id}"),
-            ));
+        match catalog.extensions.extensions.get(id) {
+            Some(rec) => {
+                if rec.status != ExtensionStatus::Active {
+                    violations.push(PolicyViolation::with_details(
+                        ext_src,
+                        format!("extensions.{id}"),
+                        ValidationCode::MissingRequired,
+                        format!("module extension not active in catalog: {id}"),
+                    ));
+                }
+                if let Some(ref builtin) = rec.superseded_by_builtin {
+                    violations.push(PolicyViolation::with_details(
+                        ext_src,
+                        format!("extensions.{id}.supersededByBuiltin"),
+                        ValidationCode::PolicyViolation,
+                        format!(
+                            "pack extension '{id}' is superseded by built-in VS Code feature '{}' (since VS Code {}) and must not be included in active packs",
+                            builtin.feature, builtin.since_version
+                        ),
+                    ));
+                }
+                if rec.vetting.is_none() {
+                    if vetting_enforced {
+                        violations.push(PolicyViolation::with_details(
+                            ext_src,
+                            format!("extensions.{id}.vetting"),
+                            ValidationCode::MissingRequired,
+                            format!(
+                                "pack extension '{id}' is missing a required vetting record in {ext_src}"
+                            ),
+                        ));
+                    } else {
+                        unvetted_active_count += 1;
+                    }
+                }
+            }
+            None => {
+                violations.push(PolicyViolation::with_details(
+                    ext_src,
+                    format!("extensions.{id}"),
+                    ValidationCode::MissingRequired,
+                    format!("module extension not active in catalog: {id}"),
+                ));
+            }
         }
+    }
+    if unvetted_active_count > 0 {
+        warnings.push(PolicyViolation::with_details(
+            ext_src,
+            "extensions",
+            ValidationCode::PolicyViolation,
+            format!(
+                "v3.1.0 vetting migration grace: {unvetted_active_count} active pack extension(s) in {ext_src} lack vetting records; populate vetting records before v3.2.0"
+            ),
+        ));
     }
     for (k, rec) in &catalog.extensions.extensions {
         if rec.status == ExtensionStatus::Active && !active_mod_ids.contains(k) {

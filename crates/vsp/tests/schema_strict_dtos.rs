@@ -433,6 +433,8 @@ fn astra_a16_illegal_lock_states_rejected_and_unrepresentable_by_construction() 
                 vsix_url: MarketplaceVsixUrl::parse(good_url).expect("url"),
             },
         )]),
+        manifest_facts: None,
+        signature_status: None,
     });
     assert!(plat_entry.host_digest(TargetPlatform::Universal).is_none());
     assert!(plat_entry.host_digest(TargetPlatform::LinuxX64).is_none());

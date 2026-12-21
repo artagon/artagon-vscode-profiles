@@ -40,6 +40,7 @@ use crate::types::{
     SafeRelPath, SemverVersion, Sha256Hex, TargetPlatform,
 };
 use crate::validation::{ErrorClass, FieldPath, ValidationAccumulator, ValidationCode};
+use crate::vsix::{ManifestFacts, SignatureStatus};
 
 mod embedded_snapshot {
     include!(concat!(env!("OUT_DIR"), "/embedded_snapshot.rs"));
@@ -691,16 +692,24 @@ impl From<&LockTargetDigest> for RawLockTargetDigestDto {
 
 /// Strict Phase 1 wire DTO for a single extension lock record in `vsp.lock.json`.
 ///
-/// Field declaration order (`sha256`, `status`, `targets`, `tier`, `universal`, `verifiedAt`,
-/// `version`, `vsixUrl`) is strictly alphabetical to guarantee byte-for-byte canonical
-/// `vsp.lock.json` round-trips via [`From<&LockEntry>`].
+/// Field declaration order (`manifestFacts`, `sha256`, `signatureStatus`, `status`, `targets`,
+/// `tier`, `universal`, `verifiedAt`, `version`, `vsixUrl`) is strictly alphabetical to guarantee
+/// byte-for-byte canonical `vsp.lock.json` round-trips via [`From<&LockEntry>`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RawLockEntryDto {
+    /// Recorded security-relevant VSIX manifest facts for bump-time admission comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub manifest_facts: Option<ManifestFacts>,
     /// Universal VSIX lowercase 64-hex SHA-256 digest (Tier 1 verified universal entries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub sha256: Option<String>,
+    /// Recorded registry VSIX signature verification outcome (`verified`, `failed`, `unverified`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub signature_status: Option<SignatureStatus>,
     /// Verification state (`verified` vs `pending_refresh`) for Tiers 1 and 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
@@ -784,6 +793,10 @@ pub enum Tier1Lock {
         include_universal_target: bool,
         /// Preserves explicit `"universal": true` vs omitted on wire.
         explicit_universal: bool,
+        /// Optional security-relevant manifest facts recorded at pin refresh time.
+        manifest_facts: Option<Box<ManifestFacts>>,
+        /// Optional registry signature verification status recorded at pin refresh time.
+        signature_status: Option<SignatureStatus>,
     },
     /// Verified platform-specific native VSIX hash locks (`universal: false`).
     VerifiedPlatform {
@@ -793,6 +806,10 @@ pub enum Tier1Lock {
         verified_at: Option<Rfc3339Timestamp>,
         /// Non-empty per-host digests (keyed by [`HostPlatform`], excluding `"universal"`).
         targets: BTreeMap<HostPlatform, LockTargetDigest>,
+        /// Optional security-relevant manifest facts recorded at pin refresh time.
+        manifest_facts: Option<Box<ManifestFacts>>,
+        /// Optional registry signature verification status recorded at pin refresh time.
+        signature_status: Option<SignatureStatus>,
     },
     /// Tier 1 entry structurally locked and awaiting online `vsp dev pins --refresh`.
     PendingRefresh {
@@ -910,6 +927,34 @@ impl LockEntry {
         }
     }
 
+    /// Returns the recorded [`ManifestFacts`] when present on a verified Tier 1 lock entry.
+    #[must_use]
+    pub fn manifest_facts(&self) -> Option<&ManifestFacts> {
+        match self {
+            Self::Tier1(
+                Tier1Lock::VerifiedUniversal { manifest_facts, .. }
+                | Tier1Lock::VerifiedPlatform { manifest_facts, .. },
+            ) => manifest_facts.as_deref(),
+            Self::Tier1(Tier1Lock::PendingRefresh { .. }) | Self::Tier2(_) | Self::Tier3 => None,
+        }
+    }
+
+    /// Returns the recorded [`SignatureStatus`] when present on a verified Tier 1 lock entry.
+    #[must_use]
+    pub const fn signature_status(&self) -> Option<SignatureStatus> {
+        match self {
+            Self::Tier1(
+                Tier1Lock::VerifiedUniversal {
+                    signature_status, ..
+                }
+                | Tier1Lock::VerifiedPlatform {
+                    signature_status, ..
+                },
+            ) => *signature_status,
+            Self::Tier1(Tier1Lock::PendingRefresh { .. }) | Self::Tier2(_) | Self::Tier3 => None,
+        }
+    }
+
     /// Resolves the verified Tier 1 [`LockTargetDigest`] for `host_platform`.
     ///
     /// Enforces Astra A16: [`Tier1Lock::VerifiedPlatform`] resolves strictly by concrete
@@ -938,6 +983,8 @@ impl From<&LockEntry> for RawLockEntryDto {
                 verified_at,
                 include_universal_target,
                 explicit_universal,
+                manifest_facts,
+                signature_status,
             }) => {
                 let targets = include_universal_target.then(|| {
                     BTreeMap::from([(
@@ -946,7 +993,9 @@ impl From<&LockEntry> for RawLockEntryDto {
                     )])
                 });
                 Self {
+                    manifest_facts: manifest_facts.as_deref().cloned(),
                     sha256: Some(digest.sha256.as_str().to_string()),
+                    signature_status: *signature_status,
                     status: Some(LockEntryStatus::Verified),
                     targets,
                     tier: 1,
@@ -960,6 +1009,8 @@ impl From<&LockEntry> for RawLockEntryDto {
                 version,
                 verified_at,
                 targets,
+                manifest_facts,
+                signature_status,
             }) => {
                 let raw_targets = targets
                     .iter()
@@ -971,7 +1022,9 @@ impl From<&LockEntry> for RawLockEntryDto {
                     })
                     .collect();
                 Self {
+                    manifest_facts: manifest_facts.as_deref().cloned(),
                     sha256: None,
+                    signature_status: *signature_status,
                     status: Some(LockEntryStatus::Verified),
                     targets: Some(raw_targets),
                     tier: 1,
@@ -985,7 +1038,9 @@ impl From<&LockEntry> for RawLockEntryDto {
                 universal,
                 include_empty_targets,
             }) => Self {
+                manifest_facts: None,
                 sha256: None,
+                signature_status: None,
                 status: Some(LockEntryStatus::PendingRefresh),
                 targets: include_empty_targets.then(BTreeMap::new),
                 tier: 1,
@@ -999,7 +1054,9 @@ impl From<&LockEntry> for RawLockEntryDto {
                 version,
                 verified_at,
             }) => Self {
+                manifest_facts: None,
                 sha256: None,
+                signature_status: None,
                 status: Some(LockEntryStatus::Verified),
                 targets: None,
                 tier: 2,
@@ -1009,7 +1066,9 @@ impl From<&LockEntry> for RawLockEntryDto {
                 vsix_url: None,
             },
             LockEntry::Tier2(Tier2Lock::PendingRefresh { universal }) => Self {
+                manifest_facts: None,
                 sha256: None,
+                signature_status: None,
                 status: Some(LockEntryStatus::PendingRefresh),
                 targets: None,
                 tier: 2,
@@ -1019,7 +1078,9 @@ impl From<&LockEntry> for RawLockEntryDto {
                 vsix_url: None,
             },
             LockEntry::Tier3 => Self {
+                manifest_facts: None,
                 sha256: None,
+                signature_status: None,
                 status: None,
                 targets: None,
                 tier: 3,
@@ -1605,6 +1666,8 @@ fn convert_raw_tier1_entry(
                 version: version?,
                 verified_at,
                 targets: host_targets,
+                manifest_facts: raw.manifest_facts.map(Box::new),
+                signature_status: raw.signature_status,
             }))
         } else {
             None
@@ -1684,6 +1747,8 @@ fn convert_raw_tier1_entry(
             verified_at,
             include_universal_target,
             explicit_universal: raw.universal == Some(true),
+            manifest_facts: raw.manifest_facts.map(Box::new),
+            signature_status: raw.signature_status,
         }))
     } else {
         None
@@ -3270,7 +3335,9 @@ mod tests {
         target_url: &str,
     ) -> RawLockEntryDto {
         RawLockEntryDto {
+            manifest_facts: None,
             sha256: Some(top_sha.to_string()),
+            signature_status: None,
             status: Some(LockEntryStatus::Verified),
             targets: Some(BTreeMap::from([(
                 "universal".to_string(),

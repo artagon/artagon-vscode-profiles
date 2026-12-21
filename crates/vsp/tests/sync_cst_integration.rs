@@ -1585,7 +1585,7 @@ fn user_default_sync_preserves_comments_and_satisfies_doctor_strict() {
     assert_eq!(parsed["my.userFlag"], "keep");
     assert_eq!(parsed["telemetry.telemetryLevel"], "off");
     assert_eq!(parsed["security.workspace.trust.untrustedFiles"], "prompt");
-    assert_eq!(parsed["extensions.autoUpdate"], false);
+    assert_eq!(parsed["extensions.autoUpdate"], "off");
 
     // Doctor --strict MUST pass cleanly with both Default security keys and XDG vsp/rtk wrappers!
     let doc_strict = vsp_cmd()

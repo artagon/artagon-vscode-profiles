@@ -33,7 +33,7 @@ use crate::plan::{
     apply_ai_overrides, apply_ux_to_map, compute_formatter_delete_paths, resolve_preset_name,
     retired_ai_off_keys, validate_non_empty_path, validate_selector_combination, SelectorKinds,
 };
-use crate::policy::{check_autonomy_denylist, check_tasks_denylist};
+use crate::policy::{check_autonomy_denylist_with_policy, check_tasks_denylist};
 use crate::provenance::{
     backup_file_bounded, backup_workspace_file, check_path_contained,
     compute_workspace_fingerprint, ensure_no_symlink_components, load_profile_provenance,
@@ -643,6 +643,7 @@ fn run_workspace_sync(
 
     // Pre-flight autonomy deny-list check (zero mutation on failure).
     enforce_autonomy_gate(
+        catalog,
         &desired_settings,
         ".vscode/settings.json",
         req.allow_unsafe_settings,
@@ -783,7 +784,7 @@ fn run_workspace_sync(
         repaired_pins: Vec::new(),
         storage_mutated: false,
         unlocked_bypass: false,
-        warnings: Vec::new(),
+        warnings: req.user_overlay.warnings.clone(),
         ext_errors: Vec::new(),
     })
 }
@@ -867,7 +868,10 @@ fn run_user_default_sync(
     desired_settings
         .entry("security.workspace.trust.untrustedFiles".to_string())
         .or_insert_with(|| Value::String("prompt".to_string()));
-    desired_settings.insert("extensions.autoUpdate".to_string(), Value::Bool(false));
+    desired_settings.insert(
+        "extensions.autoUpdate".to_string(),
+        Value::String("off".to_string()),
+    );
 
     let mut delete_keys = Vec::new();
     apply_ai_overrides(
@@ -884,9 +888,13 @@ fn run_user_default_sync(
             .apply_final_overrides(p_name, &mut desired_settings, &mut delete_keys);
     }
     // A personal override cannot re-enable extension auto-update in the Default profile.
-    desired_settings.insert("extensions.autoUpdate".to_string(), Value::Bool(false));
+    desired_settings.insert(
+        "extensions.autoUpdate".to_string(),
+        Value::String("off".to_string()),
+    );
 
     enforce_autonomy_gate(
+        catalog,
         &desired_settings,
         &settings_path.display().to_string(),
         req.allow_unsafe_settings,
@@ -969,7 +977,7 @@ fn run_user_default_sync(
         repaired_pins: Vec::new(),
         storage_mutated: false,
         unlocked_bypass: false,
-        warnings: Vec::new(),
+        warnings: req.user_overlay.warnings.clone(),
         ext_errors: Vec::new(),
     })
 }
@@ -1118,7 +1126,7 @@ fn run_profile_sync_with_code(
 
     let mut user_unlocked_ids: Vec<String> = Vec::new();
     let mut user_unlocked_lc: BTreeSet<String> = BTreeSet::new();
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = req.user_overlay.warnings.clone();
     if let Some(p_name) = &preset_name {
         for extra in req.user_overlay.effective_extras(catalog, p_name, req.ai)? {
             let extra_lc = normalize_ext_id_key(&extra.id);
@@ -1144,6 +1152,7 @@ fn run_profile_sync_with_code(
     // Pre-flight gates (ZERO mutation before all pass!).
     // `profile_name` is already validated via `ProfileName`.
     enforce_autonomy_gate(
+        catalog,
         &desired_settings,
         profile_name.as_str(),
         req.allow_unsafe_settings,
@@ -1966,7 +1975,7 @@ fn prepare_bundle_import_validated(
     let parsed = RawBundleImportDto::parse_bytes(&raw_bytes, &label)?;
     let mut desired_settings = parsed.settings;
 
-    enforce_autonomy_gate(&desired_settings, &label, allow_unsafe_settings)?;
+    enforce_autonomy_gate(catalog, &desired_settings, &label, allow_unsafe_settings)?;
 
     let bundle_stem = bundle_path
         .file_stem()
@@ -2744,6 +2753,7 @@ fn verify_bundle_sha256sums(
 }
 
 fn enforce_autonomy_gate(
+    catalog: &WorkspaceCatalog,
     settings: &Map<String, Value>,
     label: &str,
     allow_unsafe: bool,
@@ -2751,7 +2761,11 @@ fn enforce_autonomy_gate(
     if allow_unsafe {
         return Ok(());
     }
-    let hits = check_autonomy_denylist(&Value::Object(settings.clone()), label);
+    let hits = check_autonomy_denylist_with_policy(
+        &Value::Object(settings.clone()),
+        label,
+        catalog.policy.as_ref().map(|p| &p.autonomy_deny_list),
+    );
     if !hits.is_empty() {
         let summary: Vec<String> = hits.into_iter().map(|v| v.message).collect();
         return Err(VspError::SafetyRefusal(format!(

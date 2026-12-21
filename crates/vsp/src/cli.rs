@@ -1,5 +1,6 @@
 //! `clap` Derive CLI definitions and command dispatch for `vsp`.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::io::{self, IsTerminal as _, Write as _};
@@ -309,6 +310,9 @@ pub struct ShowPackDto {
     pub id: String,
     /// Pack kind (`"core"`, `"toolchain"`, `"capability"`, or `"ux"`).
     pub kind: String,
+    /// Settings intentionally pinned to locked defaults with maintainer rationales (`pinnedByIntent`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_by_intent: BTreeMap<String, String>,
     /// Number of profile-scoped setting keys contributed by the pack.
     pub profile_settings_count: usize,
     /// Required dependency pack IDs.
@@ -3112,6 +3116,10 @@ fn run_show(
     }
 
     if let Some(module) = catalog.modules.get(name) {
+        let pinned_by_intent = catalog
+            .pinned_by_intent_for_pack(&module.manifest.id)
+            .cloned()
+            .unwrap_or_default();
         if ctx.json {
             let payload = ShowPackDto {
                 conflicts: module.manifest.conflicts.clone(),
@@ -3122,6 +3130,7 @@ fn run_show(
                 has_tasks: module.tasks_doc.is_some(),
                 id: module.manifest.id.clone(),
                 kind: module.manifest.kind.as_str().to_string(),
+                pinned_by_intent,
                 profile_settings_count: module.profile_settings.as_ref().map_or(0, Map::len),
                 requires: module.manifest.requires.clone(),
                 workspace_settings_count: module.workspace_settings.as_ref().map_or(0, Map::len),
@@ -3185,6 +3194,12 @@ fn run_show(
                     let _ = writeln!(out, "  - {id}");
                 }
             }
+            if !pinned_by_intent.is_empty() {
+                let _ = writeln!(out, "Pinned by intent ({}):", pinned_by_intent.len());
+                for (key, reason) in &pinned_by_intent {
+                    let _ = writeln!(out, "  - {key}: {reason}");
+                }
+            }
             write_stdout(&out)?;
         }
         return Ok(ExitCode::Ok);
@@ -3199,6 +3214,26 @@ fn run_show(
     }
 }
 
+fn format_autonomy_findings_section(findings: &[crate::policy::PolicyViolation]) -> String {
+    let mut out = String::new();
+    if findings.is_empty() {
+        return out;
+    }
+    let _ = writeln!(out, "Autonomy findings ({}):", findings.len());
+    for finding in findings {
+        if let Some(ref path) = finding.path {
+            let _ = writeln!(
+                out,
+                "  - [{}] {}: {}",
+                finding.source, path, finding.message
+            );
+        } else {
+            let _ = writeln!(out, "  - [{}] {}", finding.source, finding.message);
+        }
+    }
+    out
+}
+
 fn run_detect(
     catalog: &WorkspaceCatalog,
     target: &Path,
@@ -3211,6 +3246,9 @@ fn run_detect(
         if ctx.json {
             write_stdout(&to_canonical_json_string(&result)?)?;
         } else if !ctx.quiet {
+            if explain && !result.autonomy_findings.is_empty() {
+                write_stdout(&format_autonomy_findings_section(&result.autonomy_findings))?;
+            }
             let _ = writeln!(
                 io::stderr(),
                 "vsp detect: no toolchain detected in {}",
@@ -3242,6 +3280,7 @@ fn run_detect(
                     sup.signals.join(", ")
                 );
             }
+            out.push_str(&format_autonomy_findings_section(&result.autonomy_findings));
         } else {
             let _ = writeln!(out, "{}", result.toolchains.join(" "));
         }

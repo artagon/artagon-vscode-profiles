@@ -52,7 +52,7 @@ use crate::vsix::{
     extract_vsix_manifest_facts_from_bytes, load_lockfile_strict, probe_vsix_signature_verifier,
     query_marketplace_extension_version_assets, query_marketplace_extension_versions,
     query_marketplace_universal_pin_with_agent, resolve_vsix_cache_dir, verify_vsix_signature,
-    ManifestFacts,
+    ManifestFacts, SignatureStatus,
 };
 
 pub use crate::marketplace::DEFAULT_MARKETPLACE_API_URL;
@@ -625,66 +625,99 @@ fn is_zip_archive_file(path: &Path) -> bool {
     file.read_exact(&mut magic).is_ok() && magic == *b"PK\x03\x04"
 }
 
+struct VsixAdmissionOutcome {
+    manifest_facts: Option<ManifestFacts>,
+    signature_status: Option<SignatureStatus>,
+}
+
 fn verify_downloaded_vsix_admission(
     ctx: &LockfileRefreshContext<'_>,
     ext_id: &str,
     new_sha: &str,
     prev_sha: Option<&str>,
+    prev_recorded_facts: Option<&ManifestFacts>,
     signature_url: Option<&str>,
-) -> VspResult<()> {
+) -> VspResult<VsixAdmissionOutcome> {
     let Some(cache_dir) = ctx.effective_cache else {
-        return Ok(());
+        return Ok(VsixAdmissionOutcome {
+            manifest_facts: None,
+            signature_status: None,
+        });
     };
     let new_vsix = cache_dir.join(format!("{ext_id}-{new_sha}.vsix"));
     if !new_vsix.is_file() {
-        return Ok(());
+        return Ok(VsixAdmissionOutcome {
+            manifest_facts: None,
+            signature_status: None,
+        });
     }
+
+    let is_zip = is_zip_archive_file(&new_vsix);
 
     // 1. Optional VSIX signature verification when Marketplace publishes a `.sigzip` archive
     //    and a `vsce-sign` binary is available on this host.
-    if let (Some(sig_url), Some(bin)) = (signature_url, ctx.verifier_bin.as_deref()) {
-        static SIGZIP_STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = SIGZIP_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let sig_tmp = cache_dir.join(format!("{ext_id}-{new_sha}.{pid}.{seq}.sigzip.tmp"));
-        let download_res = download_vsix_signature_archive(
-            ctx.vsix_agent,
-            sig_url,
-            &sig_tmp,
-            ctx.allow_test,
-            ext_id,
-        );
-        let verify_res = match download_res {
-            Ok(()) => verify_vsix_signature(ext_id, &new_vsix, Some(&sig_tmp), Some(bin)),
-            Err(err) => Err(err),
+    let signature_status =
+        if let (Some(sig_url), Some(bin)) = (signature_url, ctx.verifier_bin.as_deref()) {
+            static SIGZIP_STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = SIGZIP_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let sig_tmp = cache_dir.join(format!("{ext_id}-{new_sha}.{pid}.{seq}.sigzip.tmp"));
+            let download_res = download_vsix_signature_archive(
+                ctx.vsix_agent,
+                sig_url,
+                &sig_tmp,
+                ctx.allow_test,
+                ext_id,
+            );
+            let verify_res = match download_res {
+                Ok(()) => verify_vsix_signature(ext_id, &new_vsix, Some(&sig_tmp), Some(bin)),
+                Err(err) => Err(err),
+            };
+            let _ = fs::remove_file(&sig_tmp);
+            let report = verify_res?;
+            Some(report.status)
+        } else if is_zip || signature_url.is_some() {
+            Some(SignatureStatus::Unverified)
+        } else {
+            None
         };
-        let _ = fs::remove_file(&sig_tmp);
-        let _report = verify_res?;
-    }
 
-    // 2. Bounded manifest inspection & admission comparison against previously cached VSIX.
-    if is_zip_archive_file(&new_vsix) {
+    // 2. Bounded manifest inspection & admission comparison against previously recorded lockfile
+    //    facts (works even on cold VSIX caches) or cached previous VSIX fallback.
+    let manifest_facts = if is_zip {
         let next_facts = extract_vsix_manifest_facts(&new_vsix)?;
-        if let Some(old_sha) = prev_sha {
-            if old_sha != new_sha {
-                let old_vsix = cache_dir.join(format!("{ext_id}-{old_sha}.vsix"));
-                if old_vsix.is_file() && is_zip_archive_file(&old_vsix) {
-                    let prev_facts = extract_vsix_manifest_facts(&old_vsix)?;
-                    let diff = compare_manifest_facts(&prev_facts, &next_facts);
-                    let _accepted =
-                        enforce_manifest_admission(ext_id, &diff, ctx.accept_manifest_changes)?;
-                }
+        let prev_cached_facts = if prev_recorded_facts.is_some() {
+            None
+        } else if let Some(old_sha) = prev_sha.filter(|old| *old != new_sha) {
+            let old_vsix = cache_dir.join(format!("{ext_id}-{old_sha}.vsix"));
+            if old_vsix.is_file() && is_zip_archive_file(&old_vsix) {
+                Some(extract_vsix_manifest_facts(&old_vsix)?)
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(prev_facts) = prev_recorded_facts.or(prev_cached_facts.as_ref()) {
+            let diff = compare_manifest_facts(prev_facts, &next_facts);
+            let _accepted = enforce_manifest_admission(ext_id, &diff, ctx.accept_manifest_changes)?;
         }
-    }
+        Some(next_facts)
+    } else {
+        None
+    };
 
-    Ok(())
+    Ok(VsixAdmissionOutcome {
+        manifest_facts,
+        signature_status,
+    })
 }
 
 fn refresh_tier1_universal(
     ctx: &LockfileRefreshContext<'_>,
     ext_id: &str,
     prev_sha: Option<&str>,
+    prev_facts: Option<&ManifestFacts>,
 ) -> VspResult<RefreshedLockEntry> {
     let versions = query_marketplace_extension_version_assets(ctx.mp_agent, ext_id, ctx.api_url)?;
     let (chosen_ver, vsix_url_raw, sig_url) = versions
@@ -719,7 +752,14 @@ fn refresh_tier1_universal(
         ctx.allow_test,
     )?;
     let sha256 = Sha256Hex::try_new(sha_raw)?;
-    verify_downloaded_vsix_admission(ctx, ext_id, sha256.as_str(), prev_sha, sig_url.as_deref())?;
+    let admission = verify_downloaded_vsix_admission(
+        ctx,
+        ext_id,
+        sha256.as_str(),
+        prev_sha,
+        prev_facts,
+        sig_url.as_deref(),
+    )?;
     if ctx.emit_stdout {
         write_stdout_line(&format!("pinned {ext_id}@{version} ({sha256})"))?;
     }
@@ -731,6 +771,8 @@ fn refresh_tier1_universal(
                 verified_at: Some(ctx.now),
                 include_universal_target: true,
                 explicit_universal: true,
+                manifest_facts: admission.manifest_facts.map(Box::new),
+                signature_status: admission.signature_status,
             },
         ))),
         RefreshVsixUrl::TestFixture(test_url) => {
@@ -744,7 +786,9 @@ fn refresh_tier1_universal(
                 },
             )]);
             Ok(RefreshedLockEntry::TestFixtureRaw(RawLockEntryDto {
+                manifest_facts: admission.manifest_facts,
                 sha256: Some(sha_str),
+                signature_status: admission.signature_status,
                 status: Some(LockEntryStatus::Verified),
                 targets: Some(targets),
                 tier: 1,
@@ -762,10 +806,13 @@ fn refresh_tier1_platform(
     ext_id: &str,
     lock_platforms: &[HostPlatform],
     prev_targets: Option<&BTreeMap<HostPlatform, LockTargetDigest>>,
+    prev_facts: Option<&ManifestFacts>,
 ) -> VspResult<Option<RefreshedLockEntry>> {
     let versions = query_marketplace_extension_version_assets(ctx.mp_agent, ext_id, ctx.api_url)?;
     let mut matched_targets: Vec<(HostPlatform, Sha256Hex, RefreshVsixUrl)> = Vec::new();
     let mut selected_version: Option<SemverVersion> = None;
+    let mut recorded_facts: Option<ManifestFacts> = None;
+    let mut recorded_sig: Option<SignatureStatus> = None;
 
     for &plat in lock_platforms {
         let matched = versions.iter().find_map(|v| {
@@ -794,7 +841,25 @@ fn refresh_tier1_platform(
             let prev_sha = prev_targets
                 .and_then(|t| t.get(&plat))
                 .map(|d| d.sha256.as_str());
-            verify_downloaded_vsix_admission(ctx, ext_id, sha256.as_str(), prev_sha, sig_url)?;
+            let admission = verify_downloaded_vsix_admission(
+                ctx,
+                ext_id,
+                sha256.as_str(),
+                prev_sha,
+                prev_facts,
+                sig_url,
+            )?;
+            if recorded_facts.is_none() {
+                recorded_facts = admission.manifest_facts;
+            }
+            if let Some(sig) = admission.signature_status {
+                recorded_sig = Some(match (recorded_sig, sig) {
+                    (Some(SignatureStatus::Unverified), _) | (_, SignatureStatus::Unverified) => {
+                        SignatureStatus::Unverified
+                    }
+                    (_, status) => status,
+                });
+            }
             if selected_version.is_none() {
                 selected_version = Some(SemverVersion::parse(ver_raw).map_err(|err| {
                     VspError::IncompleteObservation(format!(
@@ -828,6 +893,8 @@ fn refresh_tier1_platform(
                 version,
                 verified_at: Some(ctx.now),
                 targets: domain_targets,
+                manifest_facts: recorded_facts.map(Box::new),
+                signature_status: recorded_sig,
             },
         ))))
     } else {
@@ -844,7 +911,9 @@ fn refresh_tier1_platform(
             );
         }
         Ok(Some(RefreshedLockEntry::TestFixtureRaw(RawLockEntryDto {
+            manifest_facts: recorded_facts,
             sha256: None,
+            signature_status: recorded_sig,
             status: Some(LockEntryStatus::Verified),
             targets: Some(raw_targets),
             tier: 1,
@@ -902,11 +971,15 @@ fn refresh_lockfile_with_request(req: &RefreshLockfileRequest<'_>) -> VspResult<
                     ..
                 }),
             ) => {
-                let prev_sha = match t1 {
-                    Tier1Lock::VerifiedUniversal { digest, .. } => Some(digest.sha256.as_str()),
-                    _ => None,
+                let (prev_sha, prev_facts) = match t1 {
+                    Tier1Lock::VerifiedUniversal {
+                        digest,
+                        manifest_facts,
+                        ..
+                    } => (Some(digest.sha256.as_str()), manifest_facts.as_deref()),
+                    _ => (None, None),
                 };
-                match refresh_tier1_universal(&ctx, ext_id, prev_sha)? {
+                match refresh_tier1_universal(&ctx, ext_id, prev_sha, prev_facts)? {
                     RefreshedLockEntry::Domain(updated) => {
                         raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(&updated));
                         domain_extensions.insert(ext_id.clone(), updated);
@@ -925,11 +998,21 @@ fn refresh_lockfile_with_request(req: &RefreshLockfileRequest<'_>) -> VspResult<
                     ..
                 }),
             ) => {
-                let prev_targets = match t1 {
-                    Tier1Lock::VerifiedPlatform { targets, .. } => Some(targets),
-                    _ => None,
+                let (prev_targets, prev_facts) = match t1 {
+                    Tier1Lock::VerifiedPlatform {
+                        targets,
+                        manifest_facts,
+                        ..
+                    } => (Some(targets), manifest_facts.as_deref()),
+                    _ => (None, None),
                 };
-                match refresh_tier1_platform(&ctx, ext_id, &lock_platforms, prev_targets)? {
+                match refresh_tier1_platform(
+                    &ctx,
+                    ext_id,
+                    &lock_platforms,
+                    prev_targets,
+                    prev_facts,
+                )? {
                     Some(RefreshedLockEntry::Domain(updated)) => {
                         raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(&updated));
                         domain_extensions.insert(ext_id.clone(), updated);

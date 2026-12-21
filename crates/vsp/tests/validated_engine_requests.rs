@@ -1089,6 +1089,8 @@ fn extension_change_option_a_typed_lock_status_and_skip_serializing_none() {
                     version: ver,
                     verified_at: None,
                     targets: BTreeMap::from([(hp, dummy_digest)]),
+                    manifest_facts: None,
+                    signature_status: None,
                 }),
                 Err(_) => LockEntry::Tier1(Tier1Lock::VerifiedUniversal {
                     version: ver,
@@ -1096,6 +1098,8 @@ fn extension_change_option_a_typed_lock_status_and_skip_serializing_none() {
                     verified_at: None,
                     include_universal_target: false,
                     explicit_universal: true,
+                    manifest_facts: None,
+                    signature_status: None,
                 }),
             };
         }

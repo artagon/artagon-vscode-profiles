@@ -1004,6 +1004,7 @@ fn compute_profile_plan(
             &retired_switch_exts,
             &user_unlocked_ids,
             allow_unlocked,
+            &mut warnings,
         ),
         None => (Vec::new(), Vec::new()),
     };
@@ -1525,8 +1526,10 @@ fn finish_plan(
 /// - An installed compromised or removed extension:
 ///   [`ExtensionChangeKind::UninstallCompromised`].
 /// - An installed superseded extension whose replacement is installed or desired, an
-///   installed `AI`-group extension under `--ai off`, or (when `prune_mode` is set) a
-///   retired, switch-retired, or unmanaged catalog extension: [`ExtensionChangeKind::Uninstall`].
+///   installed extension marked `supersededByBuiltin` (also recording the built-in feature
+///   name in `warnings`), an installed `AI`-group extension under `--ai off`, or (when
+///   `prune_mode` is set) a retired, switch-retired, or unmanaged catalog extension:
+///   [`ExtensionChangeKind::Uninstall`].
 #[allow(clippy::too_many_arguments)]
 fn diff_profile_extensions(
     catalog: &WorkspaceCatalog,
@@ -1538,6 +1541,7 @@ fn diff_profile_extensions(
     retired_switch_exts: &BTreeSet<String>,
     user_unlocked_ids: &BTreeSet<String>,
     allow_unlocked: bool,
+    warnings: &mut Vec<String>,
 ) -> (Vec<ExtensionChange>, Vec<String>) {
     let installed_norm: Vec<String> = installed
         .iter()
@@ -1635,6 +1639,17 @@ fn diff_profile_extensions(
         };
         if let Some(action) = action {
             if emitted_uninstalls.insert(lc.clone()) {
+                if action == ExtensionChangeKind::Uninstall {
+                    if let Some(builtin) = catalog
+                        .extension_record(lc)
+                        .and_then(|rec| rec.superseded_by_builtin.as_ref())
+                    {
+                        warnings.push(format!(
+                            "extension '{lc}' is unwanted: superseded by built-in VS Code feature '{}' (since VS Code {})",
+                            builtin.feature, builtin.since_version
+                        ));
+                    }
+                }
                 changes.push(ExtensionChange {
                     id: lc.clone(),
                     action,

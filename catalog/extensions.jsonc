@@ -534,6 +534,7 @@
       "group": "Rust",
       "status": "compromised",
       "universal": true,
+      "advisory": "Koi Security GlassWorm Advisory (2025-10, JScearcy.rust-doc-viewer v4.2.1)",
       "notes": "SECURITY: v4.2.1 compromised in Oct 2025 GlassWorm campaign; auto-uninstall immediately"
     },
     "k--kato.intellij-idea-keybindings": {

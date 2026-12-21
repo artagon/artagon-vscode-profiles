@@ -384,6 +384,8 @@ fn opus06_plan_populates_lock_status_and_would_refuse_and_honors_allow_unlocked(
                     version,
                     verified_at: None,
                     targets: BTreeMap::from([(hp, digest)]),
+                    manifest_facts: None,
+                    signature_status: None,
                 })
             } else {
                 LockEntry::Tier1(Tier1Lock::VerifiedUniversal {
@@ -392,6 +394,8 @@ fn opus06_plan_populates_lock_status_and_would_refuse_and_honors_allow_unlocked(
                     verified_at: None,
                     include_universal_target: false,
                     explicit_universal: true,
+                    manifest_facts: None,
+                    signature_status: None,
                 })
             };
         }

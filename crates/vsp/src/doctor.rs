@@ -1,7 +1,7 @@
 //! Read-only environment, catalog, lockfile, Default-profile security, user-configuration,
 //! and parallelized live VS Code auditor powering `vsp doctor [--strict]`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
@@ -15,12 +15,12 @@ use serde_json::Value;
 
 use crate::exit_codes::{ExitCode, VspError};
 use crate::jsonc::parse_jsonc_value;
-use crate::model::{ExtensionStatus, JsonValueType, TypedJsonValue, WorkspaceCatalog};
+use crate::model::{JsonValueType, TypedJsonValue, WorkspaceCatalog};
 use crate::policy::{
     audit_workspace_autonomy_settings, is_legacy_autoupdate_false, validate_repository,
 };
 use crate::provenance::{load_profile_provenance, ProfileProvenance};
-use crate::schema_loader::{LockEntry, LockEntryStatus, Tier1Lock, Tier2Lock};
+use crate::schema_loader::{LockEntry, LockEntryStatus, LockfileManifest, Tier1Lock, Tier2Lock};
 use crate::settings::RuntimeSettings;
 use crate::types::{CleanSemver, ProfileName};
 use crate::user_config::{ExtensionTrustTier, UserConfig, UserOverlay, USER_UNLOCKED_LABEL};
@@ -29,7 +29,10 @@ use crate::vscode::{
     list_storage_profiles, resolve_vscode_store_with_settings, run_code_command,
     InstalledExtension,
 };
-use crate::vsix::{load_lockfile_strict, MAX_VSIX_WORKERS};
+use crate::vsix::{
+    evaluate_auto_update_delay, find_exempt_publisher_drifts,
+    is_auto_update_delay_exempt_publisher, load_lockfile_strict, SignatureStatus, MAX_VSIX_WORKERS,
+};
 
 const OPTIONAL_RTK_NOT_ENABLED_MSG: &str = "optional rtk-terminal wrappers not enabled";
 
@@ -866,6 +869,7 @@ pub fn run_doctor_with_host_and_sandbox(
     }
 
     let mut locked_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut loaded_lockfile: Option<LockfileManifest> = None;
     match load_lockfile_strict(catalog) {
         Err(err) => {
             report.record(
@@ -877,6 +881,8 @@ pub fn run_doctor_with_host_and_sandbox(
         Ok(Some(lockfile)) => {
             let mut pending_t1 = 0usize;
             let mut pending_t2 = 0usize;
+            let mut sig_unverified: Vec<String> = Vec::new();
+            let mut sig_failed: Vec<String> = Vec::new();
             for (id, entry) in &lockfile.extensions {
                 match entry {
                     LockEntry::Tier1(Tier1Lock::PendingRefresh { .. }) => {
@@ -886,6 +892,11 @@ pub fn run_doctor_with_host_and_sandbox(
                         pending_t2 += 1;
                     }
                     LockEntry::Tier1(_) | LockEntry::Tier2(_) | LockEntry::Tier3 => {}
+                }
+                match entry.signature_status() {
+                    Some(SignatureStatus::Unverified) => sig_unverified.push(id.clone()),
+                    Some(SignatureStatus::Failed) => sig_failed.push(id.clone()),
+                    Some(SignatureStatus::Verified) | None => {}
                 }
                 if pins_override.is_none() && entry.status() == Some(LockEntryStatus::Verified) {
                     if let Some(ver) = entry.version() {
@@ -903,6 +914,25 @@ pub fn run_doctor_with_host_and_sandbox(
                     lockfile.extensions.len()
                 ),
             );
+            for id in sig_failed {
+                report.record(
+                    CheckSeverity::Fail,
+                    DoctorCategory::Lockfile,
+                    format!("vsp.lock.json pin '{id}' recorded failed VSIX signature verification"),
+                );
+            }
+            if !sig_unverified.is_empty() {
+                report.record(
+                    CheckSeverity::Warn,
+                    DoctorCategory::Lockfile,
+                    format!(
+                        "vsp.lock.json signature-unverified pin(s) ({}): {}",
+                        sig_unverified.len(),
+                        sig_unverified.join(", ")
+                    ),
+                );
+            }
+            loaded_lockfile = Some(lockfile);
         }
         Ok(None) => {}
     }
@@ -1114,9 +1144,36 @@ pub fn run_doctor_with_host_and_sandbox(
                             );
                         }
                         Ok(installed) => {
-                            for ext in installed {
+                            let exempt_drifts = if pins_override.is_none() {
+                                loaded_lockfile
+                                    .as_ref()
+                                    .map(|lf| find_exempt_publisher_drifts(&installed, lf))
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let exempt_drift_ids: BTreeSet<String> = exempt_drifts
+                                .iter()
+                                .map(|d| d.extension_id.clone())
+                                .collect();
+                            for drift in &exempt_drifts {
+                                report.record(
+                                    CheckSeverity::Warn,
+                                    DoctorCategory::Pins,
+                                    format!("profile '{prof}': {}", drift.message),
+                                );
+                            }
+
+                            let mut exempt_installed: Vec<String> = Vec::new();
+                            for ext in &installed {
+                                let ext_lc = ext.id.to_ascii_lowercase();
+                                if let Some((publisher, _)) = ext_lc.split_once('.') {
+                                    if is_auto_update_delay_exempt_publisher(publisher) {
+                                        exempt_installed.push(ext_lc.clone());
+                                    }
+                                }
                                 if let Some(rec) = catalog.extension_record(&ext.id) {
-                                    if rec.status == ExtensionStatus::Compromised {
+                                    let build_uninstall_hint = || {
                                         // A write to a `String` cannot fail.
                                         let mut hint = String::from("code");
                                         if let Some(ref dr) = st.data_root {
@@ -1127,6 +1184,25 @@ pub fn run_doctor_with_host_and_sandbox(
                                             let _ = write!(hint, " --profile '{prof}'");
                                         }
                                         let _ = write!(hint, " --uninstall-extension {}", ext.id);
+                                        hint
+                                    };
+                                    if let Some(imitated) = rec
+                                        .impersonates
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let hint = build_uninstall_hint();
+                                        report.record(
+                                            CheckSeverity::Fail,
+                                            DoctorCategory::Security,
+                                            format!(
+                                                "SECURITY: impersonating extension '{}' installed in profile '{}' (imitates '{}'; remove via: {hint})",
+                                                ext.id, prof, imitated
+                                            ),
+                                        );
+                                    } else if rec.requires_step0_removal(ext.version.as_deref()) {
+                                        let hint = build_uninstall_hint();
                                         report.record(
                                             CheckSeverity::Fail,
                                             DoctorCategory::Security,
@@ -1137,14 +1213,13 @@ pub fn run_doctor_with_host_and_sandbox(
                                         );
                                     }
                                 }
+                                if exempt_drift_ids.contains(&ext_lc) {
+                                    continue;
+                                }
                                 let expected_pin_ver = catalog
                                     .lookup_pin(&ext.id)
                                     .map(|p| p.version.as_str())
-                                    .or_else(|| {
-                                        locked_versions
-                                            .get(&ext.id.to_ascii_lowercase())
-                                            .map(String::as_str)
-                                    });
+                                    .or_else(|| locked_versions.get(&ext_lc).map(String::as_str));
                                 if let (Some(inst_ver), Some(pin_ver)) =
                                     (&ext.version, expected_pin_ver)
                                 {
@@ -1159,6 +1234,19 @@ pub fn run_doctor_with_host_and_sandbox(
                                         );
                                     }
                                 }
+                            }
+                            if !exempt_installed.is_empty() {
+                                exempt_installed.sort();
+                                exempt_installed.dedup();
+                                report.record(
+                                    CheckSeverity::Pass,
+                                    DoctorCategory::Extensions,
+                                    format!(
+                                        "profile '{prof}': {} installed extension(s) from extensions.autoUpdateDelay-exempt publishers ({})",
+                                        exempt_installed.len(),
+                                        exempt_installed.join(", ")
+                                    ),
+                                );
                             }
                         }
                     }
@@ -1546,6 +1634,48 @@ fn audit_default_profile_settings(
                     ),
                 );
             }
+        }
+    }
+
+    // Update cooldown expectation (`extensions.autoUpdateDelay >= 24` hours).
+    let auto_update_disabled = obj.get("extensions.autoUpdate").is_some_and(|val| {
+        val.as_str() == Some("off") || is_legacy_autoupdate_false("extensions.autoUpdate", val)
+    });
+    match obj.get("extensions.autoUpdateDelay") {
+        Some(actual) => {
+            let assessment = evaluate_auto_update_delay(Some(actual));
+            report.record(
+                if assessment.compliant {
+                    CheckSeverity::Pass
+                } else {
+                    CheckSeverity::Warn
+                },
+                DoctorCategory::DefaultProfile,
+                format!(
+                    "Default profile ({}): {}",
+                    settings_path.display(),
+                    assessment.message
+                ),
+            );
+        }
+        None if auto_update_disabled => {
+            report.record(
+                CheckSeverity::Pass,
+                DoctorCategory::DefaultProfile,
+                "Default profile extensions.autoUpdateDelay unset (auto-updates disabled via extensions.autoUpdate; set >= 24 hours if re-enabled)",
+            );
+        }
+        None => {
+            let assessment = evaluate_auto_update_delay(None);
+            report.record(
+                CheckSeverity::Warn,
+                DoctorCategory::DefaultProfile,
+                format!(
+                    "Default profile ({}): {}",
+                    settings_path.display(),
+                    assessment.message
+                ),
+            );
         }
     }
 }
