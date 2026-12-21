@@ -1600,6 +1600,7 @@ fn user_default_sync_preserves_comments_and_satisfies_doctor_strict() {
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_CONFIG_HOME", xdg_config.path())
         .env("PATH", stub_bin.path())
+        .env("VSP_TEST_SANDBOX_AVAILABLE", "1")
         .output()
         .expect("doctor --strict");
     assert_eq!(
