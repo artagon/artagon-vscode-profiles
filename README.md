@@ -203,8 +203,16 @@ Default compiled profiles (`general`, `ai`, `ai-plus`, `rust`, `python`, `astro`
 | `github.copilot-chat` | Inline ghost-text completions & Next Edit Suggestions (NES) | Replaces legacy `github.copilot`; paired with `Monaspace Krypton NF` inline ghost text |
 
 - **Strict Copilot-only.** Legacy `ai-profile-crisp` and `ai-profile-retina` aliases resolve to `ai-copilot`, which uses `github.copilot-chat`.
-- **Zero-AI profile.** Use `general-minimal`, which excludes `ai-agents` and sets `"chat.disableAIFeatures": true`.
-- **AI modes.** Use `--ai off` (or `--no-ai`) with `vsp sync` to disable AI, or `--ai copilot` for Copilot only.
+- **Zero-AI profile.** Use `general-minimal`, `--ai off` / `--no-ai`, or `--without ai-agents`: every AI-off composition excludes AI packs and sets `"chat.disableAIFeatures": true`.
+- **Safe agent defaults (profile layer only).** Both `ai-agents` and `ai-copilot` set `chat.defaultConfiguration` (`{ "mode": "interactive", "approvals": "manual" }`), a `false`-only `chat.tools.edits.autoApprove` map (`**/.env*`, `**/Cargo.lock`, `**/.github/workflows/**`, `**/.vscode/**`), `chat.agent.sandbox.enabled: "on"` with unsandboxed commands, dev-tool cache access, git/gh credential forwarding, local network, and general outbound network disabled by default (`allowedDomains`: `crates.io`, `static.crates.io`, `index.crates.io`, `github.com`), plus `chat.mcp.discovery.enabled: false` and `chat.agentHost.mcpSkills.enabled: false`. Agent keys never leak into workspace `.vscode/settings.json`.
+- **Widening the sandbox allow-list.** Keep `chat.agent.sandbox.network.allowNetwork: false` and add extra hosts in your personal `~/.config/vsp/config.jsonc` profile `overrides`:
+  ```jsonc
+  "overrides": {
+    "chat.agent.sandbox.network.allowedDomains": [
+      "crates.io", "static.crates.io", "index.crates.io", "github.com", "docs.rs"
+    ]
+  }
+  ```
 
 ---
 
@@ -249,7 +257,8 @@ Need extra color or icon themes beyond Tokyo Night and Catppuccin Mocha? Include
 
 ## Security & Supply-Chain Controls
 
-- **Autonomy policy.** The settings deny-list checks dotted and nested paths, including case-insensitive execution overrides and boolean strings. It catches automatic approval and process-wrapper bypass settings before writes. Profile defaults prompt for Workspace Trust and disable telemetry. Use `vsp doctor --strict` to audit the Default profile's application-scoped settings; it passes cleanly without opt-in `rtk-terminal` wrappers unless `rtkTerminal: true` or a synced profile enables them.
+- **Autonomy policy & workspace audit.** The settings deny-list checks dotted and nested paths, including case-insensitive execution overrides, boolean strings, non-empty read-path/plugin lists, positive auto-accept delays, and `chat.defaultConfiguration` autopilot/allowAll fields. A built-in safety floor (global auto-approval including `chat.tools.global.autoApprove`, `chat.agent.sandbox.allowUnsandboxedCommands`, `chat.agentHost.browserUse.enabled`, and `chat.agentHost.devContainer.credentialForwarding.enabled`) cannot be weakened by custom catalogs, with one narrow JSON-`false`-only exception for `chat.tools.edits.autoApprove`. `chat.tools.terminal.blockDetectedFileWrites: "never"` emits a `v3.1.0` migration warning, and `chat.useHooks` is audit-only. Because workspace `.vscode/settings.json` overrides profile defaults, both `vsp doctor` and `vsp detect --explain` audit workspace autonomy settings read-only without modifying the file.
+- **Default-profile expectations (`extensions.autoUpdate: "off"`).** Use `vsp doctor --strict` to audit Default-profile application-scoped settings (`telemetry.telemetryLevel: "off"`, `security.workspace.trust.untrustedFiles: "prompt"`, and `extensions.autoUpdate: "off"`). For one minor release (`v3.1.0`), legacy boolean `extensions.autoUpdate: false` passes with a migration warning telling you to set `"off"`; `vsp doctor` also checks whether the host supports a profile's configured agent sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) and passes cleanly without opt-in `rtk-terminal` wrappers unless `rtkTerminal: true` or a synced profile enables them.
 - **GlassWorm remediation.** Named-profile sync removes installed compromised or removed extensions in Step 0 before settings writes and extension installs. `vsp sync --all --compromised-only` sweeps every registered profile and Default. `vsp doctor` reports compromised extensions such as `jscearcy.rust-doc-viewer` and returns exit `7` if a required extension listing fails.
 - **Four-tier VSIX lock & selective `--allow-unlocked`.** Tier 0 records compromised or removed IDs in `catalog/extensions.jsonc` for Step 0. [`vsp.lock.json`](vsp.lock.json) records tiers 1–3. Tier 1 uses SHA-256 hashes and platform-specific VSIX URLs. Tier 2 records version locks for executable extensions. Tier 3 covers unlocked declarative extensions such as themes, grammars, and keymaps. Pre-write VSIX lock preflight runs before mutating `storage.json`, settings, extensions, or provenance and exits `5` with zero mutations on refusal. Passing `--allow-unlocked` selectively relaxes only `pending_refresh` or missing Tier 1 entries (recorded in provenance as `WARN` in `vsp doctor`) while continuing to enforce verified SHA-256 digests, approved HTTPS Marketplace hosts, and Tier 0 blocks.
 - **Bundle integrity.** Keep `SHA256SUMS` beside exported bundles. `vsp sync --from BUNDLE -p NAME` checks a matching checksum and rejects mismatches. Verify the release archive against its published checksum and attestation before extracting it.

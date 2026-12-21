@@ -868,7 +868,7 @@ fn compute_profile_plan(
             .apply_final_overrides(p_name, &mut desired_settings, &mut delete_keys);
     }
 
-    let mut warnings = Vec::new();
+    let mut warnings = req.user_overlay.warnings.clone();
     let mut incomplete = false;
     // Named-profile diff invokes `code --list-extensions`, so require a representable
     // `--user-data-dir` (same preflight as `run_profile_sync`) instead of silently
@@ -1095,7 +1095,7 @@ fn compute_user_plan(
             .apply_final_overrides(p_name, &mut desired_settings, &mut delete_keys);
     }
 
-    let mut warnings = Vec::new();
+    let mut warnings = req.user_overlay.warnings.clone();
     let mut incomplete = false;
     let store = resolve_vscode_store(req.vscode_data_dir.as_deref(), false)?;
     let settings_path = store.user_dir.join("settings.json");
@@ -1172,7 +1172,8 @@ pub fn resolve_preset_name(
     Err(VspError::TargetMissing(format!("unknown preset '{raw}'")))
 }
 
-/// Applies `--ai full|copilot|off` settings mutations and key deletions to `desired_settings`.
+/// Applies `--ai full|copilot|off` (and AI-off compositions such as `--without ai-agents`
+/// or `general-minimal`) settings mutations and key deletions to `desired_settings`.
 pub fn apply_ai_overrides(
     ai_mode: Option<AiMode>,
     resolved_modules: &[String],
@@ -1182,9 +1183,9 @@ pub fn apply_ai_overrides(
     let has_ai_mod = resolved_modules
         .iter()
         .any(|m| m == "ai-agents" || m == "ai-copilot");
-    if ai_mode == Some(AiMode::Off) {
+    if ai_mode == Some(AiMode::Off) || !has_ai_mod {
         desired_settings.insert("chat.disableAIFeatures".to_string(), Value::Bool(true));
-    } else if has_ai_mod {
+    } else {
         desired_settings.remove("chat.disableAIFeatures");
         if !delete_keys.iter().any(|k| k == "chat.disableAIFeatures") {
             delete_keys.push("chat.disableAIFeatures".to_string());

@@ -423,12 +423,34 @@ impl PackRetireOnSwitch {
     }
 }
 
+/// Metadata for a deprecated VS Code setting key declared in `catalog/policy.jsonc`.
+///
+/// Shipped packs and presets may never set a deprecated key at any time. User overrides
+/// emit a deprecation warning on or before `remove_after` and fail validation after it.
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DeprecatedKeySpec {
+    /// ISO-8601 calendar date (`YYYY-MM-DD`) after which the deprecated key has no effect.
+    #[garde(length(min = 10, max = 10))]
+    pub remove_after: String,
+    /// Human-readable deprecation rationale shown in diagnostics.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub reason: String,
+}
+
 /// Nested-safe autonomy and execution-override deny-list configuration from `catalog/policy.jsonc`.
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AutonomyDenyListPolicy {
-    /// Regex patterns matched against flat keys and joined nested dot-paths.
+    /// Regex-subset patterns matched against flat keys and joined nested dot-paths.
+    ///
+    /// Supports `^`, `$`, `.`, `*`, `+`, `?`, and backslash-escaped literals; unsupported
+    /// metacharacters (`|`, `[...]`, `(...)`, `{...}`) fail closed during schema and policy
+    /// validation.
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
     #[garde(skip)]
@@ -448,16 +470,55 @@ pub struct AutonomyDenyListPolicy {
     #[serde_as(as = "DefaultOnNull")]
     #[garde(skip)]
     pub deny_true_keys: Vec<String>,
+    /// Boolean keys denied when evaluated to `false` (typed or string `"false"`).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub deny_false_keys: Vec<String>,
     /// Key-to-forbidden-string-values mappings checked case-insensitively.
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
     #[garde(skip)]
     pub deny_values: BTreeMap<String, Vec<String>>,
+    /// Keys that must equal one of the declared allowed string values (case-insensitive)
+    /// whenever present.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub require_values: BTreeMap<String, Vec<String>>,
+    /// Keys denied whenever set to a non-empty array, non-empty object, or non-empty string.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub deny_non_empty_keys: Vec<String>,
+    /// Numeric keys denied whenever set to a value strictly greater than `0`.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub deny_positive_number_keys: Vec<String>,
+    /// Object keys whose named fields are denied when set to specified string values
+    /// (case-insensitive, covering both nested objects and flattened dot-paths).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub deny_object_fields: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     /// Substrings forbidden anywhere inside string setting values (case-insensitive).
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
     #[garde(skip)]
     pub deny_value_substrings: Vec<String>,
+    /// Advisory key-to-string-value rules emitted as warnings during migration releases
+    /// without failing non-strict validation (for example `blockDetectedFileWrites: "never"`).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub warn_values: BTreeMap<String, Vec<String>>,
+    /// Audit-only keys reported as advisory notices when present without failing policy
+    /// (for example `chat.useHooks`).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub audit_keys: Vec<String>,
 }
 
 /// Strict Phase 1 wire DTO for an entry inside `catalog/policy.jsonc`'s
@@ -529,6 +590,11 @@ pub struct RawPolicyFile {
     #[serde_as(as = "DefaultOnNull")]
     #[garde(skip)]
     pub forbidden_keys: Vec<String>,
+    /// Deprecated VS Code setting keys carrying an explicit removal date (`YYYY-MM-DD`).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub deprecated_keys: BTreeMap<String, DeprecatedKeySpec>,
     /// Nested-safe autonomy and execution-override deny-list rules.
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
@@ -566,6 +632,8 @@ pub struct PolicyManifest {
     pub vscode_version: SemverVersion,
     /// Deprecated or removed VS Code setting keys forbidden across all packs and profiles.
     pub forbidden_keys: Vec<String>,
+    /// Deprecated VS Code setting keys carrying an explicit removal date (`YYYY-MM-DD`).
+    pub deprecated_keys: BTreeMap<String, DeprecatedKeySpec>,
     /// Nested-safe autonomy and execution-override deny-list rules.
     pub autonomy_deny_list: AutonomyDenyListPolicy,
     /// Expected Default-profile security settings (`telemetry.telemetryLevel`, etc.).
@@ -2438,7 +2506,7 @@ fn convert_raw_policy_file(raw: RawPolicyFile) -> VspResult<PolicyManifest> {
             "security.workspace.trust.untrustedFiles",
             JsonValueType::String,
         ),
-        ("extensions.autoUpdate", JsonValueType::Boolean),
+        ("extensions.autoUpdate", JsonValueType::String),
     ] {
         match typed_expectations.get(key) {
             None => acc.push(
@@ -2457,6 +2525,33 @@ fn convert_raw_policy_file(raw: RawPolicyFile) -> VspResult<PolicyManifest> {
         }
     }
 
+    let dep_root = FieldPath::from_key("deprecatedKeys");
+    for (key, spec) in &raw.deprecated_keys {
+        if !is_valid_iso_calendar_date(&spec.remove_after) {
+            acc.push(
+                dep_root.with_key(key).with_key("removeAfter"),
+                ValidationCode::InvalidFormat,
+                ErrorClass::Config,
+                format!(
+                    "deprecatedKeys['{key}'].removeAfter '{}' must be a valid YYYY-MM-DD date",
+                    spec.remove_after
+                ),
+            );
+        }
+    }
+
+    let pat_root = FieldPath::from_key("autonomyDenyList").with_key("patterns");
+    for (idx, pat) in raw.autonomy_deny_list.patterns.iter().enumerate() {
+        if let Err(reason) = crate::policy::validate_autonomy_pattern(pat) {
+            acc.push(
+                pat_root.with_index(idx),
+                ValidationCode::InvalidFormat,
+                ErrorClass::Config,
+                format!("autonomyDenyList.patterns[{idx}] ('{pat}') is invalid: {reason}"),
+            );
+        }
+    }
+
     acc.finish_vsp()?;
 
     let vscode_version = vscode_version.ok_or_else(|| {
@@ -2467,12 +2562,33 @@ fn convert_raw_policy_file(raw: RawPolicyFile) -> VspResult<PolicyManifest> {
         version: raw.version,
         vscode_version,
         forbidden_keys: raw.forbidden_keys,
+        deprecated_keys: raw.deprecated_keys,
         autonomy_deny_list: raw.autonomy_deny_list,
         default_profile_expectations: typed_expectations,
         ux: raw.ux,
         tier1_privileged: raw.tier1_privileged,
         scopes: raw.scopes,
     })
+}
+
+fn is_valid_iso_calendar_date(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = raw[0..4].parse::<i32>() else {
+        return false;
+    };
+    let Ok(month_u8) = raw[5..7].parse::<u8>() else {
+        return false;
+    };
+    let Ok(day) = raw[8..10].parse::<u8>() else {
+        return false;
+    };
+    let Ok(month) = time::Month::try_from(month_u8) else {
+        return false;
+    };
+    time::Date::from_calendar_date(year, month, day).is_ok()
 }
 
 fn validate_raw_presets_header(raw: &RawPresetsFile) -> VspResult<()> {

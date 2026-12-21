@@ -34,9 +34,32 @@
   "github.copilot.renameSuggestions.triggerAutomatically": true,
 
   "chat.agent.enabled": true,
-  "chat.detectParticipant.enabled": true,
+  "chat.defaultConfiguration": {
+    "mode": "interactive",
+    "approvals": "manual"
+  },
+  "chat.tools.edits.autoApprove": {
+    "**/.env*": false,
+    "**/Cargo.lock": false,
+    "**/.github/workflows/**": false,
+    "**/.vscode/**": false
+  },
+  "chat.agent.sandbox.enabled": "on",
+  "chat.agent.sandbox.allowUnsandboxedCommands": false,
+  "chat.agent.sandbox.fileSystem.allowDevToolAccess": false,
+  "chat.agent.sandbox.credentials.authenticategit": false,
+  "chat.agent.sandbox.credentials.authenticategh": false,
+  "chat.agent.sandbox.network.allowNetwork": false,
+  "chat.agent.sandbox.network.allowedDomains": [
+    "crates.io",
+    "static.crates.io",
+    "index.crates.io",
+    "github.com"
+  ],
+  "chat.agent.sandbox.network.allowLocalNetwork": false,
+  "chat.mcp.discovery.enabled": false,
+  "chat.agentHost.mcpSkills.enabled": false,
   "chat.useAgentsMdFile": true,
-  "chat.useNestedAgentsMdFiles": true,
   "chat.useClaudeMdFile": true,
   "chat.useAgentSkills": true,
   "chat.editor.fontSize": 13,

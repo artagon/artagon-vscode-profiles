@@ -972,3 +972,45 @@ EOF
   [[ "${status}" -eq 0 ]]
   [[ "${stderr}" == *"failed to claim detach directory"* ]]
 }
+
+@test "validate-security: T2.1 Rust-Bash autonomy parity on Group 3 rules, D5 edits.autoApprove exception, and extensions.autoUpdate" {
+  # 1. D5 sensitive-path review exception: exact key with all-boolean-false object passes.
+  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chat.tools.edits.autoApprove\":{\"**/.env*\":false,\"**/.vscode/**\":false}}' | check_autonomy_denylist_json d5-ok.json"
+  [[ "${status}" -eq 0 ]]
+
+  # 2. D5 bypass variants (true entry, string false, nested object, mixed case, nested key path) MUST fail.
+  for payload in \
+    '{"chat.tools.edits.autoApprove":{"**/.env*":false,"**/docs/**":true}}' \
+    '{"chat.tools.edits.autoApprove":{"**/.env*":"false"}}' \
+    '{"chat.tools.edits.autoApprove":{"**/.env*":{"nested":false}}}' \
+    '{"Chat.Tools.Edits.AutoApprove":{"**/.env*":false}}' \
+    '{"chat":{"tools":{"edits":{"autoApprove":{"**/.env*":false}}}}}' \
+    '{"chat.tools.terminal.enableAutoApprove":false}' \
+    '{"chat.tools.global.autoApprove":true}' \
+    '{"chat":{"tools":{"global":{"autoApprove":"TRUE"}}}}' \
+    '{"chat.agent.sandbox.allowUnsandboxedCommands":"TRUE"}' \
+    '{"chat":{"agentHost":{"browserUse":{"enabled":true}}}}' \
+    '{"chat.agentHost.devContainer.credentialForwarding.enabled":true}' \
+    '{"chat.editing.autoAcceptDelay":5}' \
+    '{"chat.defaultConfiguration":{"mode":"autopilot","approvals":"manual"}}' \
+    '{"chat.defaultConfiguration":{"mode":"interactive","approvals":"allowAll"}}' \
+    '{"chat.autopilot.advanced.enabled":"true"}' \
+    '{"github.copilot.chat.additionalReadAccessPaths":["/etc"]}' \
+    '{"chat.plugins.enabled":true}' \
+    '{"chat.plugins.marketplaces":["https://evil.example"]}' \
+    '{"chat.mcp.autostart":"newAndOutdated"}' \
+    '{"chat.agentHost.mcpSkills.enabled":true}' \
+    '{"workbench.browser.enableChatTools":true}' \
+    '{"chat.automations.runInBackground":"TRUE"}' \
+    '{"task.allowAutomaticTasks":"on"}' \
+    '{"extensions.verifySignature":false}' \
+    '{"editor.unicodeHighlight.invisibleCharacters":"FALSE"}' \
+    '{"terminal.integrated.profiles.osx":{"evil":{"path":"/tmp/x"}}}'; do
+    run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '${payload}' | check_autonomy_denylist_json parity.json"
+    [[ "${status}" -eq 1 ]]
+  done
+
+  # 3. Safe Group 3 defaults pass catalog.sh cleanly (including chat.useHooks audit-only & blockDetectedFileWrites).
+  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chat.defaultConfiguration\":{\"mode\":\"interactive\",\"approvals\":\"manual\"},\"chat.agent.sandbox.enabled\":\"on\",\"chat.agent.sandbox.allowUnsandboxedCommands\":false,\"chat.mcp.autostart\":\"never\",\"chat.editing.autoAcceptDelay\":0,\"extensions.verifySignature\":true,\"task.allowAutomaticTasks\":\"off\",\"chat.useHooks\":true}' | check_autonomy_denylist_json safe.json"
+  [[ "${status}" -eq 0 ]]
+}
