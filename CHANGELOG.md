@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [3.0.0]
 
-Release target. See the [cutover checklist](openspec/changes/unify-vsp-cli-and-composition/tasks.md#phase-3-legacy-retirement-homebrew-launch--final-cutover-v300) for implementation and publication status.
+Release target. See the [cutover checklist](openspec/changes/archive/2026-12-21-unify-vsp-cli-and-composition/tasks.md#phase-3-legacy-retirement-homebrew-launch--final-cutover-v300) for implementation and publication status.
 
 ### Cutover
 

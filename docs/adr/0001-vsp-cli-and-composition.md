@@ -3,7 +3,7 @@
 - **Status:** Implemented
 - **Date:** 2026-11-24
 - **Release Target:** Phase 0 (`v2.0.1`) through Phase 3 (`v3.0.0`)
-- **OpenSpec Change:** [`openspec/changes/unify-vsp-cli-and-composition/`](../../openspec/changes/unify-vsp-cli-and-composition/proposal.md)
+- **OpenSpec Change:** [`openspec/changes/archive/2026-12-21-unify-vsp-cli-and-composition/`](../../openspec/changes/archive/2026-12-21-unify-vsp-cli-and-composition/proposal.md)
 
 ## Context
 
@@ -102,7 +102,7 @@ The v3 workflow retires `scripts/.vspcli-completion.{zsh,fish}`, `scripts/setup-
 - `7b2f532` introduced the Rust planner and legacy loader. The golden tests now compare all canonical settings and extensions and 22 aliases against frozen v2.1 checksums.
 - `52aeaf9` introduced the consolidated schema and build-time snapshot. `cd7aa47` added Rust synchronization, JSONC CST edits, VSIX verification, and storage CAS. `6972eeb` switched to the embedded catalog and untracked the 83 generated files.
 - `718183e` added user configuration, `init`, native `self` commands, live completions, and `vspcli` compatibility. `crates/vsp/tests/v3_user_config_and_compat.rs` covers the configuration gates, strict doctor exit, compatibility dispatch, and install lifecycle.
-- The architecture is implemented in the Rust engine. The [release checklist](../../openspec/changes/unify-vsp-cli-and-composition/tasks.md#phase-3-legacy-retirement-homebrew-launch--final-cutover-v300) tracks the remaining cutover and publication gates.
+- The architecture is implemented in the Rust engine. The [release checklist](../../openspec/changes/archive/2026-12-21-unify-vsp-cli-and-composition/tasks.md#phase-3-legacy-retirement-homebrew-launch--final-cutover-v300) tracks the cutover and publication gates (archived after `v3.0.0` release).
 
 ## Consequences
 

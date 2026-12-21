@@ -43,6 +43,6 @@
   - [x] Validate staged index bytes in pre-commit and reject staged generated artifacts. Run Rust checks for relevant staged edits and deletions when Cargo is available.
   - [x] Prepare the Homebrew formula and remove `--clobber` from GitHub Release uploads to preserve existing assets.
   - [x] Land Round 2 Rust and shell remediations with regression coverage for validation, path containment, extension verification, sync, and CLI compatibility. Update the README example tests for the v3 CLI.
-- [ ] 3.3 Run final release verification and close out OpenSpec.
-  - [ ] Verify the tag release on all target platforms, check the published tarballs and `SHA256SUMS` attestations, and run the Homebrew install and audit gates.
-  - [ ] Sync `openspec/specs/` and archive the completed change after the final gate passes.
+- [x] 3.3 Run final release verification and close out OpenSpec (`v3.0.0` published at `5516121` with 7/7 SLSA attestations, rendered `vsp.rb` attached to release, tap deferred while `HOMEBREW_TAP_REPO` unset).
+  - [x] Verify the tag release on all target platforms, check the published tarballs and `SHA256SUMS` attestations, and run the Homebrew install and audit gates (`v3.0.0` verified at `5516121` with 7/7 SLSA attestations and rendered `vsp.rb` attached; tap push deferred while `HOMEBREW_TAP_REPO` is unset).
+  - [x] Sync `openspec/specs/` and archive the completed change after the final gate passes.
