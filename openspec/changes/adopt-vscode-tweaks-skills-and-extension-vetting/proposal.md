@@ -37,7 +37,7 @@ Evidence: [`research/research-rust-symbol-navigation.md`](research/research-rust
 
 - Add the rust-analyzer refinements from the research: hover detail, inlay hints, completion filtering and `references.excludeTests` in the profile layer.
 - Remove keys that equal the pinned rust-analyzer default, keeping a short pinned-by-intent list with reasons.
-- Add opt-in packs for cargo-nextest runnables and for a "deep-dive" hint set.
+- Add packs for cargo-nextest runnables (opt-in or auto-detected via `.config/nextest.toml`) and for an opt-in "deep-dive" hint set.
 - Document per-workspace overrides for large workspaces instead of baking them into the baseline.
 - Add tab labels for `mod.rs`, `lib.rs` and `main.rs`, a coverage task, and the std source map for CodeLLDB once its key is verified.
 
@@ -66,11 +66,7 @@ Evidence: [`research/research-rust-symbol-navigation.md`](research/research-rust
 
 ### Extension-development skills
 
-- Add a four-skill suite for VS Code extension development (`vscode-extension-core`, `-ui`, `-language`, `-ship`) with lint scripts, guardrails and an evaluation set.
-
-### Rust semantic explorer
-
-- Add a prototype VS Code extension that shows workspace → package → target → module → type → member, built on `cargo metadata` and rust-analyzer document symbols.
+- Add a canonical 7-skill tree under `skills/`: 5 extension-development skills (`vscode-extension-core`, `vscode-extension-ui`, `vscode-extension-language`, `vscode-extension-ship`, `vscode-extension-ai-mcp`, with testing remaining in `ship`) packaged in a local 5-skill `chatSkills` VSIX, plus 2 repo-contributor skills outside the VSIX (a trimmed recovery of `5eeed49` `vscode-config` with an explicit coverage map calling `vsp dev validate` / `vsp diff`, and `vsp-profile-authoring`), with lint scripts, guardrails, an evaluation set, and `scripts/sync-skills.sh --check` mirroring only the 7 owned names.
 
 ## Capabilities
 
@@ -82,8 +78,7 @@ Evidence: [`research/research-rust-symbol-navigation.md`](research/research-rust
 - `editor-experience-settings`: opt-in experimental rendering and large-repository packs, and the adopt-or-reject record for evaluated workbench keys.
 - `extension-vetting`: manifest diffing, signature verification, update cooldown, allow-list generation, version-scoped compromise records, the metadata audit and activation audit.
 - `keybindings-management`: declarative, per-profile keybinding management with provenance and conflict reporting.
-- `extension-dev-skills`: the agent skill suite for building VS Code extensions, its guardrails and its evaluation contract.
-- `rust-semantic-explorer`: the tree view extension's data sources, tree shape, refresh behaviour and safety limits.
+- `extension-dev-skills`: the agent skill suite for building VS Code extensions and repo-contributor workflows, its guardrails, mirror contract and evaluation contract.
 
 ### Modified Capabilities
 
@@ -92,10 +87,10 @@ None. The specs under `openspec/specs/` describe the retired shell tooling; the 
 ## Impact
 
 - **Already landed:** commit `dea1d11` on `feat/rust-symbol-navigation` changed `packs/rust.jsonc`, its legacy mirror, both policy catalogs, the golden fixture and the changelog. Group 0 of `tasks.md` records it as done.
-- **Catalog and packs:** `catalog/policy.jsonc`, `catalog/setting-scopes.json`, `catalog/extensions.jsonc`, `vsp.lock.json`, `packs/rust.jsonc`, `packs/core-editor.jsonc`, `packs/ai-agents.jsonc`, `packs/ai-copilot.jsonc`, and new packs (`rust-nextest`, `rust-deep-dive`, `perf-experimental`, `large-repo`). The legacy `modules/` mirrors change with them.
+- **Catalog and packs:** `catalog/policy.jsonc`, `catalog/setting-scopes.json`, `catalog/extensions.jsonc`, `vsp.lock.json`, `packs/rust.jsonc`, `packs/core-editor.jsonc`, `packs/ai-agents.jsonc`, `packs/ai-copilot.jsonc`, and new packs (`rust-nextest`, `rust-deep-dive`, `perf-experimental`, `large-repo`). Existing 15 presets keep `modules/` / `profiles/` mirrors through this change, while new Groups 7–8 packs (`rust-nextest`, `rust-deep-dive`, `perf-experimental`, `large-repo`, keybindings) are Rust-only with zero new `modules/` directories.
 - **Engine:** `crates/vsp/` policy checks, the pack schema (new `keybindings` section), `sync` and the `vsp-plan/v1` planner, `doctor` categories, and `dev` subcommands for pins, audit and golden digests.
 - **Golden digests:** every pack edit re-baselines `crates/vsp/tests/fixtures/v2_1_golden_sha256.json`. Edits to `core-editor` and the AI packs move all 15 presets and the 22 legacy aliases. This ends the "frozen v2.1 checksums" guarantee recorded in the changelog and replaces it with a regenerated oracle.
-- **New trees:** a skills directory for the four skills and their evaluation set, and an `extensions/rust-semantic-explorer/` TypeScript project that the Rust workspace and release archives exclude.
-- **Dependencies:** network access to the Marketplace gallery and Open VSX APIs for the metadata audit (maintainer command only; offline runs report incomplete observation with exit `7`). Node.js for the extension prototype and the skill lint scripts, at development time only.
+- **New trees:** a `skills/` directory for the seven canonical skills (five packaged in the local `chatSkills` VSIX, two repo-contributor skills outside it) and their evaluation set.
+- **Dependencies:** network access to the Marketplace gallery and Open VSX APIs for the metadata audit (maintainer command only; offline runs report incomplete observation with exit `7`). Node.js for the skill lint scripts, at development time only.
 - **Users:** presets change behaviour for agent sessions (sandbox on, network off by default), TOML editing (Tombi), and Rust hovers and hints. `vsp doctor` gains findings that may fail `--strict` on existing installs until `extensions.autoUpdate` is migrated.
-- **Related changes:** `harden-extension-supply-chain` is superseded and its remaining tasks are not picked up here. `unify-vsp-cli-and-composition` owns the lock tiers this change extends.
+- **Related changes:** `harden-extension-supply-chain` is superseded and its remaining tasks are not picked up here. `unify-vsp-cli-and-composition` owns the lock tiers this change extends. `add-rust-semantic-explorer` holds the split-out Rust semantic explorer prototype (former Group 10).

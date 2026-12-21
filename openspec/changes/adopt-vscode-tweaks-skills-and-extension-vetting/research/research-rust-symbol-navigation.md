@@ -75,7 +75,7 @@ Bindings proposed on the day, not yet shipped because vsp has no keybindings cha
 
 ```json
 [
-  { "key": "ctrl+f12", "command": "editor.action.goToTypeDefinition", "when": "editorTextFocus" },
+  { "key": "ctrl+f12", "command": "editor.action.goToTypeDefinition", "when": "editorTextFocus && editorLangId == rust" },
   { "key": "ctrl+shift+d", "command": "rust-analyzer.childModules", "when": "editorTextFocus && editorLangId == rust" }
 ]
 ```

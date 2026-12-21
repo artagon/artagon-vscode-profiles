@@ -8,7 +8,7 @@ Define the agent skill suite for building VS Code extensions: what each skill co
 
 ### Requirement: Suite composition
 
-The repository SHALL provide four skills: `vscode-extension-core`, `vscode-extension-ui`, `vscode-extension-language` and `vscode-extension-ship`. Together they SHALL cover extension manifests, user interface, language features, and testing and publishing, and no topic SHALL be owned by two skills.
+The repository SHALL provide seven canonical skills under `skills/` with non-overlapping ownership: five extension skills (`vscode-extension-core`, `vscode-extension-ui`, `vscode-extension-language`, `vscode-extension-ship` with testing, and `vscode-extension-ai-mcp`) in a local 5-skill `chatSkills` VSIX, plus two contributor skills outside the VSIX (trimmed `5eeed49` `vscode-config` with a `vsp` coverage map, and `vsp-profile-authoring`).
 
 #### Scenario: An agent is asked to add a tree view
 - **GIVEN** an agent with the suite installed
@@ -26,6 +26,14 @@ The repository SHALL provide four skills: `vscode-extension-core`, `vscode-exten
 #### Scenario: An agent is asked to prepare a release
 - **WHEN** the user asks to test and package an extension
 - **THEN** the `vscode-extension-ship` skill is selected, which owns testing, packaging, registry publishing and packaging skills inside an extension.
+
+#### Scenario: An agent is asked to contribute an MCP server or chat tool
+- **WHEN** the user asks how to register a Language Model Tool or MCP server definition provider in an extension
+- **THEN** the `vscode-extension-ai-mcp` skill is selected.
+
+#### Scenario: A contributor asks to author a vsp pack or validate VS Code config
+- **WHEN** a repository contributor asks how to add a pack or validate settings in this repository
+- **THEN** `vsp-profile-authoring` or the trimmed recovered `vscode-config` skill (pointing to `vsp dev validate` and `vsp diff`) is selected, and neither is packaged in the `chatSkills` VSIX.
 
 ### Requirement: Skill structure
 
@@ -74,11 +82,11 @@ The skills SHALL instruct the agent never to publish an extension without an exp
 
 ### Requirement: Trigger precision
 
-The skills SHALL NOT be selected for tasks about agent customization files such as instructions, prompts, agent definitions or skill authoring.
+The five extension-development skills SHALL NOT be selected for tasks about agent customization files such as instructions, prompts, agent definitions or skill authoring.
 
 #### Scenario: User asks for a prompt file
 - **WHEN** the user asks the agent to write a `.prompt.md` file
-- **THEN** none of the four skills is selected.
+- **THEN** none of the five extension-development skills is selected.
 
 ### Requirement: Evaluation set
 
@@ -91,16 +99,20 @@ The suite SHALL ship with at least 20 evaluation prompts, each with deterministi
 
 ### Requirement: Mirror parity
 
-Agent-specific copies of the skills SHALL be generated from one canonical tree, and a check SHALL fail when a copy differs from it.
+Agent-specific copies of the seven owned skills SHALL be generated from the canonical `skills/` tree via `scripts/sync-skills.sh`. By default it SHALL target `.agents/skills/` and `.claude/skills/` (with configurable `--roots`), strictly managing ONLY the seven owned skill names and never modifying or deleting unrelated skills such as `openspec-*`. `scripts/sync-skills.sh --check` SHALL fail when any managed copy differs from `skills/`.
 
 #### Scenario: A mirror is edited by hand
-- **WHEN** a file under an agent-specific skills directory differs from the canonical tree
-- **THEN** the parity check fails and names the file.
+- **WHEN** a file under a managed mirror directory differs from the canonical tree
+- **THEN** `scripts/sync-skills.sh --check` fails and names the file.
+
+#### Scenario: Unrelated skills exist in target roots
+- **WHEN** `.agents/skills/openspec-explore` or another non-owned skill exists alongside the seven owned skills
+- **THEN** `scripts/sync-skills.sh` and `scripts/sync-skills.sh --check` leave it untouched.
 
 ### Requirement: Extension-contributed loading is verified locally
 
-The suite SHALL be loadable from an extension through the skills contribution point. This SHALL be verified with a locally built package that is not published to any registry.
+The five extension-development skills SHALL be loadable from an extension through the `chatSkills` contribution point in a local 5-skill VSIX (excluding the two repo-contributor skills). This SHALL be verified with a locally built package that is not published to any registry.
 
 #### Scenario: Local package is installed
-- **WHEN** the locally built package is installed in the baseline VS Code
-- **THEN** the four skills appear in the agent's skill list.
+- **WHEN** the locally built 5-skill package is installed in the baseline VS Code
+- **THEN** the five extension-development skills appear in the agent's skill list, and the two repo-contributor skills are absent from the package.

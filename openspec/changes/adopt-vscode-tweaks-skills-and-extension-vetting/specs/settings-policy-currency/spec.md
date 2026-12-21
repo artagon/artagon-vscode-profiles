@@ -40,7 +40,7 @@ The catalog SHALL record deprecated keys with the date after which they have no 
 
 ### Requirement: Value-level lints
 
-Validation SHALL reject values that the baseline VS Code no longer accepts or that opt out of a better default. It SHALL reject `extensions.autoUpdate` set to `true`, `false`, `"onlyEnabledExtensions"` or `"delayed"`, and SHALL reject `diffEditor.diffAlgorithm` or `mergeEditor.diffAlgorithm` set to `"advanced"` in a pack or preset.
+Validation of a pack or preset SHALL reject values that the baseline VS Code no longer accepts or that opt out of a better default. In a pack or preset, it SHALL reject `extensions.autoUpdate` set to `true`, `false`, `"onlyEnabledExtensions"` or `"delayed"`, and SHALL reject `diffEditor.diffAlgorithm` or `mergeEditor.diffAlgorithm` set to `"advanced"`.
 
 #### Scenario: A pack pins the legacy diff algorithm
 - **WHEN** a pack sets `diffEditor.diffAlgorithm` to `"advanced"`

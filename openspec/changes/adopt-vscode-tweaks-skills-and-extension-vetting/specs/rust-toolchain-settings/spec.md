@@ -120,12 +120,17 @@ A `rust-deep-dive` pack SHALL set `rust-analyzer.inlayHints.implicitDrops.enable
 
 ### Requirement: Large-workspace overrides are documented, not baseline
 
-The Rust documentation SHALL describe each rust-analyzer tunable that the research recommends only for large or unusual workspaces, with a user-config example for each. The `rust` pack SHALL NOT set those keys.
+The Rust documentation SHALL describe each rust-analyzer tunable recommended only for large or unusual workspaces (which the `rust` pack SHALL NOT set), and SHALL also document overriding `rust-analyzer.cargo.features` per workspace when features are mutually exclusive.
 
 #### Scenario: Documentation covers every tunable
 - **GIVEN** the tunables `rust-analyzer.procMacro.processes`, `rust-analyzer.check.workspace`, `rust-analyzer.check.targets`, `rust-analyzer.check.overrideCommand`, `rust-analyzer.check.invocationStrategy`, `rust-analyzer.check.ignore`, `rust-analyzer.diagnostics.warningsAsHint`, `rust-analyzer.cargo.cfgs`, `rust-analyzer.cargo.extraEnv`, `rust-analyzer.files.exclude`, `rust-analyzer.vfs.extraIncludes` and `rust-analyzer.imports.granularity.enforce`
 - **WHEN** a maintainer checks the Rust documentation
 - **THEN** each tunable has a description and a user-config example, and none appears in the `rust` pack.
+
+#### Scenario: A user overrides `rust-analyzer.cargo.features` for mutually exclusive features
+- **GIVEN** the documented user-config example for overriding `rust-analyzer.cargo.features`
+- **WHEN** the user configures a specific feature list for a workspace with mutually exclusive features
+- **THEN** the workspace override replaces the `rust` pack's `"all"` default.
 
 #### Scenario: A user tunes a proc-macro-heavy workspace
 - **GIVEN** the documented user-config example for `rust-analyzer.procMacro.processes`

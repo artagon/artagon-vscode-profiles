@@ -6,7 +6,7 @@ See [proposal.md](proposal.md) for motivation and [research/README.md](research/
 
 - **Phase 0 has landed.** The Rust symbol-navigation settings are in commit `dea1d11`. This design records the choices made there (D21) and builds on what that edit exposed about digests and mirrors.
 - **Evidence is uneven.** The report marks each recommendation as checked, worth testing, or unverified. Nothing was run against VS Code 1.151 or against this tree.
-- **Pack edits move pinned digests.** `golden_parity.rs` asserts that the embedded packs and the legacy `modules/` tree compile to identical bytes, and that both match `v2_1_golden_sha256.json`. The last pack edit required five hand-computed digests.
+- **Pack edits move pinned digests.** `golden_parity.rs` asserts that the embedded packs and the legacy `modules/` tree compile to identical bytes for the existing 15 presets, and that both match `v2_1_golden_sha256.json`. Existing 15 presets keep `modules/` / `profiles/` mirrors through this change, while new Groups 7–8 opt-in packs (`rust-nextest`, `rust-deep-dive`, `perf-experimental`, `large-repo`, keybindings) are Rust-only with zero new `modules/` directories. The last pack edit required five hand-computed digests.
 - **AI settings never reach workspace files.** AI packs write the profile layer only, and a BATS test asserts zero AI leakage into `.vscode/settings.json`.
 - **Workspace settings override profile settings.** A key set in both layers takes the workspace value.
 - **The autonomy floor is built in.** `policy.rs` rejects any `chat.tools.*autoApprov*` key by presence, and the catalog can add rules but not weaken the floor.
@@ -24,8 +24,9 @@ See [proposal.md](proposal.md) for motivation and [research/README.md](research/
 
 **Non-Goals:**
 
-- Publishing any extension to the Marketplace or Open VSX. The explorer and the skills VSIX stay local builds.
-- Retiring the legacy `modules/` tree. That belongs to the v3 cutover.
+- Publishing any extension to the Marketplace or Open VSX. The skills VSIX stays a local build.
+- Retiring the legacy `modules/` tree for existing 15 presets. That belongs to a dedicated follow-up (`retire-legacy-modules-layout`).
+- Implementing the Rust semantic explorer prototype. That is split into `add-rust-semantic-explorer`.
 - Managing enterprise device policy. vsp emits a policy fragment; it does not install one.
 - Vetting Continue, Cline, Roo, Kilo, Amazon Q or Gemini Code Assist. They stay out of presets until a later change vets them.
 - Moving existing rust-analyzer display keys between layers. That needs its own compatibility review.
@@ -34,9 +35,9 @@ See [proposal.md](proposal.md) for motivation and [research/README.md](research/
 
 ### D1. One change, phased by evidence grade
 
-The work ships in three phases: adopt now (policy, deny-list, verified settings), validate then adopt (Tombi, nextest, experimental rendering, unverified keys), and build (keybindings, skills, explorer). Each phase lands its own tests and documentation.
+The work ships in three phases: adopt now (policy, deny-list, verified settings), validate then adopt (Tombi, nextest, experimental rendering, unverified keys), and build (keybindings and skills). Each phase lands its own tests and documentation.
 
-*Alternative:* eight changes, one per capability. Rejected because the phases share one digest re-baseline and one baseline bump, and splitting would re-baseline the same presets several times.
+*Alternative:* seven changes, one per capability. Rejected because the phases share one digest re-baseline and one baseline bump, and splitting would re-baseline the same presets several times.
 
 ### D2. A checked-in settings inventory decides whether a key is real
 
@@ -116,15 +117,11 @@ The pack schema gains `keybindings.profile`. Sync edits the profile's `keybindin
 
 ### D18. Skills have one canonical tree and generated mirrors
 
-The four skills live under `skills/`. A script mirrors them into `.agents/skills/` and `.claude/skills/` and has a `--check` mode for CI, the same pattern `apply-rust-policy.sh` uses for agent documents. A local, unpublished VSIX that contributes them through `chatSkills` is built once to confirm VS Code loads them.
+Seven canonical skills live under `skills/`: five extension-development skills (`vscode-extension-core`, `vscode-extension-ui`, `vscode-extension-language`, `vscode-extension-ship`, `vscode-extension-ai-mcp`, with testing remaining in `ship`) packaged in a local 5-skill `chatSkills` VSIX, plus two repo-contributor skills outside the VSIX (a trimmed recovery of `5eeed49` `vscode-config` with an explicit coverage map calling `vsp dev validate` / `vsp diff` and no retired Bash/awk validators, and `vsp-profile-authoring`). `scripts/sync-skills.sh --check` strictly manages ONLY these 7 owned skill names across `.agents/skills/` and `.claude/skills/` by default (with configurable `--roots`), never touching `openspec-*` or other unrelated skills. The local, unpublished 5-skill `chatSkills` VSIX is built once to confirm VS Code loads the extension-development skills.
 
-### D19. The explorer is an in-repo prototype
+### D19. Rust semantic explorer split out
 
-`extensions/rust-semantic-explorer/` holds the TypeScript project. The Cargo workspace, release archives and Homebrew formula exclude it. It reuses this repository's vetting pipeline for its own dependencies.
-
-### D20. Explorer data comes from Cargo and rust-analyzer, never a second server
-
-`cargo metadata --no-deps` supplies workspace, package and target nodes. Module, type and member nodes come from `vscode.executeDocumentSymbolProvider`. Module-file resolution uses `vscode.executeDefinitionProvider` if the validation spike confirms it handles `#[path]`, and falls back to path conventions otherwise. rustdoc JSON is an optional view that is off by default. The extension does not spawn Cargo in an untrusted workspace.
+The Rust semantic explorer prototype (former Group 10) is split into its own OpenSpec change (`add-rust-semantic-explorer`) and excluded from `adopt-*`.
 
 ### D21. Symbol-navigation settings live in the `rust` pack
 
@@ -145,19 +142,18 @@ The four rust-analyzer keys go in the `rust` pack's workspace block. The four wo
 - [Keybinding conflicts with a user's own bindings] → vsp never removes or rewrites an entry it did not write, and reports conflicts instead of overriding.
 - [Signature verification proves infeasible outside VS Code] → The requirement is conditional and the pin is reported as signature-unverified.
 - [An incident ID is wrong and vsp uninstalls a legitimate extension] → No ID is added without a primary advisory, and version-scoped records limit removal to the affected release.
-- [Scope: eight capabilities in one change] → Phases are independent; the build phase can be deferred without blocking the first two.
+- [Scope: seven capabilities in one change] → Phases are independent; the build phase can be deferred without blocking the first two.
 
 ## Migration Plan
 
 0. **Phase 0, landed.** Rust symbol navigation, in `dea1d11`. Nothing further to deploy.
 1. **Phase 1, adopt now.** Land the inventory, the golden command, the baseline bump, forbidden and deprecated keys, value lints, deny-list additions as warnings, the agent defaults, the verified rust-analyzer keys, and manifest diffing. Re-baseline once.
 2. **Phase 2, validate then adopt.** Run the validation tasks. Land the Tombi swap, the opt-in packs, the verified workbench keys and the signature step according to the results. Promote deny-list warnings to errors. Re-baseline once.
-3. **Phase 3, build.** Land keybindings management, the skill suite and the explorer prototype.
+3. **Phase 3, build.** Land keybindings management and the skill suite.
 
 **Rollback:** each phase is a set of revertible commits. Reverting a pack edit and running `vsp dev golden --write` restores the previous digests. The `extensions.autoUpdate` expectation keeps accepting the legacy value for one minor release, so a rollback does not strand migrated users.
 
 ## Open Questions
 
-- Should the explorer move to its own repository before any public release? This does not affect the prototype.
 - Should the skills VSIX ever be published, or stay a local build?
-- After the v3 cutover retires `modules/`, should the golden oracle keep the 22 legacy alias digests?
+- After `retire-legacy-modules-layout` retires `modules/`, should the golden oracle keep the 22 legacy alias digests?
