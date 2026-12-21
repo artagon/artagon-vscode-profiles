@@ -8,10 +8,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   validate-and-test-ubuntu:
     name: Ubuntu (Bash, Zsh, Fish, ShellCheck, BATS, Rust)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6.0.2 commit SHA to mitigate supply-chain
@@ -91,6 +96,11 @@ jobs:
             modules/capabilities/rtk-terminal/scripts/rtk-init.fish; do
             fish -n "${s}"
           done
+
+      - name: Cache Rust build artifacts
+        # Pinned to Swatinem/rust-cache v2.9.3 commit SHA to mitigate supply-chain
+        # risk from a moved tag. Update the SHA when bumping versions.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run Rust test, clippy, rustdoc, release build, validate, and deterministic double-run dev dist
         run: |
@@ -204,6 +214,7 @@ jobs:
   validate-and-test-macos:
     name: macOS (Bash, Zsh, Fish, ShellCheck, BATS, Rust)
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -263,6 +274,11 @@ jobs:
             modules/capabilities/rtk-terminal/scripts/rtk-init.fish; do
             fish -n "${s}"
           done
+
+      - name: Cache Rust build artifacts
+        # Pinned to Swatinem/rust-cache v2.9.3 commit SHA to mitigate supply-chain
+        # risk from a moved tag. Update the SHA when bumping versions.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run Rust test, clippy, rustdoc, release build, validate, and deterministic double-run dev dist
         run: |

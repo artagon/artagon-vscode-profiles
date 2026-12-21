@@ -466,6 +466,7 @@
       "group": "Rust",
       "status": "compromised",
       "universal": true,
+      "advisory": "Koi Security GlassWorm Advisory (2025-10, JScearcy.rust-doc-viewer v4.2.1)",
       "notes": "SECURITY: v4.2.1 compromised in Oct 2025 GlassWorm campaign; auto-uninstall immediately"
     },
     "k--kato.intellij-idea-keybindings": {
@@ -843,6 +844,13 @@
       "group": "Web",
       "status": "active",
       "universal": true
+    },
+    "swellaby.vscode-rust-test-adapter": {
+      "publisher": "swellaby",
+      "group": "Rust",
+      "status": "retired",
+      "universal": true,
+      "notes": "Unmaintained Rust test adapter (stale ~5 years); rust-analyzer run/debug lenses handle tests natively"
     },
     "tamasfe.even-better-toml": {
       "publisher": "tamasfe",

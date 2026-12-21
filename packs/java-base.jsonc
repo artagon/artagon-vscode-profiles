@@ -35,7 +35,6 @@
       "java.jdt.ls.lombokSupport.enabled": true,
       "java.jdt.ls.vmargs": "-XX:+UseG1GC -XX:+UseStringDeduplication -XX:MaxGCPauseMillis=100 -Dsun.zip.disableMemoryMapping=true -Xms256m -Xmx4G -Xlog:disable",
       "java.jdt.ls.appcds.enabled": "on",
-      "java.jdt.ls.javac.enabled": "off",
       "java.sharedIndexes.enabled": "on",
       "java.autobuild.enabled": true,
       "java.maxConcurrentBuilds": 4,

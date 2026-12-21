@@ -131,13 +131,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Build release binary for ${{ matrix.target }}
+      - name: Install Rust target ${{ matrix.target }}
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           rustup target add "${TARGET}"
+
+      - name: Cache Rust build artifacts (${{ matrix.target }})
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary for ${{ matrix.target }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
           cargo build --release --locked --bin vsp --target "${TARGET}"
           ls -lh "target/${TARGET}/release/vsp"
 

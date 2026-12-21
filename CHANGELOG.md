@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+## [3.1.0] - 2026-12-21
+
+### Added
+
+- **Settings inventory & host audit (`vsp dev inventory` & `vsp doctor`):** Added self-sealed `catalog/settings-inventory.json` (VS Code `1.151.0` baseline, `2636` core keys, `103/103` pack extensions covered with `0` uncovered, `111` default keybindings), `vsp dev inventory --check|--write`, and `vsp doctor` checks for VS Code version skew (`>4` minors), host OS support, `extensions.autoUpdateDelay >= 24` hours, auto-update-delay-exempt publisher drift, lockfile `signatureStatus`, `impersonates` security alerts, and configured-sandbox host capability.
+- **Extension vetting & supply-chain admission (`vsp dev audit` & `vsp dev pins --refresh`):** Added offline/online `vsp dev audit` (Marketplace + Open VSX metadata, startup `*` activation checks, atomic `--out`, exit `7` on outage/offline), bounded VSIX manifest extraction (`16 MiB` / `16,384` ZIP entries / traversal guards), manifest change refusal requiring `--accept-manifest-changes`, `vsce-sign` signature verification persisted via optional `manifestFacts` and `signatureStatus` in `vsp.lock.json`, version-scoped `compromisedVersions` Step 0 removal, `supersededByBuiltin` planning and validation, compromise/impersonator `advisory` enforcement, and deterministic `extensions-allowed.json` emission in `vsp dev dist` (isolated from the 37 `.code-profile` bundles and `SHA256SUMS`).
+- **Rust pack intent & documentation:** Added `pinnedByIntent` pack schema validation surfaced in `vsp show --pack` and expanded `docs/rust.md` §15–§18 covering large-workspace tunables, `rust-analyzer.cargo.features` overrides, and the LCOV coverage workflow.
+- **Canonical VS Code extension development skills:** Authored 7 canonical skills under `skills/` (`vscode-config`, `vsp-profile-authoring`, `vscode-extension-{core,ui,language,ship,ai-mcp}`) synchronized cleanly to `.agents/skills/` and `.claude/skills/` via `scripts/sync-skills.sh --check|--write`.
+
+### Security
+
+- **Agent autonomy & policy currency:** Expanded `catalog/policy.jsonc` and `scripts/lib/catalog.sh` with 7 forbidden keys, 3 dated deprecated keys (`removeAfter: "2027-02-28"`), 13 parity-checked autonomy deny-list rules (including D5 strict boolean-`false` exception for `chat.tools.edits.autoApprove`, fail-closed regex pattern validation, `warnValues`, and audit-only `chat.useHooks`), wired catalog policy enforcement into `vsp sync` (`enforce_autonomy_gate`), and surfaced plain-text workspace autonomy findings in `vsp detect --explain` (including 0-toolchain workspaces).
+- **Default-profile `extensions.autoUpdate`:** Updated `vsp sync --user`, `catalog/policy.jsonc`, and `vsp doctor` to require `"extensions.autoUpdate": "off"` as primary while preserving a one-minor `v3.1.0` migration grace for legacy boolean `false`.
+- **AI-off completeness:** Ensure `--without ai-agents` and `--ai off` consistently set `"chat.disableAIFeatures": true`.
+
+### Changed
+
+- **Rust toolchain refinements:** Tuned `packs/rust.jsonc` (and `modules/toolchains/rust/`) for symbol navigation (`excludeImports`, `filterAdjacentDerives`, `cargo.features: "all"`, peek multiple implementations, Quick Open symbols, collapsed Outline, breadcrumb symbol sort order), hover detail, inlay/highlight hints, completion/reference filtering, `closureCaptureHints.enable: true` in workspace, `workbench.editor.customLabels.patterns` in profile, `coverage-gutters.manualCoverageFilePaths` + `rust: coverage` task, removed 47 locked defaults (pinning `rust-analyzer.diagnostics.experimental.enable` by intent), and retired `swellaby.vscode-rust-test-adapter`.
+- **`core-editor` & Java inventory cleanup:** Added `[diff].files.trimTrailingWhitespace: false`, restored `editor.accessibilitySupport: "auto"`, removed obsolete `java.jdt.ls.javac.enabled` and `maven.terminal.useJavaHome` keys absent from locked `redhat.java@1.59.2026112708` / `vscjava.vscode-maven@0.46.0` manifests, and re-baselined `v2_1_golden_{baseline,sha256}.json`.
+- **Developer workflow & CI optimization:** Added `kache` Cargo caching support (`v2.3.1`), fast `[profile.dev]` line-tables-only builds, and workspace lint hardening (`unsafe_code = "forbid"`).
+
 ## [3.0.0]
 
 Release target. See the [cutover checklist](openspec/changes/archive/2026-12-21-unify-vsp-cli-and-composition/tasks.md#phase-3-legacy-retirement-homebrew-launch--final-cutover-v300) for implementation and publication status.

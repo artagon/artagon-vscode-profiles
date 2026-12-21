@@ -1,32 +1,44 @@
 //! Read-only environment, catalog, lockfile, Default-profile security, user-configuration,
 //! and parallelized live VS Code auditor powering `vsp doctor [--strict]`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::exit_codes::{ExitCode, VspError};
 use crate::jsonc::parse_jsonc_value;
-use crate::model::{ExtensionStatus, JsonValueType, TypedJsonValue, WorkspaceCatalog};
-use crate::policy::validate_repository;
+use crate::model::{JsonValueType, TypedJsonValue, WorkspaceCatalog};
+use crate::policy::{
+    audit_workspace_autonomy_settings, is_legacy_autoupdate_false, validate_repository,
+};
 use crate::provenance::{load_profile_provenance, ProfileProvenance};
-use crate::schema_loader::{LockEntry, LockEntryStatus, Tier1Lock, Tier2Lock};
+use crate::schema_loader::{LockEntry, LockEntryStatus, LockfileManifest, Tier1Lock, Tier2Lock};
 use crate::settings::RuntimeSettings;
-use crate::types::ProfileName;
+use crate::types::{CleanSemver, ProfileName};
 use crate::user_config::{ExtensionTrustTier, UserConfig, UserOverlay, USER_UNLOCKED_LABEL};
 use crate::vscode::{
-    find_code_binary, list_installed_extensions, list_storage_profiles,
-    resolve_vscode_store_with_settings, InstalledExtension,
+    find_code_binary, find_storage_profile_location, list_installed_extensions,
+    list_storage_profiles, resolve_vscode_store_with_settings, run_code_command,
+    InstalledExtension,
 };
-use crate::vsix::{load_lockfile_strict, MAX_VSIX_WORKERS};
+use crate::vsix::{
+    evaluate_auto_update_delay, find_exempt_publisher_drifts,
+    is_auto_update_delay_exempt_publisher, load_lockfile_strict, SignatureStatus, MAX_VSIX_WORKERS,
+};
 
 const OPTIONAL_RTK_NOT_ENABLED_MSG: &str = "optional rtk-terminal wrappers not enabled";
+
+/// Maximum allowed minor-version delta between the installed VS Code host binary and the
+/// declared policy baseline before `vsp doctor` emits a version-skew warning.
+pub const MAX_ALLOWED_VSCODE_MINOR_DRIFT: u64 = 4;
 
 /// Severity of an individual [`DoctorCheck`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -56,6 +68,8 @@ pub enum DoctorCategory {
     DefaultProfile,
     /// Live extension enumeration across Default and named profiles (`"extensions"`).
     Extensions,
+    /// Host operating system and VS Code baseline compatibility check (`"host"`).
+    Host,
     /// Unified `vsp.lock.json` integrity and pending pin summary (`"lockfile"`).
     Lockfile,
     /// Pin override (`ARTAGON_VSCODE_PINS_FILE`) or installed pin version drift (`"pins"`).
@@ -83,6 +97,7 @@ impl DoctorCategory {
             Self::Code => "code",
             Self::DefaultProfile => "default-profile",
             Self::Extensions => "extensions",
+            Self::Host => "host",
             Self::Lockfile => "lockfile",
             Self::Pins => "pins",
             Self::Provenance => "provenance",
@@ -278,6 +293,473 @@ pub fn run_doctor(
     run_doctor_with_options(catalog, vscode_data_dir, strict, None)
 }
 
+/// Observed host operating system metadata evaluated by [`evaluate_host_os_support`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostOsInfo {
+    /// Normalized OS family (`"macos"`, `"linux"`, or `"windows"`).
+    pub os: String,
+    /// OS release version string (for example `"15.3"` on macOS or `"ubuntu-24.04"` on Linux).
+    pub release: String,
+    /// CPU architecture (for example `"aarch64"`, `"arm64"`, `"x86_64"`, or `"armv7l"`).
+    pub arch: String,
+}
+
+impl HostOsInfo {
+    /// Parses a colon-delimited test override specification `"<os>:<release>:<arch>"`.
+    #[must_use]
+    pub fn parse_spec(raw: &str) -> Option<Self> {
+        let mut parts = raw.trim().splitn(3, ':');
+        let os = parts.next()?.trim().to_ascii_lowercase();
+        let release = parts.next()?.trim().to_string();
+        let arch = parts.next()?.trim().to_ascii_lowercase();
+        if os.is_empty() || release.is_empty() || arch.is_empty() {
+            return None;
+        }
+        Some(Self { os, release, arch })
+    }
+}
+
+/// Evaluates whether an installed VS Code host version has drifted more than
+/// [`MAX_ALLOWED_VSCODE_MINOR_DRIFT`] (4) minor versions ahead of or behind `baseline_version`.
+///
+/// Returns `None` if either version string cannot be parsed as `MAJOR.MINOR.PATCH`.
+#[must_use]
+pub fn evaluate_vscode_version_skew(
+    host_version: &str,
+    baseline_version: &str,
+) -> Option<(CheckSeverity, String)> {
+    let host = CleanSemver::parse(host_version).ok()?;
+    let base = CleanSemver::parse(baseline_version).ok()?;
+    let host_str = host.to_string();
+    let base_str = base.to_string();
+    let (h_maj, h_min) = parse_major_minor(&host_str)?;
+    let (b_maj, b_min) = parse_major_minor(&base_str)?;
+
+    if h_maj > b_maj {
+        return Some((
+            CheckSeverity::Warn,
+            format!(
+                "installed VS Code {host} is ahead of policy baseline {base} (> {MAX_ALLOWED_VSCODE_MINOR_DRIFT} minor versions); review policy baseline"
+            ),
+        ));
+    }
+    if h_maj < b_maj {
+        return Some((
+            CheckSeverity::Warn,
+            format!(
+                "installed VS Code {host} is behind policy baseline {base} (> {MAX_ALLOWED_VSCODE_MINOR_DRIFT} minor versions); upgrade VS Code"
+            ),
+        ));
+    }
+    if h_min > b_min.saturating_add(MAX_ALLOWED_VSCODE_MINOR_DRIFT) {
+        let delta = h_min - b_min;
+        return Some((
+            CheckSeverity::Warn,
+            format!(
+                "installed VS Code {host} is {delta} minor version(s) ahead of policy baseline {base} (> {MAX_ALLOWED_VSCODE_MINOR_DRIFT} minors); review policy baseline"
+            ),
+        ));
+    }
+    if b_min > h_min.saturating_add(MAX_ALLOWED_VSCODE_MINOR_DRIFT) {
+        let delta = b_min - h_min;
+        return Some((
+            CheckSeverity::Warn,
+            format!(
+                "installed VS Code {host} is {delta} minor version(s) behind policy baseline {base} (> {MAX_ALLOWED_VSCODE_MINOR_DRIFT} minors); upgrade VS Code"
+            ),
+        ));
+    }
+    Some((
+        CheckSeverity::Pass,
+        format!(
+            "installed VS Code {host} is within {MAX_ALLOWED_VSCODE_MINOR_DRIFT} minor versions of policy baseline {base}"
+        ),
+    ))
+}
+
+/// Evaluates whether the host operating system release in `host` is supported by the VS Code
+/// `baseline_version` (for example `1.151.0`).
+///
+/// When unsupported, emits [`CheckSeverity::Warn`] naming both the host OS release and the
+/// last VS Code version that supported it.
+#[must_use]
+pub fn evaluate_host_os_support(
+    host: &HostOsInfo,
+    baseline_version: &str,
+) -> (CheckSeverity, String) {
+    match host.os.as_str() {
+        "macos" | "darwin" => {
+            if let Some(major) = parse_leading_u64(&host.release) {
+                let last_supported = match major {
+                    0..=10 => Some("1.97"),
+                    11 => Some("1.106"),
+                    12 => Some("1.116"),
+                    13 | 14 => Some("1.150"),
+                    _ => None,
+                };
+                if let Some(last_ver) = last_supported {
+                    return (
+                        CheckSeverity::Warn,
+                        format!(
+                            "host OS macOS {} ({}) is no longer supported by VS Code baseline {baseline_version} (last supported VS Code release: {last_ver})",
+                            host.release, host.arch
+                        ),
+                    );
+                }
+            }
+            (
+                CheckSeverity::Pass,
+                format!(
+                    "host OS macOS {} ({}) is supported by VS Code baseline {baseline_version}",
+                    host.release, host.arch
+                ),
+            )
+        }
+        "linux" => {
+            let is_arm32 =
+                host.arch.starts_with("arm") && host.arch != "arm64" && host.arch != "aarch64";
+            if is_arm32 {
+                return (
+                    CheckSeverity::Warn,
+                    format!(
+                        "host OS Linux {} ({}) is no longer supported by VS Code baseline {baseline_version} (last supported VS Code release: 1.150)",
+                        host.release, host.arch
+                    ),
+                );
+            }
+            if is_unsupported_linux_release(&host.release) {
+                return (
+                    CheckSeverity::Warn,
+                    format!(
+                        "host OS Linux {} ({}) is no longer supported by VS Code baseline {baseline_version} (last supported VS Code release: 1.85)",
+                        host.release, host.arch
+                    ),
+                );
+            }
+            (
+                CheckSeverity::Pass,
+                format!(
+                    "host OS Linux {} ({}) is supported by VS Code baseline {baseline_version}",
+                    host.release, host.arch
+                ),
+            )
+        }
+        "windows" | "win32" => {
+            if let Some(major) = parse_leading_u64(&host.release) {
+                if major < 10 {
+                    return (
+                        CheckSeverity::Warn,
+                        format!(
+                            "host OS Windows {} ({}) is no longer supported by VS Code baseline {baseline_version} (last supported VS Code release: 1.85)",
+                            host.release, host.arch
+                        ),
+                    );
+                }
+            }
+            (
+                CheckSeverity::Pass,
+                format!(
+                    "host OS Windows {} ({}) is supported by VS Code baseline {baseline_version}",
+                    host.release, host.arch
+                ),
+            )
+        }
+        _ => (
+            CheckSeverity::Pass,
+            format!(
+                "host OS {} {} ({}) observed against VS Code baseline {baseline_version}",
+                host.os, host.release, host.arch
+            ),
+        ),
+    }
+}
+
+fn parse_major_minor(clean_semver: &str) -> Option<(u64, u64)> {
+    let mut parts = clean_semver.split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next()?.parse::<u64>().ok()?;
+    Some((maj, min))
+}
+
+fn parse_leading_u64(raw: &str) -> Option<u64> {
+    let digits: String = raw
+        .trim()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+fn is_unsupported_linux_release(release: &str) -> bool {
+    let lower = release.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("glibc-") {
+        if let Some((maj, min)) = parse_major_minor(rest) {
+            return (maj, min) < (2, 28);
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("ubuntu-") {
+        if let Some(maj) = parse_leading_u64(rest) {
+            return maj < 20;
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("debian-") {
+        if let Some(maj) = parse_leading_u64(rest) {
+            return maj < 10;
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("centos-") {
+        if let Some(maj) = parse_leading_u64(rest) {
+            return maj < 8;
+        }
+    }
+    false
+}
+
+/// Detects host OS release and architecture, honoring an optional `VSP_TEST_HOST_OS`
+/// (`"<os>:<release>:<arch>"`) override for deterministic offline testing.
+#[must_use]
+pub fn detect_host_os_info() -> Option<HostOsInfo> {
+    if let Ok(raw) = std::env::var("VSP_TEST_HOST_OS") {
+        if !raw.trim().is_empty() {
+            return HostOsInfo::parse_spec(&raw);
+        }
+    }
+    let arch = std::env::consts::ARCH.to_string();
+    if cfg!(target_os = "macos") {
+        let out = Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let release = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if release.is_empty() {
+            return None;
+        }
+        return Some(HostOsInfo {
+            os: "macos".to_string(),
+            release,
+            arch,
+        });
+    }
+    if cfg!(target_os = "linux") {
+        let release = fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|raw| parse_linux_os_release(&raw))
+            .unwrap_or_else(|| "unknown".to_string());
+        return Some(HostOsInfo {
+            os: "linux".to_string(),
+            release,
+            arch,
+        });
+    }
+    if cfg!(target_os = "windows") {
+        return Some(HostOsInfo {
+            os: "windows".to_string(),
+            release: "10".to_string(),
+            arch,
+        });
+    }
+    None
+}
+
+fn parse_linux_os_release(raw: &str) -> Option<String> {
+    let mut id = None;
+    let mut version_id = None;
+    for line in raw.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("ID=") {
+            id = Some(v.trim_matches('"').to_ascii_lowercase());
+        } else if let Some(v) = line.strip_prefix("VERSION_ID=") {
+            version_id = Some(v.trim_matches('"').to_string());
+        }
+    }
+    match (id, version_id) {
+        (Some(distro), Some(ver)) if !distro.is_empty() && !ver.is_empty() => {
+            Some(format!("{distro}-{ver}"))
+        }
+        (Some(distro), None) if !distro.is_empty() => Some(distro),
+        _ => None,
+    }
+}
+
+fn probe_code_version(code_bin: &Path) -> Option<String> {
+    let mut cmd = Command::new(code_bin);
+    cmd.arg("--version");
+    let out = run_code_command(&mut cmd, "code --version").ok()?;
+    if !out.success {
+        return None;
+    }
+    let first_line = out.stdout.lines().find(|l| !l.trim().is_empty())?.trim();
+    CleanSemver::parse(first_line).ok().map(|v| v.to_string())
+}
+
+fn catalog_baseline_vscode_version(catalog: &WorkspaceCatalog) -> Option<&str> {
+    catalog
+        .policy
+        .as_ref()
+        .map(|p| p.vscode_version.as_str())
+        .or_else(|| {
+            catalog
+                .setting_scopes
+                .as_ref()
+                .map(|s| s.vscode_version.as_str())
+        })
+}
+
+/// Host agent-sandbox availability state used by `vsp doctor` to verify whether a profile
+/// enabling `chat.agent.sandbox.enabled: "on"` can be enforced on the current host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxHostCapability {
+    /// `true` when the host can provide VS Code's built-in agent sandbox.
+    pub available: bool,
+    /// Short description of the detected backend or why the sandbox is unavailable.
+    pub detail: String,
+}
+
+/// Detects whether the current host provides VS Code's agent sandbox (`sandbox-exec` on macOS,
+/// `bwrap` on Linux; unavailable on Windows), honoring optional `VSP_TEST_SANDBOX_AVAILABLE=0|1`
+/// for deterministic offline testing.
+#[must_use]
+pub fn detect_sandbox_capability(host_os: Option<&HostOsInfo>) -> SandboxHostCapability {
+    if let Ok(raw) = std::env::var("VSP_TEST_SANDBOX_AVAILABLE") {
+        let trimmed = raw.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return SandboxHostCapability {
+                available: true,
+                detail: "test override enabled".to_string(),
+            };
+        }
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return SandboxHostCapability {
+                available: false,
+                detail: "test override disabled".to_string(),
+            };
+        }
+    }
+    let os_name = host_os
+        .map(|h| h.os.to_ascii_lowercase())
+        .unwrap_or_else(|| std::env::consts::OS.to_ascii_lowercase());
+    match os_name.as_str() {
+        "macos" | "darwin" => {
+            if Path::new("/usr/bin/sandbox-exec").is_file() {
+                SandboxHostCapability {
+                    available: true,
+                    detail: "macOS sandbox-exec available".to_string(),
+                }
+            } else {
+                SandboxHostCapability {
+                    available: false,
+                    detail: "macOS /usr/bin/sandbox-exec not found".to_string(),
+                }
+            }
+        }
+        "linux" => {
+            if which::which("bwrap").is_ok() {
+                SandboxHostCapability {
+                    available: true,
+                    detail: "Linux bubblewrap (bwrap) available".to_string(),
+                }
+            } else {
+                SandboxHostCapability {
+                    available: false,
+                    detail: "Linux bubblewrap (bwrap) not found on PATH".to_string(),
+                }
+            }
+        }
+        other => SandboxHostCapability {
+            available: false,
+            detail: format!("VS Code agent sandbox is unsupported on {other}"),
+        },
+    }
+}
+
+/// Audits a workspace's `.vscode/settings.json` strictly read-only against the autonomy
+/// deny-list and records any findings into `report` under [`DoctorCategory::Security`].
+///
+/// Never modifies the workspace settings file.
+pub fn audit_workspace_autonomy(
+    catalog: &WorkspaceCatalog,
+    workspace_root: &Path,
+    report: &mut DoctorReport,
+) {
+    let audit = audit_workspace_autonomy_settings(catalog, workspace_root);
+    for v in audit.violations {
+        report.record(
+            CheckSeverity::Warn,
+            DoctorCategory::Security,
+            format!(
+                "workspace autonomy finding ({}): {} (workspace settings override profile defaults; file untouched)",
+                v.source, v.message
+            ),
+        );
+    }
+    for w in audit.warnings {
+        report.record(
+            CheckSeverity::Warn,
+            DoctorCategory::Security,
+            format!(
+                "workspace autonomy advisory ({}): {} (file untouched)",
+                w.source, w.message
+            ),
+        );
+    }
+}
+
+/// Evaluates whether any profile setting `chat.agent.sandbox.enabled: "on"` can be satisfied
+/// by `capability`, recording a [`CheckSeverity::Warn`] under [`DoctorCategory::Host`] when
+/// the configured sandbox is not available on this host.
+pub fn evaluate_profile_sandbox_support(
+    profile_name: &str,
+    settings_path: &Path,
+    capability: &SandboxHostCapability,
+    report: &mut DoctorReport,
+) {
+    if !settings_path.is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(settings_path) else {
+        return;
+    };
+    let Ok(Value::Object(obj)) = parse_jsonc_value(&raw, &settings_path.display().to_string())
+    else {
+        return;
+    };
+    let sandbox_on = obj
+        .get("chat.agent.sandbox.enabled")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("on"));
+    if !sandbox_on {
+        return;
+    }
+    if capability.available {
+        report.record(
+            CheckSeverity::Pass,
+            DoctorCategory::Host,
+            format!(
+                "profile '{profile_name}' configures chat.agent.sandbox.enabled=on ({})",
+                capability.detail
+            ),
+        );
+    } else {
+        report.record(
+            CheckSeverity::Warn,
+            DoctorCategory::Host,
+            format!(
+                "profile '{profile_name}' sets chat.agent.sandbox.enabled=\"on\", but the configured sandbox is not available on this host ({})",
+                capability.detail
+            ),
+        );
+    }
+}
+
 /// Runs the full read-only `vsp doctor` audit with optional pre-loaded personal [`UserConfig`].
 #[must_use]
 pub fn run_doctor_with_options(
@@ -285,6 +767,51 @@ pub fn run_doctor_with_options(
     vscode_data_dir: Option<&Path>,
     strict: bool,
     user_config: Option<&UserConfig>,
+) -> DoctorReport {
+    let detected_host = detect_host_os_info();
+    run_doctor_with_host(
+        catalog,
+        vscode_data_dir,
+        strict,
+        user_config,
+        detected_host.as_ref(),
+    )
+}
+
+/// Runs the full read-only `vsp doctor` audit with an explicit [`HostOsInfo`] override
+/// (enabling deterministic offline host-support tests without mutating environment variables).
+#[must_use]
+pub fn run_doctor_with_host(
+    catalog: &WorkspaceCatalog,
+    vscode_data_dir: Option<&Path>,
+    strict: bool,
+    user_config: Option<&UserConfig>,
+    host_os: Option<&HostOsInfo>,
+) -> DoctorReport {
+    let sandbox_cap = detect_sandbox_capability(host_os);
+    run_doctor_with_host_and_sandbox(
+        catalog,
+        vscode_data_dir,
+        strict,
+        user_config,
+        host_os,
+        Some(&sandbox_cap),
+        None,
+    )
+}
+
+/// Runs the full read-only `vsp doctor` audit with explicit [`HostOsInfo`],
+/// [`SandboxHostCapability`], and optional workspace root overrides for deterministic offline
+/// testing without mutating process-global state.
+#[must_use]
+pub fn run_doctor_with_host_and_sandbox(
+    catalog: &WorkspaceCatalog,
+    vscode_data_dir: Option<&Path>,
+    strict: bool,
+    user_config: Option<&UserConfig>,
+    host_os: Option<&HostOsInfo>,
+    sandbox_capability: Option<&SandboxHostCapability>,
+    workspace_root: Option<&Path>,
 ) -> DoctorReport {
     let settings = RuntimeSettings::from_env();
     let mut report = DoctorReport {
@@ -321,6 +848,13 @@ pub fn run_doctor_with_options(
         );
     }
 
+    // 1b. Host OS support check against declared VS Code policy baseline.
+    let baseline_vscode = catalog_baseline_vscode_version(catalog);
+    if let (Some(host), Some(baseline)) = (host_os, baseline_vscode) {
+        let (sev, msg) = evaluate_host_os_support(host, baseline);
+        report.record(sev, DoctorCategory::Host, msg);
+    }
+
     // 2. Unified fail-closed `vsp.lock.json` audit + ARTAGON_VSCODE_PINS_FILE override warning.
     let pins_override = settings.pins_file_override.as_ref();
     if let Some(override_path) = pins_override {
@@ -335,6 +869,7 @@ pub fn run_doctor_with_options(
     }
 
     let mut locked_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut loaded_lockfile: Option<LockfileManifest> = None;
     match load_lockfile_strict(catalog) {
         Err(err) => {
             report.record(
@@ -346,6 +881,8 @@ pub fn run_doctor_with_options(
         Ok(Some(lockfile)) => {
             let mut pending_t1 = 0usize;
             let mut pending_t2 = 0usize;
+            let mut sig_unverified: Vec<String> = Vec::new();
+            let mut sig_failed: Vec<String> = Vec::new();
             for (id, entry) in &lockfile.extensions {
                 match entry {
                     LockEntry::Tier1(Tier1Lock::PendingRefresh { .. }) => {
@@ -355,6 +892,11 @@ pub fn run_doctor_with_options(
                         pending_t2 += 1;
                     }
                     LockEntry::Tier1(_) | LockEntry::Tier2(_) | LockEntry::Tier3 => {}
+                }
+                match entry.signature_status() {
+                    Some(SignatureStatus::Unverified) => sig_unverified.push(id.clone()),
+                    Some(SignatureStatus::Failed) => sig_failed.push(id.clone()),
+                    Some(SignatureStatus::Verified) | None => {}
                 }
                 if pins_override.is_none() && entry.status() == Some(LockEntryStatus::Verified) {
                     if let Some(ver) = entry.version() {
@@ -372,6 +914,25 @@ pub fn run_doctor_with_options(
                     lockfile.extensions.len()
                 ),
             );
+            for id in sig_failed {
+                report.record(
+                    CheckSeverity::Fail,
+                    DoctorCategory::Lockfile,
+                    format!("vsp.lock.json pin '{id}' recorded failed VSIX signature verification"),
+                );
+            }
+            if !sig_unverified.is_empty() {
+                report.record(
+                    CheckSeverity::Warn,
+                    DoctorCategory::Lockfile,
+                    format!(
+                        "vsp.lock.json signature-unverified pin(s) ({}): {}",
+                        sig_unverified.len(),
+                        sig_unverified.join(", ")
+                    ),
+                );
+            }
+            loaded_lockfile = Some(lockfile);
         }
         Ok(None) => {}
     }
@@ -395,6 +956,14 @@ pub fn run_doctor_with_options(
     if let Some(ref st) = store {
         let user_settings = st.user_dir.join("settings.json");
         audit_default_profile_settings(catalog, &user_settings, &mut report);
+    }
+
+    // 3b. Read-only workspace `.vscode/settings.json` autonomy audit (explicit workspace root
+    //     or current working directory when `.vscode/settings.json` is present).
+    if let Some(ws_root) = workspace_root {
+        audit_workspace_autonomy(catalog, ws_root, &mut report);
+    } else if let Ok(cwd) = std::env::current_dir() {
+        audit_workspace_autonomy(catalog, &cwd, &mut report);
     }
 
     // Collect and validate profile names + provenance upfront so both the conditional RTK wrapper
@@ -426,6 +995,21 @@ pub fn run_doctor_with_options(
             .collect(),
         None => vec![None; scan_profiles.len()],
     };
+
+    // 3c. Configured agent-sandbox host availability audit across Default + registered profiles.
+    if let (Some(ref st), Some(cap)) = (&store, sandbox_capability) {
+        for prof in &scan_profiles {
+            let settings_path = if prof.as_str() == "default" {
+                st.user_dir.join("settings.json")
+            } else if let Ok(Some(loc)) = find_storage_profile_location(&st.user_dir, prof.as_str())
+            {
+                st.user_dir.join("profiles").join(loc).join("settings.json")
+            } else {
+                continue;
+            };
+            evaluate_profile_sandbox_support(prof.as_str(), &settings_path, cap, &mut report);
+        }
+    }
 
     // 4. Conditional XDG RTK wrappers presence (supports both v2.2 `vsp/rtk` and legacy
     //    `artagon-vscode/rtk`). Only WARN when `defaults.rtkTerminal == true` or any synced
@@ -467,6 +1051,14 @@ pub fn run_doctor_with_options(
                 DoctorCategory::Code,
                 format!("tool available: {}", code_bin.display()),
             );
+
+            if let (Some(host_ver), Some(baseline)) =
+                (probe_code_version(&code_bin), baseline_vscode)
+            {
+                if let Some((sev, msg)) = evaluate_vscode_version_skew(&host_ver, baseline) {
+                    report.record(sev, DoctorCategory::Code, msg);
+                }
+            }
 
             if let Some(err_msg) = storage_enum_err {
                 report.incomplete_observation = true;
@@ -552,9 +1144,36 @@ pub fn run_doctor_with_options(
                             );
                         }
                         Ok(installed) => {
-                            for ext in installed {
+                            let exempt_drifts = if pins_override.is_none() {
+                                loaded_lockfile
+                                    .as_ref()
+                                    .map(|lf| find_exempt_publisher_drifts(&installed, lf))
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let exempt_drift_ids: BTreeSet<String> = exempt_drifts
+                                .iter()
+                                .map(|d| d.extension_id.clone())
+                                .collect();
+                            for drift in &exempt_drifts {
+                                report.record(
+                                    CheckSeverity::Warn,
+                                    DoctorCategory::Pins,
+                                    format!("profile '{prof}': {}", drift.message),
+                                );
+                            }
+
+                            let mut exempt_installed: Vec<String> = Vec::new();
+                            for ext in &installed {
+                                let ext_lc = ext.id.to_ascii_lowercase();
+                                if let Some((publisher, _)) = ext_lc.split_once('.') {
+                                    if is_auto_update_delay_exempt_publisher(publisher) {
+                                        exempt_installed.push(ext_lc.clone());
+                                    }
+                                }
                                 if let Some(rec) = catalog.extension_record(&ext.id) {
-                                    if rec.status == ExtensionStatus::Compromised {
+                                    let build_uninstall_hint = || {
                                         // A write to a `String` cannot fail.
                                         let mut hint = String::from("code");
                                         if let Some(ref dr) = st.data_root {
@@ -565,6 +1184,25 @@ pub fn run_doctor_with_options(
                                             let _ = write!(hint, " --profile '{prof}'");
                                         }
                                         let _ = write!(hint, " --uninstall-extension {}", ext.id);
+                                        hint
+                                    };
+                                    if let Some(imitated) = rec
+                                        .impersonates
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let hint = build_uninstall_hint();
+                                        report.record(
+                                            CheckSeverity::Fail,
+                                            DoctorCategory::Security,
+                                            format!(
+                                                "SECURITY: impersonating extension '{}' installed in profile '{}' (imitates '{}'; remove via: {hint})",
+                                                ext.id, prof, imitated
+                                            ),
+                                        );
+                                    } else if rec.requires_step0_removal(ext.version.as_deref()) {
+                                        let hint = build_uninstall_hint();
                                         report.record(
                                             CheckSeverity::Fail,
                                             DoctorCategory::Security,
@@ -575,14 +1213,13 @@ pub fn run_doctor_with_options(
                                         );
                                     }
                                 }
+                                if exempt_drift_ids.contains(&ext_lc) {
+                                    continue;
+                                }
                                 let expected_pin_ver = catalog
                                     .lookup_pin(&ext.id)
                                     .map(|p| p.version.as_str())
-                                    .or_else(|| {
-                                        locked_versions
-                                            .get(&ext.id.to_ascii_lowercase())
-                                            .map(String::as_str)
-                                    });
+                                    .or_else(|| locked_versions.get(&ext_lc).map(String::as_str));
                                 if let (Some(inst_ver), Some(pin_ver)) =
                                     (&ext.version, expected_pin_ver)
                                 {
@@ -597,6 +1234,19 @@ pub fn run_doctor_with_options(
                                         );
                                     }
                                 }
+                            }
+                            if !exempt_installed.is_empty() {
+                                exempt_installed.sort();
+                                exempt_installed.dedup();
+                                report.record(
+                                    CheckSeverity::Pass,
+                                    DoctorCategory::Extensions,
+                                    format!(
+                                        "profile '{prof}': {} installed extension(s) from extensions.autoUpdateDelay-exempt publishers ({})",
+                                        exempt_installed.len(),
+                                        exempt_installed.join(", ")
+                                    ),
+                                );
                             }
                         }
                     }
@@ -896,8 +1546,8 @@ fn audit_default_profile_settings(
         },
         ExpectationSpec {
             key: "extensions.autoUpdate".to_string(),
-            expected: TypedJsonValue::Boolean(false),
-            reason: "application-scope requires boolean false to prevent auto-updates advancing install-time VSIX pins".to_string(),
+            expected: TypedJsonValue::String("off".to_string()),
+            reason: "application-scope requires \"off\" (legacy boolean false accepted with migration warning in v3.1.0) to prevent auto-updates advancing install-time VSIX pins".to_string(),
         },
     ];
 
@@ -943,6 +1593,15 @@ fn audit_default_profile_settings(
                     format!("Default profile {} == {expected_disp}", spec.key),
                 );
             }
+            Some(actual) if is_legacy_autoupdate_false(&spec.key, actual) => {
+                // One-minor v3.1.0 migration grace: Default-profile check passes even under
+                // `--strict` while explicitly warning the user to migrate `false` -> `"off"`.
+                report.record(
+                    CheckSeverity::Pass,
+                    DoctorCategory::DefaultProfile,
+                    "Default profile extensions.autoUpdate == false (migration warning: legacy boolean false is accepted during v3.1.0; set \"off\" before v3.2.0)",
+                );
+            }
             Some(actual) => {
                 let vtype = json_value_type(actual);
                 let actual_disp = if matches!(spec.expected, TypedJsonValue::String(_)) {
@@ -975,6 +1634,48 @@ fn audit_default_profile_settings(
                     ),
                 );
             }
+        }
+    }
+
+    // Update cooldown expectation (`extensions.autoUpdateDelay >= 24` hours).
+    let auto_update_disabled = obj.get("extensions.autoUpdate").is_some_and(|val| {
+        val.as_str() == Some("off") || is_legacy_autoupdate_false("extensions.autoUpdate", val)
+    });
+    match obj.get("extensions.autoUpdateDelay") {
+        Some(actual) => {
+            let assessment = evaluate_auto_update_delay(Some(actual));
+            report.record(
+                if assessment.compliant {
+                    CheckSeverity::Pass
+                } else {
+                    CheckSeverity::Warn
+                },
+                DoctorCategory::DefaultProfile,
+                format!(
+                    "Default profile ({}): {}",
+                    settings_path.display(),
+                    assessment.message
+                ),
+            );
+        }
+        None if auto_update_disabled => {
+            report.record(
+                CheckSeverity::Pass,
+                DoctorCategory::DefaultProfile,
+                "Default profile extensions.autoUpdateDelay unset (auto-updates disabled via extensions.autoUpdate; set >= 24 hours if re-enabled)",
+            );
+        }
+        None => {
+            let assessment = evaluate_auto_update_delay(None);
+            report.record(
+                CheckSeverity::Warn,
+                DoctorCategory::DefaultProfile,
+                format!(
+                    "Default profile ({}): {}",
+                    settings_path.display(),
+                    assessment.message
+                ),
+            );
         }
     }
 }

@@ -1,0 +1,38 @@
+{
+  "skill_name": "vscode-extension-language",
+  "evals": [
+    {
+      "id": 1,
+      "name": "consume-rust-analyzer-symbols",
+      "prompt": "How can my VS Code extension read document symbols and workspace crate structure from rust-analyzer and Cargo without writing a Rust parser?",
+      "expectations": [
+        "Queries vscode.executeDocumentSymbolProvider for symbols.",
+        "Runs cargo metadata --no-deps --format-version 1 gated on vscode.workspace.isTrusted."
+      ],
+      "files": [],
+      "expected_output": "Queries vscode.executeDocumentSymbolProvider for symbols. Runs cargo metadata --no-deps --format-version 1 gated on vscode.workspace.isTrusted."
+    },
+    {
+      "id": 2,
+      "name": "lsp-client-lifecycle",
+      "prompt": "How should I wire up vscode-languageclient in activate() and deactivate() so the language server shuts down cleanly?",
+      "expectations": [
+        "Starts LanguageClient in activate(context) and pushes it onto context.subscriptions.",
+        "Calls client.stop() in deactivate()."
+      ],
+      "files": [],
+      "expected_output": "Starts LanguageClient in activate(context) and pushes it onto context.subscriptions. Calls client.stop() in deactivate()."
+    },
+    {
+      "id": 3,
+      "name": "resolve-rust-path-modules",
+      "prompt": "How do I resolve Rust #[path = \"...\"] module declarations to their target file URIs in an extension?",
+      "expectations": [
+        "Queries vscode.executeDefinitionProvider on the mod declaration.",
+        "Falls back to foo.rs / foo/mod.rs conventions when rust-analyzer has not indexed the file."
+      ],
+      "files": [],
+      "expected_output": "Queries vscode.executeDefinitionProvider on the mod declaration. Falls back to foo.rs / foo/mod.rs conventions when rust-analyzer has not indexed the file."
+    }
+  ]
+}

@@ -56,7 +56,10 @@ use crate::jsonc::parse_jsonc_value;
 use crate::model::{
     AiMode, ExtensionStatus, ProfileRecipe, ScopedOverrides, UxPreset, WorkspaceCatalog,
 };
-use crate::policy::check_autonomy_denylist;
+use crate::policy::{
+    check_autonomy_denylist, check_autonomy_denylist_detailed_with_policy,
+    check_deprecated_keys_at_date, flatten_setting_paths,
+};
 use crate::provenance::{ensure_no_symlink_components, write_file_atomic};
 use crate::resolver::{
     merge_json_object_into, recursive_object_multiply, resolve_profile_recipe, BundleAdditions,
@@ -189,6 +192,9 @@ pub struct UserProfileOverlay {
 pub struct UserOverlay {
     /// Resolved user profiles indexed by profile name.
     pub profiles: BTreeMap<String, UserProfileOverlay>,
+    /// Advisory policy warnings produced while validating user overrides (for example
+    /// deprecated keys used before their `removeAfter` date or `warnValues` migration notices).
+    pub warnings: Vec<String>,
 }
 
 impl UserOverlay {
@@ -927,7 +933,7 @@ pub fn parse_user_config(text: &str, path: &Path) -> VspResult<UserConfig> {
 }
 
 /// Adds each user profile to `catalog.profiles` as a [`ProfileRecipe`] and resolves its
-/// extra extensions against the catalog.
+/// extra extensions and override policy checks against the catalog.
 ///
 /// After this call, `vsp list`, `show`, `diff`, `sync`, `export`, and `open` resolve user
 /// profiles with the same code paths as catalog presets. Do not pass the changed catalog to
@@ -939,16 +945,52 @@ pub fn parse_user_config(text: &str, path: &Path) -> VspResult<UserConfig> {
 ///   pack, legacy alias, or `default`; `extends`, `with`, or `without` names an unknown
 ///   module; the module selection does not resolve; or an extra extension is superseded
 ///   or retired.
-/// - [`VspError::SafetyRefusal`] (exit `5`): an extra extension is compromised, removed, or
-///   has an unrecognized catalog status, or its publisher is blocked.
+/// - [`VspError::SafetyRefusal`] (exit `5`): an override sets a forbidden key, an expired
+///   deprecated key, or a catalog-denied autonomy rule; or an extra extension is compromised,
+///   removed, has an unrecognized catalog status, or its publisher is blocked.
 pub fn apply_user_config(
     catalog: &mut WorkspaceCatalog,
     config: &UserConfig,
+) -> VspResult<UserOverlay> {
+    let today = current_utc_iso_date();
+    apply_user_config_at_date(catalog, config, &today)
+}
+
+/// Same as [`apply_user_config`], evaluating deprecated-key removal dates against an explicit
+/// ISO-8601 calendar date (`YYYY-MM-DD`) for deterministic testing.
+///
+/// # Errors
+///
+/// Same as [`apply_user_config`].
+pub fn apply_user_config_at_date(
+    catalog: &mut WorkspaceCatalog,
+    config: &UserConfig,
+    today_iso: &str,
 ) -> VspResult<UserOverlay> {
     let label = config.path.display().to_string();
     let mut acc = ValidationAccumulator::new(format!("invalid user config {label}"));
     let mut overlay = UserOverlay::default();
     let mut recipes: Vec<ProfileRecipe> = Vec::new();
+
+    let baseline_version = catalog
+        .policy
+        .as_ref()
+        .map(|p| p.vscode_version.as_str())
+        .or_else(|| {
+            catalog
+                .setting_scopes
+                .as_ref()
+                .map(|s| s.vscode_version.as_str())
+        })
+        .unwrap_or("baseline");
+    let mut forbidden_keys: BTreeSet<&str> = BTreeSet::new();
+    if let Some(pol) = &catalog.policy {
+        forbidden_keys.extend(pol.forbidden_keys.iter().map(String::as_str));
+    }
+    if let Some(scopes) = &catalog.setting_scopes {
+        forbidden_keys.extend(scopes.forbidden_keys.iter().map(String::as_str));
+    }
+    let autonomy_policy = catalog.policy.as_ref().map(|p| &p.autonomy_deny_list);
 
     for (name, profile) in &config.profiles {
         let profile_path = FieldPath::from_key("profiles").with_key(name);
@@ -964,6 +1006,67 @@ pub fn apply_user_config(
                 "name collides with a catalog preset, pack, legacy alias, or 'default'",
             );
             continue;
+        }
+
+        let overrides_path = profile_path.with_key("overrides");
+        let where_ = format!("{label}: profiles.{name}.overrides");
+        for flat in flatten_setting_paths(&profile.overrides) {
+            if forbidden_keys.contains(flat.key.as_str()) {
+                acc.push(
+                    overrides_path.with_key(&flat.key),
+                    ValidationCode::PolicyViolation,
+                    ErrorClass::Safety,
+                    format!(
+                        "override key '{}' is forbidden for baseline VS Code {baseline_version}",
+                        flat.key
+                    ),
+                );
+            }
+        }
+        let autonomy_audit = check_autonomy_denylist_detailed_with_policy(
+            &Value::Object(profile.overrides.clone()),
+            &where_,
+            autonomy_policy,
+        );
+        if !autonomy_audit.violations.is_empty() {
+            let summary: Vec<String> = autonomy_audit
+                .violations
+                .into_iter()
+                .map(|v| v.message)
+                .collect();
+            acc.push(
+                overrides_path.clone(),
+                ValidationCode::AutonomyPolicy,
+                ErrorClass::Safety,
+                format!(
+                    "autonomy/exec-override deny-list violation: {}",
+                    summary.join("; ")
+                ),
+            );
+        }
+        for warn in autonomy_audit.warnings {
+            overlay.warnings.push(format!("{where_}: {}", warn.message));
+        }
+        let (dep_violations, dep_warnings) = check_deprecated_keys_at_date(
+            &profile.overrides,
+            catalog.policy.as_ref(),
+            &where_,
+            today_iso,
+        );
+        for v in dep_violations {
+            let p = v
+                .path
+                .as_deref()
+                .map_or_else(|| overrides_path.clone(), |k| overrides_path.with_key(k));
+            acc.push(
+                p,
+                ValidationCode::PolicyViolation,
+                ErrorClass::Safety,
+                v.message,
+            );
+        }
+        for w in dep_warnings {
+            overlay.warnings.push(format!("{where_}: {}", w.message));
         }
 
         let recipe = build_recipe(catalog, profile, &profile_path, &mut acc);
@@ -997,6 +1100,16 @@ pub fn apply_user_config(
     }
 
     Ok(overlay)
+}
+
+fn current_utc_iso_date() -> String {
+    let date = time::OffsetDateTime::now_utc().date();
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
 }
 
 /// Renders the commented starter configuration that `vsp init` writes.

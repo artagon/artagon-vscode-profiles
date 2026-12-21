@@ -122,7 +122,7 @@
   "editor.suggest.localityBonus": true,
   "editor.suggest.shareSuggestSelections": true,
   "editor.stickyTabStops": true,
-  "editor.accessibilitySupport": "off",
+  "editor.accessibilitySupport": "auto",
 
   "debug.inlineValues": "on",
   "search.smartCase": true,

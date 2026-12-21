@@ -9,6 +9,8 @@ User/sync/
 
 # Per-machine state — never commit
 .cache/
+# kache does not merge `.kache.toml` with `~/.config/kache/config.toml`; keep overrides local.
+.kache.toml
 .claude/settings.local.json
 .claude/settings.json
 .gemini/settings.local.json
@@ -16,6 +18,7 @@ User/sync/
 .agents/settings.local.json
 .ntm/
 scratch/
+/.vscode/
 /target/
 /dist/
 

@@ -249,6 +249,8 @@ fn typed_lockfile_manifest_round_trip_preserves_astra_a16_and_canonical_layout()
                             },
                         ),
                     ]),
+                    manifest_facts: None,
+                    signature_status: None,
                 }),
             ),
             (
@@ -262,6 +264,8 @@ fn typed_lockfile_manifest_round_trip_preserves_astra_a16_and_canonical_layout()
                     verified_at: Some(ts),
                     include_universal_target: true,
                     explicit_universal: true,
+                    manifest_facts: None,
+                    signature_status: None,
                 }),
             ),
         ]),

@@ -1585,7 +1585,7 @@ fn user_default_sync_preserves_comments_and_satisfies_doctor_strict() {
     assert_eq!(parsed["my.userFlag"], "keep");
     assert_eq!(parsed["telemetry.telemetryLevel"], "off");
     assert_eq!(parsed["security.workspace.trust.untrustedFiles"], "prompt");
-    assert_eq!(parsed["extensions.autoUpdate"], false);
+    assert_eq!(parsed["extensions.autoUpdate"], "off");
 
     // Doctor --strict MUST pass cleanly with both Default security keys and XDG vsp/rtk wrappers!
     let doc_strict = vsp_cmd()
@@ -1600,6 +1600,7 @@ fn user_default_sync_preserves_comments_and_satisfies_doctor_strict() {
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_CONFIG_HOME", xdg_config.path())
         .env("PATH", stub_bin.path())
+        .env("VSP_TEST_SANDBOX_AVAILABLE", "1")
         .output()
         .expect("doctor --strict");
     assert_eq!(

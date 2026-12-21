@@ -28,6 +28,20 @@
         "reveal": "always",
         "panel": "shared"
       }
+    },
+    {
+      "label": "rust: coverage",
+      "type": "shell",
+      "command": "cargo llvm-cov --workspace --all-features --lcov --output-path target/lcov.info",
+      "group": {
+        "kind": "test",
+        "isDefault": false
+      },
+      "problemMatcher": ["$rustc"],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      }
     }
   ]
 }

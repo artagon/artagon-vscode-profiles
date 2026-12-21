@@ -328,6 +328,7 @@ fn declarative_policy_drives_validation_without_weakening_safety_floor() {
         deny_true_keys: vec!["acme.yoloEnabled".to_string()],
         deny_values: BTreeMap::from([("acme.mode".to_string(), vec!["unrestricted".to_string()])]),
         deny_value_substrings: vec!["--no-sandbox-override".to_string()],
+        ..Default::default()
     };
     for payload in [
         json!({"acme.agent.tasks.autoRun": true}),

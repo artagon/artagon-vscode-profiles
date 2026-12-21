@@ -2,16 +2,20 @@
 //! connection pooling and per-hop HTTPS + host allowlist redirect validation, XDG VSIX
 //! cache verification, and `--repair-pins`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::exit_codes::{VspError, VspResult};
@@ -1431,6 +1435,58 @@ pub fn query_marketplace_extension_versions(
     Ok(out)
 }
 
+/// Version metadata together with optional VSIX package and signature archive URLs returned by
+/// [`query_marketplace_extension_version_assets`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketplaceVersionAssets {
+    /// Extension version string.
+    pub version: String,
+    /// Optional Marketplace target platform (`darwin-arm64`, `universal`, etc.).
+    pub target_platform: Option<String>,
+    /// Optional `VSIXPackage` download URL.
+    pub vsix_url: Option<String>,
+    /// Optional `VsixSignature` (`.sigzip`) download URL for `vsce-sign` verification.
+    pub signature_url: Option<String>,
+    /// Whether Marketplace marked this version as pre-release.
+    pub is_prerelease: bool,
+}
+
+/// Queries the Marketplace API for version entries including both `VSIXPackage` and
+/// `VsixSignature` asset URLs, reusing a caller-supplied [`ureq::Agent`].
+///
+/// # Errors
+///
+/// Returns [`VspError::IncompleteObservation`] (exit `7`) if the Marketplace API cannot be
+/// reached or returns a malformed response.
+pub fn query_marketplace_extension_version_assets(
+    agent: &ureq::Agent,
+    ext_id: &str,
+    api_url: &str,
+) -> VspResult<Vec<MarketplaceVersionAssets>> {
+    let mut request = ExtensionQueryRequest::for_vsix_versions(ext_id);
+    request
+        .asset_types
+        .push(crate::marketplace::ASSET_TYPE_VSIX_SIGNATURE.to_string());
+    let context = format!("'{ext_id}'");
+    let response = post_extension_query(agent, api_url, &request, &context)?;
+    let versions = response.first_extension_versions(ext_id)?;
+
+    let mut out = Vec::with_capacity(versions.len());
+    for ver in versions {
+        let Some(version) = ver.trimmed_version() else {
+            continue;
+        };
+        out.push(MarketplaceVersionAssets {
+            version: version.to_string(),
+            target_platform: ver.trimmed_target_platform().map(ToString::to_string),
+            vsix_url: ver.vsix_package_url().map(ToString::to_string),
+            signature_url: ver.vsix_signature_url().map(ToString::to_string),
+            is_prerelease: ver.is_prerelease(),
+        });
+    }
+    Ok(out)
+}
+
 /// Fetches a single extension's latest stable universal VSIX metadata from the Marketplace API.
 ///
 /// # Errors
@@ -1653,6 +1709,833 @@ fn format_sha256_hex(digest: impl AsRef<[u8]>) -> String {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
+}
+
+/// Maximum size (`16 MiB`) permitted when extracting `extension/package.json` or a `.sigzip`
+/// signature archive during VSIX admission checks.
+pub const MAX_VSIX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum ZIP entry count permitted inside a single VSIX archive during bounded manifest
+/// inspection (guards against zip-bomb entry floods).
+pub const MAX_VSIX_ZIP_ENTRIES: usize = 16_384;
+
+/// Minimum recommended `extensions.autoUpdateDelay` cooldown in hours (VS Code `1.151` policy).
+pub const MIN_AUTO_UPDATE_DELAY_HOURS: u64 = 24;
+
+/// Publishers exempted by VS Code from `extensions.autoUpdateDelay` cooldown enforcement.
+pub const EXEMPT_AUTO_UPDATE_PUBLISHERS: &[&str] = &[
+    "github",
+    "microsoft",
+    "ms-azuretools",
+    "ms-dotnettools",
+    "ms-python",
+    "ms-toolsai",
+    "ms-vscode",
+    "vscode",
+];
+
+/// Security-relevant manifest facts extracted from a pinned extension VSIX (`extension/package.json`
+/// plus ZIP entry scan for bundled native binaries).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ManifestFacts {
+    /// Sorted deduplicated `activationEvents` entries from `package.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activation_events: Vec<String>,
+    /// Optional `browser` entry point declared in `package.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
+    /// Sorted lowercase `extensionDependencies` declared in `package.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_dependencies: Vec<String>,
+    /// Sorted lowercase `extensionPack` members declared in `package.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_pack: Vec<String>,
+    /// Optional SPDX/upstream `license` field from `package.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Optional `main` entry point declared in `package.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
+    /// Sorted archive paths of bundled native binaries (`.node`, `.so`, `.dylib`, `.dll`, `.exe`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_binaries: Vec<String>,
+}
+
+impl ManifestFacts {
+    /// Returns `true` when the extension declares the eager `*` startup activation event.
+    #[must_use]
+    pub fn has_startup_activation(&self) -> bool {
+        self.activation_events.iter().any(|ev| ev.trim() == "*")
+    }
+}
+
+/// Structured diff between two [`ManifestFacts`] snapshots during a pin bump review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestDiff {
+    /// Newly added `activationEvents` entries.
+    pub added_activation_events: Vec<String>,
+    /// Newly added `extensionDependencies` entries (refused unless explicitly accepted).
+    pub added_dependencies: Vec<String>,
+    /// Newly added bundled native binary paths.
+    pub added_native_binaries: Vec<String>,
+    /// Newly added `extensionPack` members (refused unless explicitly accepted).
+    pub added_pack_members: Vec<String>,
+    /// Whether the `browser` entry point changed.
+    pub browser_changed: bool,
+    /// Whether the `main` entry point changed.
+    pub main_changed: bool,
+    /// Removed `activationEvents` entries.
+    pub removed_activation_events: Vec<String>,
+    /// Removed `extensionDependencies` entries.
+    pub removed_dependencies: Vec<String>,
+    /// Removed bundled native binary paths.
+    pub removed_native_binaries: Vec<String>,
+    /// Removed `extensionPack` members.
+    pub removed_pack_members: Vec<String>,
+}
+
+impl ManifestDiff {
+    /// Returns `true` when the new VSIX adds one or more `extensionDependencies` or
+    /// `extensionPack` members requiring explicit maintainer acceptance.
+    #[must_use]
+    pub fn has_unaccepted_additions(&self) -> bool {
+        !self.added_dependencies.is_empty() || !self.added_pack_members.is_empty()
+    }
+
+    /// Returns `true` when no tracked manifest field changed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added_activation_events.is_empty()
+            && self.added_dependencies.is_empty()
+            && self.added_native_binaries.is_empty()
+            && self.added_pack_members.is_empty()
+            && !self.browser_changed
+            && !self.main_changed
+            && self.removed_activation_events.is_empty()
+            && self.removed_dependencies.is_empty()
+            && self.removed_native_binaries.is_empty()
+            && self.removed_pack_members.is_empty()
+    }
+}
+
+fn run_bounded_unzip_stdout(
+    args: &[&std::ffi::OsStr],
+    max_bytes: u64,
+    context: &str,
+) -> VspResult<Vec<u8>> {
+    let mut child = Command::new("unzip")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            VspError::Operational(format!("vsix: failed to invoke unzip ({context}): {err}"))
+        })?;
+
+    let mut stdout_reader = child.stdout.take().ok_or_else(|| {
+        VspError::Operational(format!("vsix: failed to capture unzip stdout ({context})"))
+    })?;
+    let mut stderr_reader = child.stderr.take();
+
+    let mut buf = Vec::new();
+    stdout_reader
+        .by_ref()
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            let _ = child.kill();
+            let _ = child.wait();
+            VspError::Operational(format!(
+                "vsix: failed to read unzip output ({context}): {err}"
+            ))
+        })?;
+    if buf.len() as u64 > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(VspError::SafetyRefusal(format!(
+            "vsix: unzip output ({context}) exceeds maximum permitted size ({max_bytes} bytes)"
+        )));
+    }
+    drop(stdout_reader);
+
+    let mut err_buf = Vec::new();
+    if let Some(sr) = stderr_reader.take() {
+        let _ = sr.take(64 * 1024).read_to_end(&mut err_buf);
+    }
+    let status = child.wait().map_err(|err| {
+        VspError::Operational(format!("vsix: failed waiting on unzip ({context}): {err}"))
+    })?;
+    if !status.success() {
+        return Err(VspError::Operational(format!(
+            "vsix: unzip failed ({context}): {}",
+            String::from_utf8_lossy(&err_buf).trim()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Extracts bounded [`ManifestFacts`] from an on-disk VSIX archive using `unzip`.
+///
+/// Streams `unzip` stdout through a hard [`MAX_VSIX_MANIFEST_BYTES`] cap (terminating `unzip`
+/// immediately if exceeded), enforces archive entry bounds ([`MAX_VSIX_ZIP_ENTRIES`]), and
+/// rejects path-traversal (`..`) or absolute archive paths with [`VspError::SafetyRefusal`]
+/// (exit `5`).
+///
+/// # Errors
+///
+/// - [`VspError::SafetyRefusal`] (exit `5`): archive contains traversal/absolute entry paths,
+///   exceeds entry count limits, or `extension/package.json` exceeds [`MAX_VSIX_MANIFEST_BYTES`].
+/// - [`VspError::Operational`] (exit `1`): `unzip` fails or `extension/package.json` is missing
+///   or malformed JSON.
+pub fn extract_vsix_manifest_facts(vsix_path: &Path) -> VspResult<ManifestFacts> {
+    let list_bytes = run_bounded_unzip_stdout(
+        &[std::ffi::OsStr::new("-Z1"), vsix_path.as_os_str()],
+        MAX_VSIX_MANIFEST_BYTES,
+        &format!("list {}", vsix_path.display()),
+    )?;
+    let listing = String::from_utf8_lossy(&list_bytes);
+    let zip_entries: Vec<String> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    // Enforce entry-count and path-traversal guards BEFORE extracting any file from the archive.
+    if zip_entries.len() > MAX_VSIX_ZIP_ENTRIES {
+        return Err(VspError::SafetyRefusal(format!(
+            "vsix: archive exceeds maximum permitted entry count ({} > {MAX_VSIX_ZIP_ENTRIES})",
+            zip_entries.len()
+        )));
+    }
+    for entry in &zip_entries {
+        validate_safe_vsix_entry_path(entry)?;
+    }
+
+    let pkg_bytes = run_bounded_unzip_stdout(
+        &[
+            std::ffi::OsStr::new("-p"),
+            vsix_path.as_os_str(),
+            std::ffi::OsStr::new("extension/package.json"),
+        ],
+        MAX_VSIX_MANIFEST_BYTES,
+        &format!(
+            "extract extension/package.json from {}",
+            vsix_path.display()
+        ),
+    )?;
+    extract_vsix_manifest_facts_from_bytes(&pkg_bytes, &zip_entries)
+}
+
+/// Validates ZIP entry paths and parses `extension/package.json` bytes into [`ManifestFacts`].
+///
+/// # Errors
+///
+/// - [`VspError::SafetyRefusal`] (exit `5`): entry count exceeds [`MAX_VSIX_ZIP_ENTRIES`], any
+///   entry uses `..` traversal, leading `/` or `\`, or NUL bytes, or `package_json_bytes` exceeds
+///   [`MAX_VSIX_MANIFEST_BYTES`].
+/// - [`VspError::Operational`] (exit `1`): `package_json_bytes` is not valid JSON object syntax.
+pub fn extract_vsix_manifest_facts_from_bytes(
+    package_json_bytes: &[u8],
+    zip_entries: &[String],
+) -> VspResult<ManifestFacts> {
+    if zip_entries.len() > MAX_VSIX_ZIP_ENTRIES {
+        return Err(VspError::SafetyRefusal(format!(
+            "vsix: archive exceeds maximum permitted entry count ({} > {MAX_VSIX_ZIP_ENTRIES})",
+            zip_entries.len()
+        )));
+    }
+    if package_json_bytes.len() as u64 > MAX_VSIX_MANIFEST_BYTES {
+        return Err(VspError::SafetyRefusal(format!(
+            "vsix: extension/package.json exceeds maximum permitted size ({} > {MAX_VSIX_MANIFEST_BYTES} bytes)",
+            package_json_bytes.len()
+        )));
+    }
+
+    let mut native_binaries = BTreeSet::new();
+    for entry in zip_entries {
+        validate_safe_vsix_entry_path(entry)?;
+        if is_native_binary_entry(entry) {
+            native_binaries.insert(entry.clone());
+        }
+    }
+
+    let doc: Value = serde_json::from_slice(package_json_bytes).map_err(|err| {
+        VspError::Operational(format!("vsix: invalid extension/package.json JSON: {err}"))
+    })?;
+    let Some(obj) = doc.as_object() else {
+        return Err(VspError::Operational(
+            "vsix: extension/package.json root must be a JSON object".to_string(),
+        ));
+    };
+
+    let collect_strings = |key: &str, lowercase: bool| -> Vec<String> {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        if lowercase {
+                            s.to_ascii_lowercase()
+                        } else {
+                            s.to_string()
+                        }
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let opt_str = |key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    Ok(ManifestFacts {
+        activation_events: collect_strings("activationEvents", false),
+        browser: opt_str("browser"),
+        extension_dependencies: collect_strings("extensionDependencies", true),
+        extension_pack: collect_strings("extensionPack", true),
+        license: opt_str("license"),
+        main: opt_str("main"),
+        native_binaries: native_binaries.into_iter().collect(),
+    })
+}
+
+fn validate_safe_vsix_entry_path(entry: &str) -> VspResult<()> {
+    if entry.contains('\0')
+        || entry.starts_with('/')
+        || entry.starts_with('\\')
+        || entry.contains('\\')
+    {
+        return Err(VspError::SafetyRefusal(format!(
+            "vsix: unsafe archive entry path rejected: '{entry}'"
+        )));
+    }
+    if entry.split('/').any(|seg| seg == "..") {
+        return Err(VspError::SafetyRefusal(format!(
+            "vsix: path traversal archive entry rejected: '{entry}'"
+        )));
+    }
+    Ok(())
+}
+
+fn is_native_binary_entry(entry: &str) -> bool {
+    if entry.ends_with('/') {
+        return false;
+    }
+    let lower = entry.to_ascii_lowercase();
+    lower.ends_with(".node")
+        || lower.ends_with(".so")
+        || lower.ends_with(".dylib")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".exe")
+        || lower.contains(".so.")
+}
+
+/// Computes the structured [`ManifestDiff`] between `previous` and `next` [`ManifestFacts`].
+#[must_use]
+pub fn compare_manifest_facts(previous: &ManifestFacts, next: &ManifestFacts) -> ManifestDiff {
+    let diff_sets = |old: &[String], new: &[String]| -> (Vec<String>, Vec<String>) {
+        let old_set: BTreeSet<&str> = old.iter().map(String::as_str).collect();
+        let new_set: BTreeSet<&str> = new.iter().map(String::as_str).collect();
+        let added = new_set
+            .difference(&old_set)
+            .map(|s| (*s).to_string())
+            .collect();
+        let removed = old_set
+            .difference(&new_set)
+            .map(|s| (*s).to_string())
+            .collect();
+        (added, removed)
+    };
+
+    let (added_dependencies, removed_dependencies) = diff_sets(
+        &previous.extension_dependencies,
+        &next.extension_dependencies,
+    );
+    let (added_pack_members, removed_pack_members) =
+        diff_sets(&previous.extension_pack, &next.extension_pack);
+    let (added_activation_events, removed_activation_events) =
+        diff_sets(&previous.activation_events, &next.activation_events);
+    let (added_native_binaries, removed_native_binaries) =
+        diff_sets(&previous.native_binaries, &next.native_binaries);
+
+    ManifestDiff {
+        added_activation_events,
+        added_dependencies,
+        added_native_binaries,
+        added_pack_members,
+        browser_changed: previous.browser != next.browser,
+        main_changed: previous.main != next.main,
+        removed_activation_events,
+        removed_dependencies,
+        removed_native_binaries,
+        removed_pack_members,
+    }
+}
+
+/// Enforces manifest admission rules on a pin bump: refuses newly added `extensionDependencies`
+/// or `extensionPack` members with [`VspError::SafetyRefusal`] (exit `5`) unless
+/// `accept_changes` is `true`.
+///
+/// Returns `Ok(true)` when additions were present and explicitly accepted, or `Ok(false)` when
+/// no new dependencies or pack members were added.
+///
+/// # Errors
+///
+/// Returns [`VspError::SafetyRefusal`] (exit `5`) naming every added dependency and pack member
+/// when `accept_changes` is `false`.
+pub fn enforce_manifest_admission(
+    ext_id: &str,
+    diff: &ManifestDiff,
+    accept_changes: bool,
+) -> VspResult<bool> {
+    if !diff.has_unaccepted_additions() {
+        return Ok(false);
+    }
+    if accept_changes {
+        return Ok(true);
+    }
+    let mut parts = Vec::new();
+    if !diff.added_dependencies.is_empty() {
+        parts.push(format!(
+            "added extensionDependencies=[{}]",
+            diff.added_dependencies.join(", ")
+        ));
+    }
+    if !diff.added_pack_members.is_empty() {
+        parts.push(format!(
+            "added extensionPack=[{}]",
+            diff.added_pack_members.join(", ")
+        ));
+    }
+    Err(VspError::SafetyRefusal(format!(
+        "vsix: refusing pin bump for '{ext_id}' due to unaccepted manifest additions ({}); review the manifest diff and re-run with --accept-manifest-changes to accept",
+        parts.join("; ")
+    )))
+}
+
+/// Recorded cryptographic signature verification status for a pinned VSIX package.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum SignatureStatus {
+    /// Registry signature archive was cryptographically verified by `vsce-sign`.
+    Verified,
+    /// Signature verification failed (tampered package, invalid/revoked cert, or corrupt zip).
+    Failed,
+    /// Signature could not be verified (no verifier binary on host or no signature published).
+    Unverified,
+}
+
+impl SignatureStatus {
+    /// Returns the canonical kebab-case string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Failed => "failed",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// Structured result of probing or running `vsce-sign` VSIX signature verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureVerificationReport {
+    /// Human-readable verification summary or unverified disclosure reason.
+    pub detail: String,
+    /// Raw exit code returned by `vsce-sign`, when executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_code: Option<i32>,
+    /// Symbolic `Microsoft.VisualStudio.Extensions.Signing.ReturnCode` name, when executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_code_name: Option<String>,
+    /// Final signature status (`verified`, `failed`, or `unverified`).
+    pub status: SignatureStatus,
+    /// Resolved filesystem path of the `vsce-sign` executable, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_path: Option<String>,
+}
+
+/// Maps Microsoft's `vsce-sign` numeric return codes to their canonical symbolic names.
+#[must_use]
+pub const fn vsce_sign_return_code_name(code: i32) -> &'static str {
+    match code {
+        0 => "Success",
+        3 => "RequiredArgumentMissing",
+        4 => "InvalidArgument",
+        5 => "PackageIsUnreadable",
+        6 => "UnhandledException",
+        7 => "SignatureManifestIsMissing",
+        8 => "SignatureManifestIsUnreadable",
+        9 => "SignatureIsMissing",
+        10 => "SignatureIsUnreadable",
+        11 => "CertificateIsUnreadable",
+        12 => "SignatureArchiveIsUnreadable",
+        13 => "FileAlreadyExists",
+        14 => "SignatureArchiveIsInvalidZip",
+        15 => "SignatureArchiveHasSameSignatureFile",
+        30 => "PackageIntegrityCheckFailed",
+        31 => "SignatureIsInvalid",
+        32 => "SignatureManifestIsInvalid",
+        33 => "SignatureIntegrityCheckFailed",
+        34 => "EntryIsMissing",
+        35 => "EntryIsTampered",
+        36 => "Untrusted",
+        37 => "CertificateRevoked",
+        38 => "SignatureIsNotValid",
+        39 => "UnknownError",
+        40 => "PackageIsInvalidZip",
+        41 => "SignatureArchiveHasTooManyEntries",
+        _ => "UnknownReturnCode",
+    }
+}
+
+/// Probes for an executable `vsce-sign` verifier binary on this host.
+///
+/// Resolution order:
+/// 1. Explicit `override_bin` path (when `Some`).
+/// 2. `VSP_VSCE_SIGN_BIN` environment variable (setting `"none"` or `""` explicitly disables
+///    discovery for deterministic offline/no-verifier tests).
+/// 3. `vsce-sign` on `PATH`.
+/// 4. Bundled `@vscode/vsce-sign/bin/vsce-sign` inside standard VS Code desktop installations.
+#[must_use]
+pub fn probe_vsix_signature_verifier(override_bin: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = override_bin {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    if let Ok(raw_env) = std::env::var("VSP_VSCE_SIGN_BIN") {
+        let trimmed = raw_env.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        return path.is_file().then_some(path);
+    }
+    if let Ok(found) = which::which("vsce-sign") {
+        return Some(found);
+    }
+    const BUNDLED_CANDIDATES: &[&str] = &[
+        "/Applications/Visual Studio Code.app/Contents/Resources/app/node_modules.asar.unpacked/@vscode/vsce-sign/bin/vsce-sign",
+        "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/node_modules.asar.unpacked/@vscode/vsce-sign/bin/vsce-sign",
+        "/usr/share/code/resources/app/node_modules.asar.unpacked/@vscode/vsce-sign/bin/vsce-sign",
+        "/opt/visual-studio-code/resources/app/node_modules.asar.unpacked/@vscode/vsce-sign/bin/vsce-sign",
+    ];
+    for candidate in BUNDLED_CANDIDATES {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Verifies a VSIX package against its Marketplace signature archive using `vsce-sign`, clearly
+/// distinguishing cryptographic verification failure (exit `5`) from missing verifier/signature
+/// disclosure (`Ok(Unverified)`) and verifier spawn errors (exit `7`).
+///
+/// # Errors
+///
+/// - [`VspError::SafetyRefusal`] (exit `5`): `vsce-sign` executed and rejected the VSIX signature
+///   or integrity (non-zero return code).
+/// - [`VspError::IncompleteObservation`] (exit `7`): `vsce-sign` failed to execute or exited
+///   via signal without a status code.
+pub fn verify_vsix_signature(
+    ext_id: &str,
+    vsix_path: &Path,
+    sigzip_path: Option<&Path>,
+    verifier_bin: Option<&Path>,
+) -> VspResult<SignatureVerificationReport> {
+    let verifier_str = verifier_bin.map(|p| p.display().to_string());
+    let Some(sig_path) = sigzip_path else {
+        return Ok(SignatureVerificationReport {
+            detail: format!(
+                "signature-unverified for '{ext_id}': registry did not provide a VSIX signature archive"
+            ),
+            return_code: None,
+            return_code_name: None,
+            status: SignatureStatus::Unverified,
+            verifier_path: verifier_str,
+        });
+    };
+    let Some(bin) = verifier_bin else {
+        return Ok(SignatureVerificationReport {
+            detail: format!(
+                "signature-unverified for '{ext_id}': no vsce-sign verifier binary available on host"
+            ),
+            return_code: None,
+            return_code_name: None,
+            status: SignatureStatus::Unverified,
+            verifier_path: None,
+        });
+    };
+
+    let output = Command::new(bin)
+        .args(["verify", "--package"])
+        .arg(vsix_path)
+        .arg("--signaturearchive")
+        .arg(sig_path)
+        .output()
+        .map_err(|err| {
+            VspError::IncompleteObservation(format!(
+                "vsix: failed to execute vsce-sign verifier {} for '{ext_id}': {err}",
+                bin.display()
+            ))
+        })?;
+
+    let Some(code) = output.status.code() else {
+        return Err(VspError::IncompleteObservation(format!(
+            "vsix: vsce-sign verifier terminated by signal while checking '{ext_id}'"
+        )));
+    };
+    let code_name = vsce_sign_return_code_name(code);
+    if code == 0 {
+        return Ok(SignatureVerificationReport {
+            detail: format!(
+                "VSIX signature verified for '{ext_id}' via {}",
+                bin.display()
+            ),
+            return_code: Some(0),
+            return_code_name: Some(code_name.to_string()),
+            status: SignatureStatus::Verified,
+            verifier_path: verifier_str,
+        });
+    }
+
+    let stderr_snippet = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let extra = if stderr_snippet.is_empty() {
+        String::new()
+    } else {
+        format!(" ({stderr_snippet})")
+    };
+    Err(VspError::SafetyRefusal(format!(
+        "vsix: signature verification failed for '{ext_id}': vsce-sign returned {code} ({code_name}){extra}"
+    )))
+}
+
+/// Downloads a VSIX signature archive (`.sigzip`) from a validated Marketplace HTTPS URL,
+/// enforcing [`MAX_VSIX_MANIFEST_BYTES`] and per-hop host allowlist validation.
+///
+/// # Errors
+///
+/// - [`VspError::SafetyRefusal`] (exit `5`): URL or redirect violates the strict HTTPS allowlist
+///   or archive exceeds [`MAX_VSIX_MANIFEST_BYTES`].
+/// - [`VspError::IncompleteObservation`] (exit `7`): HTTP transport or non-200 failure.
+pub fn download_vsix_signature_archive(
+    agent: &ureq::Agent,
+    raw_url: &str,
+    dest_path: &Path,
+    allow_test_urls: bool,
+    ext_id: &str,
+) -> VspResult<()> {
+    let validated = parse_download_url(raw_url, allow_test_urls)?;
+    let _ = fetch_vsix_following_validated_redirects(
+        agent,
+        validated,
+        allow_test_urls,
+        ext_id,
+        |reader| {
+            let mut dst = create_private_file(dest_path).map_err(|err| {
+                VspError::Operational(format!(
+                    "vsix: failed to create signature archive {}: {err}",
+                    dest_path.display()
+                ))
+            })?;
+            let mut buf = [0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = reader.read(&mut buf).map_err(|err| {
+                    VspError::IncompleteObservation(format!(
+                        "vsix: failed to read signature archive for '{ext_id}': {err}"
+                    ))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > MAX_VSIX_MANIFEST_BYTES {
+                    return Err(VspError::SafetyRefusal(format!(
+                        "vsix: signature archive for '{ext_id}' exceeds {MAX_VSIX_MANIFEST_BYTES} bytes"
+                    )));
+                }
+                dst.write_all(&buf[..n]).map_err(|err| {
+                    VspError::Operational(format!(
+                        "vsix: failed to write signature archive for '{ext_id}': {err}"
+                    ))
+                })?;
+            }
+            dst.sync_all().map_err(|err| {
+                VspError::Operational(format!(
+                    "vsix: failed to sync signature archive for '{ext_id}': {err}"
+                ))
+            })?;
+            Ok(())
+        },
+    )
+    .map_err(|err| match err {
+        VspError::SafetyRefusal(msg) => VspError::SafetyRefusal(msg),
+        other => VspError::IncompleteObservation(other.to_string()),
+    })?;
+    Ok(())
+}
+
+/// Structured evaluation result for the Default-profile `extensions.autoUpdateDelay >= 24` check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoUpdateDelayAssessment {
+    /// Whether the configured value satisfies the `>= 24` hour minimum cooldown.
+    pub compliant: bool,
+    /// Minimum required cooldown hours ([`MIN_AUTO_UPDATE_DELAY_HOURS`] = `24`).
+    pub minimum_hours: u64,
+    /// Observed numeric delay in hours, when present and valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_hours: Option<u64>,
+    /// Human-readable compliance explanation.
+    pub message: String,
+}
+
+/// Evaluates whether `extensions.autoUpdateDelay` meets the minimum [`MIN_AUTO_UPDATE_DELAY_HOURS`]
+/// (`24` hours) update cooldown expectation.
+#[must_use]
+pub fn evaluate_auto_update_delay(value: Option<&Value>) -> AutoUpdateDelayAssessment {
+    let min = MIN_AUTO_UPDATE_DELAY_HOURS;
+    match value {
+        Some(Value::Number(n)) => {
+            if let Some(hours) = n.as_u64() {
+                if hours >= min {
+                    AutoUpdateDelayAssessment {
+                        compliant: true,
+                        minimum_hours: min,
+                        observed_hours: Some(hours),
+                        message: format!(
+                            "extensions.autoUpdateDelay={hours} meets minimum cooldown ({min} hours)"
+                        ),
+                    }
+                } else {
+                    AutoUpdateDelayAssessment {
+                        compliant: false,
+                        minimum_hours: min,
+                        observed_hours: Some(hours),
+                        message: format!(
+                            "extensions.autoUpdateDelay={hours} is below the expected minimum of {min} hours"
+                        ),
+                    }
+                }
+            } else {
+                AutoUpdateDelayAssessment {
+                    compliant: false,
+                    minimum_hours: min,
+                    observed_hours: None,
+                    message: format!(
+                        "extensions.autoUpdateDelay={n} is invalid; expected integer >= {min} hours"
+                    ),
+                }
+            }
+        }
+        Some(other) => AutoUpdateDelayAssessment {
+            compliant: false,
+            minimum_hours: min,
+            observed_hours: None,
+            message: format!(
+                "extensions.autoUpdateDelay has unexpected value {other}; expected integer >= {min} hours"
+            ),
+        },
+        None => AutoUpdateDelayAssessment {
+            compliant: false,
+            minimum_hours: min,
+            observed_hours: None,
+            message: format!(
+                "extensions.autoUpdateDelay is unset (VS Code default is 12 hours); set >= {min} hours"
+            ),
+        },
+    }
+}
+
+/// Drift finding for an installed extension published by a publisher exempted from
+/// `extensions.autoUpdateDelay` whose installed version differs from `vsp.lock.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExemptPublisherDrift {
+    /// Lowercase extension identifier (`publisher.name`).
+    pub extension_id: String,
+    /// Exempt publisher prefix (`microsoft`, `ms-python`, `github`, etc.).
+    pub publisher: String,
+    /// Currently installed version reported by VS Code.
+    pub installed_version: String,
+    /// Version pinned in `vsp.lock.json`.
+    pub locked_version: String,
+    /// Human-readable drift explanation naming extension, both versions, and exemption.
+    pub message: String,
+}
+
+/// Returns `true` if `publisher` is exempted by VS Code from `extensions.autoUpdateDelay`.
+#[must_use]
+pub fn is_auto_update_delay_exempt_publisher(publisher: &str) -> bool {
+    EXEMPT_AUTO_UPDATE_PUBLISHERS
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(publisher))
+}
+
+/// Inspects `installed` extensions against `lockfile` and returns a drift finding for every
+/// installed extension from an [`EXEMPT_AUTO_UPDATE_PUBLISHERS`] publisher whose installed version
+/// differs from the locked version.
+#[must_use]
+pub fn find_exempt_publisher_drifts(
+    installed: &[InstalledExtension],
+    lockfile: &LockfileManifest,
+) -> Vec<ExemptPublisherDrift> {
+    let mut drifts = Vec::new();
+    for ext in installed {
+        let Some(installed_ver) = ext
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        let id_lc = ext.id.to_ascii_lowercase();
+        let Some((publisher, _)) = id_lc.split_once('.') else {
+            continue;
+        };
+        if !is_auto_update_delay_exempt_publisher(publisher) {
+            continue;
+        }
+        let Some(lock_entry) = lockfile.extensions.get(&id_lc) else {
+            continue;
+        };
+        let Some(locked_ver) = lock_entry.version() else {
+            continue;
+        };
+        if installed_ver != locked_ver.as_str() {
+            drifts.push(ExemptPublisherDrift {
+                extension_id: id_lc.clone(),
+                publisher: publisher.to_string(),
+                installed_version: installed_ver.to_string(),
+                locked_version: locked_ver.as_str().to_string(),
+                message: format!(
+                    "exempt publisher extension '{id_lc}' (publisher '{publisher}' is exempt from extensions.autoUpdateDelay) drifted: installed {installed_ver}, lock pins {locked_ver}"
+                ),
+            });
+        }
+    }
+    drifts.sort_by(|a, b| a.extension_id.cmp(&b.extension_id));
+    drifts
 }
 
 #[cfg(test)]

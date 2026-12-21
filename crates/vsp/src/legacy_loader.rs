@@ -367,8 +367,10 @@ pub fn load_legacy_catalog(root: &Path) -> VspResult<WorkspaceCatalog> {
         legacy_aliases: BTreeMap::new(),
         policy: None,
         retire_on_switch: BTreeMap::new(),
+        pinned_by_intent: BTreeMap::new(),
         lockfile: None,
         group_order: Vec::new(),
+        settings_inventory: None,
     })
 }
 

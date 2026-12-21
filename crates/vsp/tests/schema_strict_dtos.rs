@@ -433,6 +433,8 @@ fn astra_a16_illegal_lock_states_rejected_and_unrepresentable_by_construction() 
                 vsix_url: MarketplaceVsixUrl::parse(good_url).expect("url"),
             },
         )]),
+        manifest_facts: None,
+        signature_status: None,
     });
     assert!(plat_entry.host_digest(TargetPlatform::Universal).is_none());
     assert!(plat_entry.host_digest(TargetPlatform::LinuxX64).is_none());
@@ -531,6 +533,11 @@ fn unknown_extension_status_rejected_at_raw_dto_parse_and_lifecycle_pairs_replac
         pack_members: Vec::new(),
         theme_labels: Vec::new(),
         notes: None,
+        compromised_versions: Vec::new(),
+        advisory: None,
+        impersonates: None,
+        superseded_by_builtin: None,
+        vetting: None,
     };
     assert_eq!(
         superseded.lifecycle(),
@@ -621,7 +628,7 @@ fn typed_models_enforce_setting_scope_typed_json_value_and_scoped_overrides() {
     // 1. DefaultProfileExpectation value/type mismatch rejected at schema load (exit 4).
     let mut snap = clone_embedded_map();
     let mut pol = strip_jsonc_to_value(&snap["catalog/policy.jsonc"]);
-    pol["defaultProfileExpectations"]["extensions.autoUpdate"]["expected"] = json!("not-a-bool");
+    pol["defaultProfileExpectations"]["extensions.autoUpdate"]["expected"] = json!(false);
     snap.insert(
         "catalog/policy.jsonc".to_string(),
         serde_json::to_vec(&pol).expect("ser"),
@@ -651,7 +658,7 @@ fn typed_models_enforce_setting_scope_typed_json_value_and_scoped_overrides() {
     );
     assert_eq!(
         policy.default_profile_expectations["extensions.autoUpdate"].expected,
-        TypedJsonValue::Boolean(false)
+        TypedJsonValue::String("off".to_string())
     );
     assert_eq!(
         catalog.profiles["ai"]
@@ -688,6 +695,7 @@ fn policy_violation_supports_optional_path_code_and_validation_issue_bridge() {
     let mut report = ValidationReport {
         checked_files: 1,
         violations: Vec::new(),
+        warnings: Vec::new(),
     };
     report.push_issue(issue);
     assert_eq!(report.violations.len(), 1);

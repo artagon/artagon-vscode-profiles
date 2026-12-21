@@ -1,5 +1,6 @@
 //! DAG module resolver, deterministic settings/extensions/tasks compiler,
-//! `.code-profile` exporter, and deterministic `dev dist` generator.
+//! `.code-profile` exporter, deterministic `dev dist` generator, and golden SHA-256
+//! snapshot/diff compiler.
 //!
 //! Mirrors `scripts/lib/module-resolver.sh`, `scripts/lib/compiler.sh`, and
 //! `scripts/export-profiles.sh` so resolved profiles and bundles achieve 100%
@@ -8,16 +9,20 @@
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use serde_with::skip_serializing_none;
 use sha2::{Digest, Sha256};
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::model::{
-    is_valid_module_id, AiMode, BundleExtensions, CodeProfileBundle, ModuleKind, ProfileRecipe,
-    UxPreset, VsCodeExtensionEntry, VsCodeExtensionIdentifier, WorkspaceCatalog,
+    is_valid_module_id, AiMode, BundleExtensions, CodeProfileBundle, ExtensionStatus, ModuleKind,
+    ProfileRecipe, UxPreset, VsCodeExtensionEntry, VsCodeExtensionIdentifier, WorkspaceCatalog,
     WorkspaceExtensionsFile, COMPILER_UNION_KEYS,
 };
 use crate::provenance::write_file_atomic;
@@ -1044,9 +1049,119 @@ pub fn export_profiles_with_options(
     })
 }
 
+/// Filename of the deterministic `extensions.allowed` policy fragment written by `vsp dev dist`.
+pub const EXTENSIONS_ALLOWED_FILENAME: &str = "extensions-allowed.json";
+
+/// Core first-party VS Code publishers allowed at publisher granularity in `extensions-allowed.json`.
+///
+/// Active extensions from all other publishers are emitted with exact locked version arrays
+/// (`["<version>"]`) derived from `vsp.lock.json` (or `true` when unlocked Tier 3).
+pub const CORE_ALLOWED_PUBLISHERS: &[&str] = &[
+    "github",
+    "microsoft",
+    "ms-azuretools",
+    "ms-dotnettools",
+    "ms-python",
+    "ms-toolsai",
+    "ms-vscode",
+    "vscode",
+];
+
+/// Compiles a deterministic VS Code `extensions.allowed` JSON settings fragment from the
+/// catalog's publisher allow-list, blocked publishers, and `vsp.lock.json`.
+///
+/// Follows the VS Code `1.151` `extensions.allowed` schema:
+/// - `"*": false` (default-deny unlisted extensions)
+/// - Blocked publishers and compromised/removed extensions mapped to `false`
+/// - Core first-party active publishers ([`CORE_ALLOWED_PUBLISHERS`]) mapped to `true`
+/// - Non-core active extensions mapped to `["<locked_version>"]` when pinned in `vsp.lock.json`,
+///   or `true` when unlocked (Tier 3).
+///
+/// This fragment is emitted solely by `vsp dev dist` for opt-in administrator review and is
+/// never written into user or workspace `settings.json`.
+#[must_use]
+pub fn compile_extensions_allowed_fragment(catalog: &WorkspaceCatalog) -> Value {
+    let mut allowed = Map::new();
+    allowed.insert("*".to_string(), Value::Bool(false));
+
+    let mut blocked_pubs: BTreeSet<String> = catalog
+        .blocked_publishers
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    for rec in catalog.extensions.extensions.values() {
+        if rec.status == ExtensionStatus::Compromised && rec.compromised_versions.is_empty() {
+            blocked_pubs.insert(rec.publisher.to_ascii_lowercase());
+        }
+    }
+    for pub_id in &blocked_pubs {
+        allowed.insert(pub_id.clone(), Value::Bool(false));
+    }
+
+    let mut core_active_pubs: BTreeSet<String> = BTreeSet::new();
+    for rec in catalog.extensions.extensions.values() {
+        if rec.status == ExtensionStatus::Active {
+            let pub_lc = rec.publisher.to_ascii_lowercase();
+            if CORE_ALLOWED_PUBLISHERS.contains(&pub_lc.as_str()) && !blocked_pubs.contains(&pub_lc)
+            {
+                core_active_pubs.insert(pub_lc);
+            }
+        }
+    }
+    for pub_id in &core_active_pubs {
+        allowed.insert(pub_id.clone(), Value::Bool(true));
+    }
+
+    for (raw_id, rec) in &catalog.extensions.extensions {
+        let id_lc = raw_id.to_ascii_lowercase();
+        let pub_lc = rec.publisher.to_ascii_lowercase();
+        if rec.status == ExtensionStatus::Removed
+            || (rec.status == ExtensionStatus::Compromised && rec.compromised_versions.is_empty())
+            || blocked_pubs.contains(&pub_lc)
+        {
+            allowed.insert(id_lc, Value::Bool(false));
+            continue;
+        }
+        if rec.status != ExtensionStatus::Active {
+            continue;
+        }
+        let is_core = core_active_pubs.contains(&pub_lc);
+        if is_core && rec.compromised_versions.is_empty() {
+            continue;
+        }
+        let locked_version = catalog
+            .lockfile
+            .as_ref()
+            .and_then(|lf| lf.extensions.get(&id_lc))
+            .and_then(|entry| entry.version())
+            .map(|v| v.as_str().to_string());
+        if let Some(ver) = locked_version {
+            allowed.insert(id_lc, Value::Array(vec![Value::String(ver)]));
+        } else {
+            allowed.insert(id_lc, Value::Bool(true));
+        }
+    }
+
+    let mut root = Map::new();
+    root.insert("extensions.allowed".to_string(), Value::Object(allowed));
+    Value::Object(root)
+}
+
+/// Serializes [`compile_extensions_allowed_fragment`] as canonical deterministic UTF-8 JSON bytes
+/// with a trailing newline.
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] if canonical JSON serialization fails.
+pub fn compile_extensions_allowed_bytes(catalog: &WorkspaceCatalog) -> VspResult<Vec<u8>> {
+    let doc = compile_extensions_allowed_fragment(catalog);
+    Ok(to_canonical_json_string(&doc)?.into_bytes())
+}
+
 /// Builds or previews (when `dry_run == true`) the full deterministic release distribution
 /// in `out_dir`: all canonical `.code-profile` bundles + materialized legacy `.code-profile`
-/// alias files + `LC_ALL=C` sorted `SHA256SUMS`.
+/// alias files + `LC_ALL=C` sorted `SHA256SUMS` + deterministic `extensions-allowed.json`
+/// policy fragment (kept separate from `SHA256SUMS` and the 37 `.code-profile` bundles).
 ///
 /// When `dry_run` is `true`, performs ZERO directory creations and ZERO file writes.
 ///
@@ -1058,7 +1173,18 @@ pub fn build_dist_with_options(
     out_dir: &Path,
     dry_run: bool,
 ) -> VspResult<DistReport> {
-    export_profiles_with_options(catalog, &[], out_dir, true, &BTreeMap::new(), dry_run)
+    let report =
+        export_profiles_with_options(catalog, &[], out_dir, true, &BTreeMap::new(), dry_run)?;
+    if !dry_run {
+        let allowed_bytes = compile_extensions_allowed_bytes(catalog)?;
+        write_file_atomic(
+            &out_dir.join(EXTENSIONS_ALLOWED_FILENAME),
+            &allowed_bytes,
+            0o644,
+            false,
+        )?;
+    }
+    Ok(report)
 }
 
 /// Builds the full deterministic release distribution in `out_dir`:
@@ -1070,6 +1196,724 @@ pub fn build_dist_with_options(
 /// Returns [`VspError`] if compilation or filesystem output fails.
 pub fn build_dist(catalog: &WorkspaceCatalog, out_dir: &Path) -> VspResult<DistReport> {
     build_dist_with_options(catalog, out_dir, false)
+}
+
+/// Repository-relative path to the canonical golden SHA-256 fixture.
+pub const GOLDEN_FIXTURE_REL_PATH: &str = "crates/vsp/tests/fixtures/v2_1_golden_sha256.json";
+
+/// Repository-relative path to the companion trusted resolved baseline snapshot used for
+/// exact per-preset key-level diffs.
+pub const GOLDEN_BASELINE_REL_PATH: &str = "crates/vsp/tests/fixtures/v2_1_golden_baseline.json";
+
+const DEFAULT_GOLDEN_SOURCE_COMMIT: &str = "unknown";
+const DEFAULT_GOLDEN_NOTE: &str =
+    "Canonical SHA-256 golden oracle generated by vsp dev golden --write.";
+
+/// Entry counts recorded in `crates/vsp/tests/fixtures/v2_1_golden_sha256.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoldenOracleCounts {
+    /// Number of canonical merged settings entries (`15`).
+    pub merged_settings: usize,
+    /// Number of canonical profile extension entries (`15`).
+    pub profile_extensions: usize,
+    /// Number of canonical `.code-profile` bundle entries (`15`).
+    pub canonical_bundles: usize,
+    /// Number of legacy alias bundle mappings (`22`).
+    pub legacy_aliases: usize,
+    /// Total number of `dist/SHA256SUMS` entries (`37` = 15 canonical + 22 aliases).
+    pub dist_sha256sums: usize,
+}
+
+fn serialize_dot_json_ordered_map<S>(
+    map: &BTreeMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeMap as _;
+    let mut entries: Vec<(&String, &String)> = map.iter().collect();
+    // Preserve legacy `_merged/<preset>.json` LC_ALL=C byte ordering where '-' (0x2d) precedes
+    // '.' (0x2e), placing `ai-copilot` before `ai` and `general-minimal` before `general`.
+    entries.sort_by(|(a, _), (b, _)| {
+        a.as_bytes()
+            .iter()
+            .chain(b".json")
+            .cmp(b.as_bytes().iter().chain(b".json"))
+    });
+    let mut ser_map = serializer.serialize_map(Some(entries.len()))?;
+    for (key, value) in entries {
+        ser_map.serialize_entry(key, value)?;
+    }
+    ser_map.end()
+}
+
+/// Serialized schema of `crates/vsp/tests/fixtures/v2_1_golden_sha256.json`.
+///
+/// Field declaration order and map ordering match the tracked oracle fixture so
+/// `vsp dev golden --write` reproduces `v2_1_golden_sha256.json` byte-for-byte on an
+/// unchanged catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoldenOracleFixture {
+    /// Fixture schema version (`1`).
+    pub version: u32,
+    /// Commit SHA recorded when the oracle was initially snapshotted.
+    pub source_commit: String,
+    /// Human-readable provenance note describing the fixture baseline.
+    pub note: String,
+    /// Expected entry counts across each golden section.
+    pub counts: GoldenOracleCounts,
+    /// SHA-256 digests of canonical `_merged/<preset>.json` outputs, serialized in `<preset>.json` byte order.
+    #[serde(serialize_with = "serialize_dot_json_ordered_map")]
+    pub merged_settings: BTreeMap<String, String>,
+    /// SHA-256 digests of `profiles/<preset>/extensions.json` outputs in preset byte order.
+    pub profile_extensions: BTreeMap<String, String>,
+    /// SHA-256 digests of canonical `<preset>.code-profile` bundles.
+    pub canonical_bundles: BTreeMap<String, String>,
+    /// Mapping of legacy alias `.code-profile` filenames to their canonical target filename.
+    pub legacy_aliases: BTreeMap<String, String>,
+    /// SHA-256 digest of the 15-entry `exports/SHA256SUMS` file.
+    pub exports_sha256sums_15_sha256: String,
+    /// SHA-256 digest of the 37-entry `dist/SHA256SUMS` file.
+    pub dist_sha256sums_sha256: String,
+    /// Per-file SHA-256 digests across all 37 `dist/SHA256SUMS` entries.
+    pub dist_sha256sums: BTreeMap<String, String>,
+}
+
+/// Deterministic compiled canonical snapshot for a single preset.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedPresetSnapshot {
+    /// Canonical UX-agnostic merged profile settings (`_merged/<preset>.json`).
+    pub settings: Map<String, Value>,
+    /// Ordered profile extension IDs (`profiles/<preset>/extensions.json` and bundle `extensions.enabled`).
+    pub extensions: Vec<String>,
+}
+
+impl ResolvedPresetSnapshot {
+    /// Computes `(merged_settings_sha256, profile_extensions_sha256, canonical_bundle_sha256)`
+    /// for `preset_name` using canonical JSON serialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::Operational`] if canonical JSON serialization fails.
+    pub fn digests(&self, preset_name: &str) -> VspResult<(String, String, String)> {
+        let settings_json = to_canonical_json_string(&self.settings)?;
+        let ext_entries: Vec<VsCodeExtensionEntry> = self
+            .extensions
+            .iter()
+            .map(|id| VsCodeExtensionEntry {
+                identifier: VsCodeExtensionIdentifier { id: id.clone() },
+            })
+            .collect();
+        let ext_json = to_canonical_json_string(&ext_entries)?;
+        let bundle = CodeProfileBundle {
+            name: preset_name.to_string(),
+            settings: self.settings.clone(),
+            extensions: BundleExtensions {
+                enabled: self.extensions.clone(),
+            },
+        };
+        let bundle_json = to_canonical_json_string(&bundle)?;
+        Ok((
+            sha256_hex(settings_json.as_bytes()),
+            sha256_hex(ext_json.as_bytes()),
+            sha256_hex(bundle_json.as_bytes()),
+        ))
+    }
+
+    /// Returns `true` if all three computed SHA-256 digests for `preset_name` match the
+    /// expected digests recorded in `oracle`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::Operational`] if canonical JSON serialization fails.
+    pub fn matches_oracle(
+        &self,
+        preset_name: &str,
+        oracle: &GoldenOracleFixture,
+    ) -> VspResult<bool> {
+        let (settings_sha, ext_sha, bundle_sha) = self.digests(preset_name)?;
+        let bundle_file = format!("{preset_name}.code-profile");
+        Ok(
+            oracle.merged_settings.get(preset_name) == Some(&settings_sha)
+                && oracle.profile_extensions.get(preset_name) == Some(&ext_sha)
+                && oracle.canonical_bundles.get(&bundle_file) == Some(&bundle_sha),
+        )
+    }
+}
+
+/// Companion trusted resolved baseline snapshot persisted alongside `v2_1_golden_sha256.json`
+/// (`v2_1_golden_baseline.json`) so `vsp dev golden --check` and `--write` can report exact
+/// per-preset key-level setting and extension diffs against verified prior bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoldenBaselineSnapshot {
+    /// Snapshot schema version (`1`).
+    pub version: u32,
+    /// Resolved canonical settings and extensions keyed by canonical preset name.
+    pub presets: BTreeMap<String, ResolvedPresetSnapshot>,
+}
+
+/// Complete in-memory golden compilation result for a [`WorkspaceCatalog`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoldenCompilation {
+    /// Regenerated SHA-256 golden oracle fixture structure.
+    pub fixture: GoldenOracleFixture,
+    /// Exact resolved canonical settings and extensions per preset.
+    pub baseline: GoldenBaselineSnapshot,
+}
+
+/// Kind of key-level setting change detected between the trusted golden baseline and
+/// the current catalog compilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GoldenChangeKind {
+    /// Setting key was added relative to the trusted baseline.
+    Added,
+    /// Setting key value changed relative to the trusted baseline.
+    Changed,
+    /// Setting key was removed relative to the trusted baseline.
+    Removed,
+}
+
+/// Single setting key diff entry within a preset's canonical merged settings.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GoldenSettingDiff {
+    /// New value in the current catalog (`None` for [`GoldenChangeKind::Removed`]).
+    pub after: Option<Value>,
+    /// Prior value from the trusted baseline (`None` for [`GoldenChangeKind::Added`]).
+    pub before: Option<Value>,
+    /// Dotted setting key path (for example `rust-analyzer.cargo.features` or `[rust].editor.tabSize`).
+    pub key: String,
+    /// Change kind (`added`, `changed`, or `removed`).
+    pub kind: GoldenChangeKind,
+}
+
+/// Expected-vs-actual SHA-256 digest pair for a drifted golden artifact.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GoldenDigestPair {
+    /// Newly computed SHA-256 digest (`None` if the artifact was removed).
+    pub actual: Option<String>,
+    /// Digest recorded in `v2_1_golden_sha256.json` (`None` if the artifact was added).
+    pub expected: Option<String>,
+}
+
+/// Per-preset golden drift summary combining moved SHA-256 digests with exact setting
+/// key and extension diffs against the cryptographically verified prior baseline.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GoldenPresetDiff {
+    /// Legacy alias `.code-profile` filenames that point to this preset.
+    pub affected_aliases: Vec<String>,
+    /// Whether a cryptographically verified prior baseline was available to compute key diffs.
+    pub baseline_verified: bool,
+    /// Canonical `.code-profile` bundle digest delta, when changed.
+    pub bundle_digest: Option<GoldenDigestPair>,
+    /// Extension IDs added to this preset relative to the trusted baseline.
+    pub extensions_added: Vec<String>,
+    /// Profile extensions digest delta, when changed.
+    pub extensions_digest: Option<GoldenDigestPair>,
+    /// Extension IDs removed from this preset relative to the trusted baseline.
+    pub extensions_removed: Vec<String>,
+    /// `true` when surviving common extension IDs changed relative order.
+    pub extensions_reordered: bool,
+    /// Canonical preset name (for example `rust`).
+    pub preset: String,
+    /// Key-level setting changes computed against the trusted baseline.
+    pub setting_diffs: Vec<GoldenSettingDiff>,
+    /// Merged settings digest delta, when changed.
+    pub settings_digest: Option<GoldenDigestPair>,
+}
+
+/// Aggregate `SHA256SUMS` digest drift (`exports_sha256sums_15_sha256` or `dist_sha256sums_sha256`).
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GoldenAggregateDiff {
+    /// Newly computed SHA-256 digest.
+    pub actual: String,
+    /// Digest recorded in the golden fixture.
+    pub expected: String,
+    /// Aggregate field name (`exports_sha256sums_15_sha256` or `dist_sha256sums_sha256`).
+    pub name: String,
+}
+
+/// Structured comparison report between a recorded [`GoldenOracleFixture`] and a newly
+/// compiled [`GoldenCompilation`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GoldenDiffReport {
+    /// Per-preset digest deltas paired with exact key-level setting and extension diffs.
+    pub preset_diffs: Vec<GoldenPresetDiff>,
+    /// Aggregate `SHA256SUMS` digest deltas.
+    pub aggregate_diffs: Vec<GoldenAggregateDiff>,
+    /// Additional structural, count, alias, or internal consistency drift diagnostics.
+    pub drifts: Vec<String>,
+}
+
+impl GoldenDiffReport {
+    /// Returns `true` when zero preset, aggregate, or structural drifts were detected.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.preset_diffs.is_empty() && self.aggregate_diffs.is_empty() && self.drifts.is_empty()
+    }
+}
+
+/// Compiles all canonical presets and legacy aliases from `catalog` into a deterministic
+/// [`GoldenCompilation`] containing both the [`GoldenOracleFixture`] digests and the
+/// exact per-preset [`GoldenBaselineSnapshot`].
+///
+/// When `existing` is provided, preserves its `version`, `source_commit`, and `note` metadata
+/// so regenerating on an unchanged catalog reproduces `v2_1_golden_sha256.json` byte-for-byte.
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] or [`VspError::UsageOrConfig`] if any preset fails to
+/// resolve/compile or if a legacy alias references an unknown canonical bundle.
+pub fn compile_golden_snapshot(
+    catalog: &WorkspaceCatalog,
+    existing: Option<&GoldenOracleFixture>,
+) -> VspResult<GoldenCompilation> {
+    let mut merged_settings = BTreeMap::new();
+    let mut profile_extensions = BTreeMap::new();
+    let mut canonical_bundles = BTreeMap::new();
+    let mut baseline_presets = BTreeMap::new();
+
+    for profile_name in catalog.profiles.keys() {
+        let bundle = compile_code_profile_bundle(catalog, profile_name)?;
+        let snapshot = ResolvedPresetSnapshot {
+            settings: bundle.settings,
+            extensions: bundle.extensions.enabled,
+        };
+        let (settings_sha, ext_sha, bundle_sha) = snapshot.digests(profile_name)?;
+        merged_settings.insert(profile_name.clone(), settings_sha);
+        profile_extensions.insert(profile_name.clone(), ext_sha);
+        canonical_bundles.insert(format!("{profile_name}.code-profile"), bundle_sha);
+        baseline_presets.insert(profile_name.clone(), snapshot);
+    }
+
+    let mut legacy_aliases = BTreeMap::new();
+    let mut dist_sha256sums = canonical_bundles.clone();
+    for (alias_file, canonical_file) in catalog.bundle_alias_pairs() {
+        let canonical_digest = canonical_bundles.get(&canonical_file).ok_or_else(|| {
+            VspError::Operational(format!(
+                "legacy alias '{alias_file}' targets unknown canonical bundle '{canonical_file}'"
+            ))
+        })?;
+        legacy_aliases.insert(alias_file.clone(), canonical_file);
+        dist_sha256sums.insert(alias_file, canonical_digest.clone());
+    }
+
+    let mut sums_15 = String::new();
+    for (fname, digest) in &canonical_bundles {
+        let _ = writeln!(sums_15, "{digest}  {fname}");
+    }
+    let exports_sha256sums_15_sha256 = sha256_hex(sums_15.as_bytes());
+
+    let mut sums_dist = String::new();
+    for (fname, digest) in &dist_sha256sums {
+        let _ = writeln!(sums_dist, "{digest}  {fname}");
+    }
+    let dist_sha256sums_sha256 = sha256_hex(sums_dist.as_bytes());
+
+    let counts = GoldenOracleCounts {
+        merged_settings: merged_settings.len(),
+        profile_extensions: profile_extensions.len(),
+        canonical_bundles: canonical_bundles.len(),
+        legacy_aliases: legacy_aliases.len(),
+        dist_sha256sums: dist_sha256sums.len(),
+    };
+
+    let (version, source_commit, note) = match existing {
+        Some(prev) => (prev.version, prev.source_commit.clone(), prev.note.clone()),
+        None => (
+            1,
+            DEFAULT_GOLDEN_SOURCE_COMMIT.to_string(),
+            DEFAULT_GOLDEN_NOTE.to_string(),
+        ),
+    };
+
+    Ok(GoldenCompilation {
+        fixture: GoldenOracleFixture {
+            version,
+            source_commit,
+            note,
+            counts,
+            merged_settings,
+            profile_extensions,
+            canonical_bundles,
+            legacy_aliases,
+            exports_sha256sums_15_sha256,
+            dist_sha256sums_sha256,
+            dist_sha256sums,
+        },
+        baseline: GoldenBaselineSnapshot {
+            version: 1,
+            presets: baseline_presets,
+        },
+    })
+}
+
+/// Computes exact key-level setting diffs (recursing into nested JSON objects such as
+/// `[language]` blocks and `files.exclude`) and extension list diffs between two
+/// [`ResolvedPresetSnapshot`] values.
+///
+/// Returns `(setting_diffs, extensions_added, extensions_removed, extensions_reordered)`.
+#[must_use]
+pub fn diff_resolved_preset(
+    before: &ResolvedPresetSnapshot,
+    after: &ResolvedPresetSnapshot,
+) -> (Vec<GoldenSettingDiff>, Vec<String>, Vec<String>, bool) {
+    let mut setting_diffs = Vec::new();
+    diff_setting_maps(None, &before.settings, &after.settings, &mut setting_diffs);
+    let (extensions_added, extensions_removed, extensions_reordered) =
+        diff_extension_lists(&before.extensions, &after.extensions);
+    (
+        setting_diffs,
+        extensions_added,
+        extensions_removed,
+        extensions_reordered,
+    )
+}
+
+fn diff_setting_maps(
+    prefix: Option<&str>,
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+    out: &mut Vec<GoldenSettingDiff>,
+) {
+    let keys: BTreeSet<&str> = before
+        .keys()
+        .chain(after.keys())
+        .map(String::as_str)
+        .collect();
+    for key in keys {
+        let full_key = match prefix {
+            Some(p) => format!("{p}.{key}"),
+            None => key.to_string(),
+        };
+        match (before.get(key), after.get(key)) {
+            (None, Some(after_val)) => {
+                out.push(GoldenSettingDiff {
+                    after: Some(after_val.clone()),
+                    before: None,
+                    key: full_key,
+                    kind: GoldenChangeKind::Added,
+                });
+            }
+            (Some(before_val), None) => {
+                out.push(GoldenSettingDiff {
+                    after: None,
+                    before: Some(before_val.clone()),
+                    key: full_key,
+                    kind: GoldenChangeKind::Removed,
+                });
+            }
+            (Some(before_val), Some(after_val)) if before_val != after_val => {
+                if let (Some(b_obj), Some(a_obj)) = (before_val.as_object(), after_val.as_object())
+                {
+                    diff_setting_maps(Some(&full_key), b_obj, a_obj, out);
+                } else {
+                    out.push(GoldenSettingDiff {
+                        after: Some(after_val.clone()),
+                        before: Some(before_val.clone()),
+                        key: full_key,
+                        kind: GoldenChangeKind::Changed,
+                    });
+                }
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+        }
+    }
+}
+
+fn diff_extension_lists(before: &[String], after: &[String]) -> (Vec<String>, Vec<String>, bool) {
+    let before_set: BTreeSet<&str> = before.iter().map(String::as_str).collect();
+    let after_set: BTreeSet<&str> = after.iter().map(String::as_str).collect();
+
+    let added: Vec<String> = after
+        .iter()
+        .filter(|id| !before_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let removed: Vec<String> = before
+        .iter()
+        .filter(|id| !after_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+
+    let before_common: Vec<&str> = before
+        .iter()
+        .map(String::as_str)
+        .filter(|id| after_set.contains(id))
+        .collect();
+    let after_common: Vec<&str> = after
+        .iter()
+        .map(String::as_str)
+        .filter(|id| before_set.contains(id))
+        .collect();
+    let reordered = before_common != after_common;
+
+    (added, removed, reordered)
+}
+
+fn verified_prior_snapshot<'a>(
+    preset: &str,
+    expected: &GoldenOracleFixture,
+    trusted_baseline: Option<&'a GoldenBaselineSnapshot>,
+    fallback_baseline: Option<&'a GoldenBaselineSnapshot>,
+) -> VspResult<Option<&'a ResolvedPresetSnapshot>> {
+    for candidate_source in [trusted_baseline, fallback_baseline].into_iter().flatten() {
+        if let Some(snapshot) = candidate_source.presets.get(preset) {
+            if snapshot.matches_oracle(preset, expected)? {
+                return Ok(Some(snapshot));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Compares a recorded [`GoldenOracleFixture`] against a newly compiled [`GoldenCompilation`],
+/// computing per-preset digest deltas paired with key-level diffs against a cryptographically
+/// verified prior baseline (`trusted_baseline` first, falling back to `fallback_baseline` if
+/// absent or unverified).
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] if canonical JSON serialization fails while verifying
+/// baseline digests.
+pub fn compare_golden_oracle(
+    expected: &GoldenOracleFixture,
+    actual: &GoldenCompilation,
+    trusted_baseline: Option<&GoldenBaselineSnapshot>,
+    fallback_baseline: Option<&GoldenBaselineSnapshot>,
+) -> VspResult<GoldenDiffReport> {
+    let mut report = GoldenDiffReport::default();
+
+    // 1. Check counts metadata.
+    for (field, exp, act) in [
+        (
+            "counts.merged_settings",
+            expected.counts.merged_settings,
+            actual.fixture.counts.merged_settings,
+        ),
+        (
+            "counts.profile_extensions",
+            expected.counts.profile_extensions,
+            actual.fixture.counts.profile_extensions,
+        ),
+        (
+            "counts.canonical_bundles",
+            expected.counts.canonical_bundles,
+            actual.fixture.counts.canonical_bundles,
+        ),
+        (
+            "counts.legacy_aliases",
+            expected.counts.legacy_aliases,
+            actual.fixture.counts.legacy_aliases,
+        ),
+        (
+            "counts.dist_sha256sums",
+            expected.counts.dist_sha256sums,
+            actual.fixture.counts.dist_sha256sums,
+        ),
+    ] {
+        if exp != act {
+            report
+                .drifts
+                .push(format!("{field} mismatch: expected {exp}, actual {act}"));
+        }
+    }
+
+    // 2. Collect all preset names across expected and actual sections.
+    let mut presets: BTreeSet<String> = BTreeSet::new();
+    for k in expected
+        .merged_settings
+        .keys()
+        .chain(expected.profile_extensions.keys())
+        .chain(actual.fixture.merged_settings.keys())
+        .chain(actual.fixture.profile_extensions.keys())
+    {
+        presets.insert(k.clone());
+    }
+    for fname in expected
+        .canonical_bundles
+        .keys()
+        .chain(actual.fixture.canonical_bundles.keys())
+    {
+        if let Some(stem) = fname.strip_suffix(".code-profile") {
+            presets.insert(stem.to_string());
+        }
+    }
+
+    let mut moved_bundles: BTreeSet<String> = BTreeSet::new();
+    let empty_snapshot = ResolvedPresetSnapshot::default();
+
+    for preset in presets {
+        let bundle_file = format!("{preset}.code-profile");
+        let exp_settings = expected.merged_settings.get(&preset);
+        let act_settings = actual.fixture.merged_settings.get(&preset);
+        let exp_exts = expected.profile_extensions.get(&preset);
+        let act_exts = actual.fixture.profile_extensions.get(&preset);
+        let exp_bundle = expected.canonical_bundles.get(&bundle_file);
+        let act_bundle = actual.fixture.canonical_bundles.get(&bundle_file);
+
+        let settings_digest = (exp_settings != act_settings).then(|| GoldenDigestPair {
+            actual: act_settings.cloned(),
+            expected: exp_settings.cloned(),
+        });
+        let extensions_digest = (exp_exts != act_exts).then(|| GoldenDigestPair {
+            actual: act_exts.cloned(),
+            expected: exp_exts.cloned(),
+        });
+        let bundle_digest = (exp_bundle != act_bundle).then(|| GoldenDigestPair {
+            actual: act_bundle.cloned(),
+            expected: exp_bundle.cloned(),
+        });
+
+        if settings_digest.is_none() && extensions_digest.is_none() && bundle_digest.is_none() {
+            continue;
+        }
+        if bundle_digest.is_some() {
+            moved_bundles.insert(bundle_file.clone());
+        }
+
+        let affected_aliases: Vec<String> = expected
+            .legacy_aliases
+            .iter()
+            .chain(actual.fixture.legacy_aliases.iter())
+            .filter_map(|(alias, target)| (target == &bundle_file).then_some(alias.clone()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let existed_in_oracle =
+            exp_settings.is_some() || exp_exts.is_some() || exp_bundle.is_some();
+        let actual_snapshot = actual
+            .baseline
+            .presets
+            .get(&preset)
+            .unwrap_or(&empty_snapshot);
+
+        let (
+            baseline_verified,
+            setting_diffs,
+            extensions_added,
+            extensions_removed,
+            extensions_reordered,
+        ) = if !existed_in_oracle {
+            let (s_diffs, e_add, e_rem, e_reord) =
+                diff_resolved_preset(&empty_snapshot, actual_snapshot);
+            (true, s_diffs, e_add, e_rem, e_reord)
+        } else if let Some(prior) =
+            verified_prior_snapshot(&preset, expected, trusted_baseline, fallback_baseline)?
+        {
+            let (s_diffs, e_add, e_rem, e_reord) = diff_resolved_preset(prior, actual_snapshot);
+            (true, s_diffs, e_add, e_rem, e_reord)
+        } else {
+            (false, Vec::new(), Vec::new(), Vec::new(), false)
+        };
+
+        report.preset_diffs.push(GoldenPresetDiff {
+            affected_aliases,
+            baseline_verified,
+            bundle_digest,
+            extensions_added,
+            extensions_digest,
+            extensions_removed,
+            extensions_reordered,
+            preset,
+            setting_diffs,
+            settings_digest,
+        });
+    }
+
+    // 3. Check legacy_aliases mappings.
+    let alias_keys: BTreeSet<&str> = expected
+        .legacy_aliases
+        .keys()
+        .chain(actual.fixture.legacy_aliases.keys())
+        .map(String::as_str)
+        .collect();
+    for alias in alias_keys {
+        match (
+            expected.legacy_aliases.get(alias),
+            actual.fixture.legacy_aliases.get(alias),
+        ) {
+            (Some(exp), Some(act)) if exp != act => {
+                report.drifts.push(format!(
+                    "legacy_aliases[{alias}] changed target: {exp} -> {act}"
+                ));
+            }
+            (Some(exp), None) => {
+                report
+                    .drifts
+                    .push(format!("legacy_aliases[{alias}] removed (was -> {exp})"));
+            }
+            (None, Some(act)) => {
+                report
+                    .drifts
+                    .push(format!("legacy_aliases[{alias}] added (-> {act})"));
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Check aggregate SHA256SUMS digests.
+    if expected.exports_sha256sums_15_sha256 != actual.fixture.exports_sha256sums_15_sha256 {
+        report.aggregate_diffs.push(GoldenAggregateDiff {
+            actual: actual.fixture.exports_sha256sums_15_sha256.clone(),
+            expected: expected.exports_sha256sums_15_sha256.clone(),
+            name: "exports_sha256sums_15_sha256".to_string(),
+        });
+    }
+    if expected.dist_sha256sums_sha256 != actual.fixture.dist_sha256sums_sha256 {
+        report.aggregate_diffs.push(GoldenAggregateDiff {
+            actual: actual.fixture.dist_sha256sums_sha256.clone(),
+            expected: expected.dist_sha256sums_sha256.clone(),
+            name: "dist_sha256sums_sha256".to_string(),
+        });
+    }
+
+    // 5. Check dist_sha256sums for any drift not already accounted for by a consistent
+    // moved preset bundle + its aliases.
+    let dist_keys: BTreeSet<&str> = expected
+        .dist_sha256sums
+        .keys()
+        .chain(actual.fixture.dist_sha256sums.keys())
+        .map(String::as_str)
+        .collect();
+    for fname in dist_keys {
+        let exp = expected.dist_sha256sums.get(fname);
+        let act = actual.fixture.dist_sha256sums.get(fname);
+        if exp == act {
+            continue;
+        }
+        let target_bundle = expected
+            .legacy_aliases
+            .get(fname)
+            .map_or(fname, String::as_str);
+        let accounted_by_preset = moved_bundles.contains(target_bundle)
+            && expected.legacy_aliases.get(fname) == actual.fixture.legacy_aliases.get(fname)
+            && exp == expected.canonical_bundles.get(target_bundle)
+            && act == actual.fixture.canonical_bundles.get(target_bundle);
+        if !accounted_by_preset {
+            report.drifts.push(format!(
+                "dist_sha256sums[{fname}] mismatch: expected {} vs actual {}",
+                exp.map_or("<missing>", String::as_str),
+                act.map_or("<missing>", String::as_str),
+            ));
+        }
+    }
+
+    Ok(report)
 }
 
 /// Lists the names of the regular `*.code-profile` files in `dir`, sorted in byte order.

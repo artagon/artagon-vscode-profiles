@@ -1,0 +1,181 @@
+You want the sidebar to show Rust’s logical structure:
+
+Workspace → crate → module → struct / enum / trait → fields, variants, and methods.
+
+VS Code cannot turn its built-in File Explorer into that hierarchy through settings. A separate sidebar extension has to supply the tree. After checking rust-analyzer and several extensions, I could verify a useful crate/module browser, but I could not verify a ready-made extension that provides that entire nested Rust hierarchy.
+
+Here is what you can configure today—and what would be needed for the exact explorer you want.
+
+1. Which tools actually match your requirement?
+
+Tool	What it displays	How closely it matches
+cargUI	Cargo workspace members, targets, modules/submodules, and dependency groups	Closest verified starting point for a crate/module sidebar; modules do not expand into their structs, enums, and traits
+VS Code Outline	Types, functions, and other declarations in the active document	Useful for the selected module’s contents; it does not index the whole workspace into one tree
+rust-analyzer: Rust Dependencies	Dependency crates, followed by directories and files	Still a file-oriented explorer
+cargo-modules	A selected crate’s module, type, and trait structure	Provides the relevant structure as terminal output
+A dedicated Rust explorer extension	Could combine crates, logical modules, types, and members in one navigable tree	Required for the complete behavior you described
+
+The distinction matters because cargUI advertises modules and documentation information, while Outline advertises symbols; neither claim means it supplies a complete crate-to-type tree. I checked cargUI’s tree implementation: module children are submodules. Rust-analyzer’s dependency explorer explicitly reads directories to create file and folder nodes. See the cargUI tree implementation⁠￼ and rust-analyzer dependency explorer⁠￼. The publisher documentation and VS Code navigation guide describe the corresponding views. 
+
+2. Closest ready-made configuration: crates/modules above, types below
+
+My recommendation for an immediately usable setup is cargUI plus Outline, placed together in a dedicated sidebar. You select a crate/module in the upper view, then navigate its types and members in the lower view.
+
+Install the extensions
+
+In macOS Terminal:
+
+code --install-extension rust-lang.rust-analyzer
+code --install-extension xCORViSx.cargUI
+
+You can also search those exact IDs in VS Code’s Extensions view. The cargUI extension is published as xCORViSx.cargUI⁠￼. 
+
+Replace the visible File Explorer
+
+Open the folder containing your workspace’s root Cargo.toml, then:
+
+1. Press ⌘⇧P and run View: Move View.
+2. Select cargUI.
+3. Choose New Side Bar Entry.
+4. Move Outline into that same sidebar container.
+5. Right-click the Activity Bar and hide Explorer.
+6. Resize the two views so cargUI occupies the upper section and Outline the lower section.
+
+VS Code supports moving views between containers and remembers their positions. Use View: Reset View Locations if you want to restore the defaults. These placements are UI state, so a settings.json file alone does not reproduce all of them. 
+
+The resulting sidebar gives you:
+
+* Upper section: workspace packages, crate targets, and modules.
+* Lower section: declarations in the module file you opened.
+* ⌘T: workspace-wide lookup when you already know the type’s name.
+
+This is a practical approximation. It remains two coordinated views, rather than one expandable crate-to-type tree.
+
+Configure Rust navigation
+
+Run Preferences: Open User Settings (JSON) and merge these settings into the existing object:
+
+{
+  "rust-analyzer.workspace.symbol.search.kind": "only_types",
+  "rust-analyzer.workspace.symbol.search.scope": "workspace",
+  "rust-analyzer.document.symbol.search.excludeLocals": true,
+  "outline.icons": true,
+  "outline.collapseItems": "alwaysExpand",
+  "breadcrumbs.enabled": true,
+  "breadcrumbs.filePath": "last",
+  "breadcrumbs.symbolPath": "on",
+  "[rust]": {
+    "editor.inlayHints.enabled": "on",
+    "editor.semanticHighlighting.enabled": true
+  }
+}
+
+The rust-analyzer settings make workspace-symbol searches focus on type declarations and exclude local bindings from document-symbol results. If you also want to search dependency types, change the scope to:
+
+"rust-analyzer.workspace.symbol.search.scope": "workspace_and_dependencies"
+
+These are registered rust-analyzer settings; they improve the existing navigation features but do not construct the missing project tree. 
+
+For day-to-day navigation:
+
+Action	macOS shortcut or command
+Find a type across the workspace	⌘T
+Find a declaration in the active file	⌘⇧O
+Jump to definition	F12, possibly fn+F12
+Find implementations of a trait/type	Go to Implementations
+Find the type behind a value	Go to Type Definition
+Move through the module structure	rust-analyzer: Locate parent module / Locate child modules
+
+The native symbol commands and rust-analyzer’s module navigation complement the sidebar. 
+
+3. To inspect the actual Rust type/module structure now
+
+cargo-modules is the most directly relevant verified tool for displaying the structure you described. It runs in the terminal rather than as an interactive VS Code tree.
+
+Install it:
+
+cargo install cargo-modules
+
+From your Cargo workspace, inspect a library crate:
+
+cargo modules structure \
+  --lib \
+  --package your-package \
+  --no-fns \
+  --sort-by kind
+
+Replace your-package with the package name from Cargo.toml.
+
+For a binary target:
+
+cargo modules structure \
+  --bin your-binary \
+  --package your-package \
+  --no-fns \
+  --sort-by kind
+
+--no-fns removes functions from the display, keeping the output focused on modules, types, and traits. Choose the features and target configuration appropriate to the code you want to inspect. The tool documents structure output and filtering options in its upstream repository. 
+
+I included two VS Code tasks in the downloadable pack. After merging the supplied task configuration into .vscode/tasks.json, Tasks: Run Task lets you select a library or binary structure task and enter the package name. That makes the command convenient to run inside VS Code, although its output remains a textual snapshot.
+
+4. What the exact sidebar would require
+
+If the single nested hierarchy is your requirement, I would use a native VS Code Tree View extension with these responsibilities:
+
+Layer	Responsibility
+Cargo metadata	Discover workspace packages, crate targets, root source files, and dependency identity
+rust-analyzer integration	Obtain symbols, source locations, definitions, and available semantic relationships
+Relationship model	Associate modules with their types and associate types with fields, variants, and implementations
+VS Code Tree View	Render expandable nodes and open the corresponding source when clicked
+
+The supported UI mechanism is VS Code’s TreeDataProvider, registered in a sidebar view. Cargo’s metadata command provides package and target information. A package can contain multiple targets, so the explorer should distinguish library, binary, test, and example crates where applicable. 
+
+For your Rust work, I would want the explorer to expose a path such as:
+
+frost-collections → library target → module → FrozenIntSet → fields / associated functions / implementations
+
+Its useful controls would be:
+
+* Types only: structs, enums, traits, unions, and aliases.
+* Public API only: focus on externally visible declarations.
+* Show implementations: reveal inherent methods and implemented traits.
+* Reveal current symbol: synchronize the tree with the editor.
+* Feature/target selection: make the active build configuration explicit.
+
+Those are proposed behaviors, not features supplied by the configuration pack.
+
+The difficult part is constructing correct relationships. Rust allows inline modules, external modules, #[path], conditional compilation, macro-generated items, re-exports, and multiple impl blocks. VS Code’s document/workspace symbol providers are building blocks; they do not return one complete Rust workspace hierarchy. Rust-analyzer also has custom requests, but their documented scopes do not amount to a single “give me the complete semantic project tree” API. 
+
+That is why I would treat a full explorer as a small extension project, rather than try to achieve it through theme settings or a file-tree filter.
+
+5. About the screenshot and fonts
+
+Your screenshot shows AEL Workbench’s Component explorer and System Map. Its left-hand categories are part of that application’s architecture model.
+
+I checked the source on the screenshot’s feat/work-packs-ui branch. Its theme tokens⁠￼ specify Inter Variable for the main UI and Geist Mono for monospaced text.
+
+On macOS with Homebrew:
+
+brew install --cask font-inter font-geist-mono
+
+Both fonts have Homebrew casks. 
+
+You can apply Geist Mono to the editor and terminal:
+
+{
+  "editor.fontFamily": "'Geist Mono', Menlo, Monaco, monospace",
+  "editor.fontSize": 14,
+  "editor.lineHeight": 22,
+  "terminal.integrated.fontFamily": "'Geist Mono', Menlo, monospace"
+}
+
+Changing the native sidebar’s font is a separate limitation. The proposed VS Code workbench font-family setting was still a draft in the evidence I checked, so the pack does not include an unsupported workbench.fontFamily setting. 
+
+Saved guide and configuration pack
+
+* VSCode-Rust-Semantic-Explorer.md⁠￼ — research, setup instructions, limitations, and the proposed complete explorer.
+* VSCode-Semantic-Navigation-Setup.zip⁠￼ — Rust navigation settings, macOS shortcuts, Cargo Modules tasks, AEL-inspired colors/fonts, and separate TypeScript, Go, and Python snippets from your original request.
+
+The pack’s ten JSON files were parsed successfully, and relevant settings and command IDs were checked against documentation and source manifests. It contains configuration snippets, not an implementation of the full semantic sidebar; I have not run it on your Mac.
+
+For immediate use, choose cargUI + Outline. For the single crate → module → type → member tree you asked for, a dedicated native Tree View extension is the accurate solution.

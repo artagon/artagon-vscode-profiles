@@ -28,7 +28,6 @@
       "java.import.gradle.enabled": false,
       "java.maven.downloadSources": true,
       "maven.pomfile.autoUpdateEffectivePOM": false,
-      "maven.terminal.useJavaHome": true,
       "maven.executable.preferMavenWrapper": true,
       "maven.completion.gavEnabled": true,
       "maven.dependency.enableConflictDiagnostics": true,

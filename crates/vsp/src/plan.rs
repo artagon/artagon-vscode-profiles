@@ -868,7 +868,7 @@ fn compute_profile_plan(
             .apply_final_overrides(p_name, &mut desired_settings, &mut delete_keys);
     }
 
-    let mut warnings = Vec::new();
+    let mut warnings = req.user_overlay.warnings.clone();
     let mut incomplete = false;
     // Named-profile diff invokes `code --list-extensions`, so require a representable
     // `--user-data-dir` (same preflight as `run_profile_sync`) instead of silently
@@ -1004,6 +1004,7 @@ fn compute_profile_plan(
             &retired_switch_exts,
             &user_unlocked_ids,
             allow_unlocked,
+            &mut warnings,
         ),
         None => (Vec::new(), Vec::new()),
     };
@@ -1095,7 +1096,7 @@ fn compute_user_plan(
             .apply_final_overrides(p_name, &mut desired_settings, &mut delete_keys);
     }
 
-    let mut warnings = Vec::new();
+    let mut warnings = req.user_overlay.warnings.clone();
     let mut incomplete = false;
     let store = resolve_vscode_store(req.vscode_data_dir.as_deref(), false)?;
     let settings_path = store.user_dir.join("settings.json");
@@ -1172,7 +1173,8 @@ pub fn resolve_preset_name(
     Err(VspError::TargetMissing(format!("unknown preset '{raw}'")))
 }
 
-/// Applies `--ai full|copilot|off` settings mutations and key deletions to `desired_settings`.
+/// Applies `--ai full|copilot|off` (and AI-off compositions such as `--without ai-agents`
+/// or `general-minimal`) settings mutations and key deletions to `desired_settings`.
 pub fn apply_ai_overrides(
     ai_mode: Option<AiMode>,
     resolved_modules: &[String],
@@ -1182,9 +1184,9 @@ pub fn apply_ai_overrides(
     let has_ai_mod = resolved_modules
         .iter()
         .any(|m| m == "ai-agents" || m == "ai-copilot");
-    if ai_mode == Some(AiMode::Off) {
+    if ai_mode == Some(AiMode::Off) || !has_ai_mod {
         desired_settings.insert("chat.disableAIFeatures".to_string(), Value::Bool(true));
-    } else if has_ai_mod {
+    } else {
         desired_settings.remove("chat.disableAIFeatures");
         if !delete_keys.iter().any(|k| k == "chat.disableAIFeatures") {
             delete_keys.push("chat.disableAIFeatures".to_string());
@@ -1524,8 +1526,10 @@ fn finish_plan(
 /// - An installed compromised or removed extension:
 ///   [`ExtensionChangeKind::UninstallCompromised`].
 /// - An installed superseded extension whose replacement is installed or desired, an
-///   installed `AI`-group extension under `--ai off`, or (when `prune_mode` is set) a
-///   retired, switch-retired, or unmanaged catalog extension: [`ExtensionChangeKind::Uninstall`].
+///   installed extension marked `supersededByBuiltin` (also recording the built-in feature
+///   name in `warnings`), an installed `AI`-group extension under `--ai off`, or (when
+///   `prune_mode` is set) a retired, switch-retired, or unmanaged catalog extension:
+///   [`ExtensionChangeKind::Uninstall`].
 #[allow(clippy::too_many_arguments)]
 fn diff_profile_extensions(
     catalog: &WorkspaceCatalog,
@@ -1537,6 +1541,7 @@ fn diff_profile_extensions(
     retired_switch_exts: &BTreeSet<String>,
     user_unlocked_ids: &BTreeSet<String>,
     allow_unlocked: bool,
+    warnings: &mut Vec<String>,
 ) -> (Vec<ExtensionChange>, Vec<String>) {
     let installed_norm: Vec<String> = installed
         .iter()
@@ -1558,7 +1563,7 @@ fn diff_profile_extensions(
     if !prune_retired {
         for lc in &installed_norm {
             if let Some(rec) = catalog.extension_record(lc) {
-                if rec.status == ExtensionStatus::Retired {
+                if rec.status == ExtensionStatus::Retired && !rec.is_superseded_by_builtin() {
                     for pm in &rec.pack_members {
                         retained_pack_members.insert(normalize_ext_id_key(pm));
                     }
@@ -1578,35 +1583,52 @@ fn diff_profile_extensions(
 
     let mut changes = Vec::new();
     let mut emitted_uninstalls = BTreeSet::new();
-    for lc in &installed_norm {
+    for (lc, inst) in installed_norm.iter().zip(installed.iter()) {
         let action = match catalog.extension_record(lc) {
-            Some(rec) => match rec.status {
-                ExtensionStatus::Compromised | ExtensionStatus::Removed => {
+            Some(rec) => {
+                if rec.requires_step0_removal(inst.version.as_deref()) {
                     Some(ExtensionChangeKind::UninstallCompromised)
+                } else {
+                    match rec.status {
+                        ExtensionStatus::Compromised | ExtensionStatus::Removed => None,
+                        ExtensionStatus::Superseded => {
+                            if rec.is_superseded_by_builtin() {
+                                Some(ExtensionChangeKind::Uninstall)
+                            } else {
+                                rec.replaced_by
+                                    .as_deref()
+                                    .map(normalize_ext_id_key)
+                                    .filter(|rep| {
+                                        installed_lc.contains(rep.as_str())
+                                            || desired_lc.contains(rep.as_str())
+                                    })
+                                    .map(|_| ExtensionChangeKind::Uninstall)
+                            }
+                        }
+                        _ if ai_off && rec.group.eq_ignore_ascii_case("AI") => {
+                            Some(ExtensionChangeKind::Uninstall)
+                        }
+                        ExtensionStatus::Retired => {
+                            if rec.is_superseded_by_builtin() || prune_retired {
+                                Some(ExtensionChangeKind::Uninstall)
+                            } else {
+                                None
+                            }
+                        }
+                        ExtensionStatus::Active => {
+                            let is_switch_retired = prune_retired
+                                && retired_switch_exts.contains(lc.as_str())
+                                && !desired_lc.contains(lc.as_str())
+                                && !retained_pack_members.contains(lc.as_str());
+                            let is_unmanaged = prune_unmanaged
+                                && !desired_lc.contains(lc.as_str())
+                                && !retained_pack_members.contains(lc.as_str());
+                            (is_switch_retired || is_unmanaged)
+                                .then_some(ExtensionChangeKind::Uninstall)
+                        }
+                    }
                 }
-                ExtensionStatus::Superseded => rec
-                    .replaced_by
-                    .as_deref()
-                    .map(normalize_ext_id_key)
-                    .filter(|rep| {
-                        installed_lc.contains(rep.as_str()) || desired_lc.contains(rep.as_str())
-                    })
-                    .map(|_| ExtensionChangeKind::Uninstall),
-                _ if ai_off && rec.group.eq_ignore_ascii_case("AI") => {
-                    Some(ExtensionChangeKind::Uninstall)
-                }
-                ExtensionStatus::Retired => prune_retired.then_some(ExtensionChangeKind::Uninstall),
-                ExtensionStatus::Active => {
-                    let is_switch_retired = prune_retired
-                        && retired_switch_exts.contains(lc.as_str())
-                        && !desired_lc.contains(lc.as_str())
-                        && !retained_pack_members.contains(lc.as_str());
-                    let is_unmanaged = prune_unmanaged
-                        && !desired_lc.contains(lc.as_str())
-                        && !retained_pack_members.contains(lc.as_str());
-                    (is_switch_retired || is_unmanaged).then_some(ExtensionChangeKind::Uninstall)
-                }
-            },
+            }
             None => {
                 let is_unmanaged_member = prune_unmanaged
                     && known_pack_members.contains(lc.as_str())
@@ -1617,6 +1639,17 @@ fn diff_profile_extensions(
         };
         if let Some(action) = action {
             if emitted_uninstalls.insert(lc.clone()) {
+                if action == ExtensionChangeKind::Uninstall {
+                    if let Some(builtin) = catalog
+                        .extension_record(lc)
+                        .and_then(|rec| rec.superseded_by_builtin.as_ref())
+                    {
+                        warnings.push(format!(
+                            "extension '{lc}' is unwanted: superseded by built-in VS Code feature '{}' (since VS Code {})",
+                            builtin.feature, builtin.since_version
+                        ));
+                    }
+                }
                 changes.push(ExtensionChange {
                     id: lc.clone(),
                     action,

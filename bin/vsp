@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# vsp — Thin Bash 3.2+ CLI facade for artagon-vscode-profiles (v3.0.0).
+# vsp — Thin Bash 3.2+ CLI facade for artagon-vscode-profiles (v3.1.0).
 # Delegates immediately to compiled Rust binary when available; otherwise routes
 # vsp verbs to existing scripts/vspcli and sibling scripts (zero new parser/lock code).
 set -euo pipefail
 
-VSP_VERSION="3.0.0"
+VSP_VERSION="3.1.0"
 
 _vsp_resolve_real() {
   local p="${1}" hops=0 d t

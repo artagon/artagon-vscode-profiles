@@ -11,6 +11,7 @@
 //! `Microsoft.VisualStudio.Code.Engine`) fails closed with [`VspError::IncompleteObservation`]
 //! (exit `7`).
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{serde_as, DefaultOnNull};
 
@@ -20,17 +21,29 @@ use crate::exit_codes::{VspError, VspResult};
 pub const DEFAULT_MARKETPLACE_API_URL: &str =
     "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery";
 
+/// Default Open VSX Registry REST API base URL.
+pub const DEFAULT_OPEN_VSX_API_URL: &str = "https://open-vsx.org/api";
+
 /// Required `Accept` header for the Visual Studio Marketplace Gallery API v3.0 preview.
 pub const MARKETPLACE_ACCEPT_HEADER: &str = "application/json;api-version=3.0-preview.1";
 
 /// Marketplace asset type identifying the downloadable VSIX archive.
 pub const ASSET_TYPE_VSIX_PACKAGE: &str = "Microsoft.VisualStudio.Services.VSIXPackage";
 
+/// Marketplace asset type identifying the VSIX signature archive (`.sigzip`) verified by `vsce-sign`.
+pub const ASSET_TYPE_VSIX_SIGNATURE: &str = "Microsoft.VisualStudio.Services.VsixSignature";
+
+/// Marketplace asset type identifying the extension license text file.
+pub const ASSET_TYPE_LICENSE: &str = "Microsoft.VisualStudio.Services.Content.License";
+
 /// Marketplace version property key marking a pre-release build (`"true"`).
 pub const PROPERTY_PRE_RELEASE: &str = "Microsoft.VisualStudio.Code.PreRelease";
 
 /// Marketplace version property key declaring the required VS Code `engines.vscode` semver range.
 pub const PROPERTY_ENGINE: &str = "Microsoft.VisualStudio.Code.Engine";
+
+/// Marketplace version property key carrying a license link, when published.
+pub const PROPERTY_LICENSE_LINK: &str = "Microsoft.VisualStudio.Services.Links.License";
 
 /// Marketplace filter criterion type matching exact extension IDs (`publisher.name`).
 pub const FILTER_TYPE_EXTENSION_NAME: u32 = 7;
@@ -43,6 +56,10 @@ pub const FLAGS_COMPAT_LATEST: u32 = 529;
 
 /// Marketplace query flags used for `dev compat` fallback queries to locate stable version history.
 pub const FLAGS_COMPAT_ALL_VERSIONS: u32 = 17;
+
+/// Marketplace query flags used for `dev audit` batches: latest version + statistics + properties
+/// + asset files (`0x200 | 0x100 | 0x10 | 0x02 | 0x01 = 787`).
+pub const FLAGS_AUDIT_LATEST: u32 = 787;
 
 /// Maximum Marketplace JSON response body read into memory (`64 MiB`).
 pub const MAX_MARKETPLACE_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
@@ -124,6 +141,30 @@ impl ExtensionQueryRequest {
             }],
             asset_types: Vec::new(),
             flags,
+        }
+    }
+
+    /// Builds a batch audit query for `dev audit` using [`FLAGS_AUDIT_LATEST`], requesting
+    /// latest version metadata, install statistics, publisher verification, and license/signature
+    /// asset links.
+    #[must_use]
+    pub fn for_audit_batch(ids: &[String]) -> Self {
+        let criteria = ids
+            .iter()
+            .map(|id| ExtensionQueryCriterion::by_extension_id(id.clone()))
+            .collect();
+        Self {
+            filters: vec![ExtensionQueryFilter {
+                criteria,
+                page_number: 1,
+                page_size: 100,
+            }],
+            asset_types: vec![
+                ASSET_TYPE_VSIX_PACKAGE.to_string(),
+                ASSET_TYPE_VSIX_SIGNATURE.to_string(),
+                ASSET_TYPE_LICENSE.to_string(),
+            ],
+            flags: FLAGS_AUDIT_LATEST,
         }
     }
 }
@@ -218,13 +259,34 @@ pub struct MarketplacePublisher {
     /// Marketplace publisher identifier (e.g. `"rust-lang"`).
     #[serde(default)]
     pub publisher_name: String,
+    /// Human-readable publisher display name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Publisher domain claimed in Marketplace metadata.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Whether Microsoft has verified domain ownership for this publisher.
+    #[serde(default)]
+    pub is_domain_verified: Option<bool>,
+}
+
+/// Numeric statistic entry inside [`MarketplaceExtension::statistics`] (e.g. `"install"`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceStatistic {
+    /// Statistic key name (such as `"install"`, `"updateCount"`, or `"averagerating"`).
+    #[serde(default)]
+    pub statistic_name: String,
+    /// Numeric value reported by Marketplace.
+    pub value: serde_json::Number,
 }
 
 /// Forward-compatible extension record returned by Marketplace `extensionquery`.
+#[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketplaceExtension {
-    /// Publisher metadata carrying `publisherName`.
+    /// Publisher metadata carrying `publisherName` and domain verification status.
     #[serde(default)]
     pub publisher: Option<MarketplacePublisher>,
     /// Extension name (suffix after `.`).
@@ -233,6 +295,16 @@ pub struct MarketplaceExtension {
     /// Available extension versions; `None` signals missing structure.
     #[serde(default)]
     pub versions: Option<Vec<MarketplaceVersion>>,
+    /// Marketplace usage statistics (`install`, `updateCount`, etc.).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    pub statistics: Vec<MarketplaceStatistic>,
+    /// RFC 3339 timestamp when the extension was last updated on Marketplace.
+    #[serde(default)]
+    pub last_updated: Option<String>,
+    /// RFC 3339 initial release timestamp on Marketplace.
+    #[serde(default)]
+    pub release_date: Option<String>,
 }
 
 /// Selected version + `engines.vscode` metadata extracted for `vsp dev compat`.
@@ -269,6 +341,52 @@ impl MarketplaceExtension {
             .map_or("", |p| p.publisher_name.as_str());
         let name = self.extension_name.as_deref().unwrap_or("");
         format!("{publisher}.{name}").eq_ignore_ascii_case(ext_id)
+    }
+
+    /// Returns the reported `"install"` statistic rounded to a non-negative integer, when present.
+    #[must_use]
+    pub fn install_count(&self) -> Option<u64> {
+        self.statistics
+            .iter()
+            .find(|s| s.statistic_name.eq_ignore_ascii_case("install"))
+            .and_then(|s| {
+                s.value.as_u64().or_else(|| {
+                    s.value
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| {
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let n = v.round() as u64;
+                            n
+                        })
+                })
+            })
+    }
+
+    /// Returns whether the publisher is domain-verified on Visual Studio Marketplace, if reported.
+    #[must_use]
+    pub fn is_verified_publisher(&self) -> Option<bool> {
+        self.publisher.as_ref().and_then(|p| p.is_domain_verified)
+    }
+
+    /// Returns the most recent release timestamp from `versions[0].last_updated` or `last_updated`.
+    #[must_use]
+    pub fn latest_release_date(&self) -> Option<&str> {
+        self.versions
+            .as_deref()
+            .and_then(|vs| vs.first())
+            .and_then(|v| v.last_updated.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.last_updated
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                self.release_date
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
     }
 
     /// Selects the latest stable version (or newest pre-release fallback) and verifies that both
@@ -325,6 +443,9 @@ pub struct MarketplaceVersion {
     /// Extension version string (e.g. `"1.2.3"`).
     #[serde(default)]
     pub version: Option<String>,
+    /// RFC 3339 timestamp when this specific version was published/updated.
+    #[serde(default)]
+    pub last_updated: Option<String>,
     /// Optional Marketplace target platform (e.g. `"darwin-arm64"`, `"universal"`, or omitted).
     #[serde(default)]
     pub target_platform: Option<String>,
@@ -366,6 +487,36 @@ impl MarketplaceVersion {
             .and_then(|f| f.source.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the trimmed non-empty `VsixSignature` archive download URL from `files[]`, if present.
+    #[must_use]
+    pub fn vsix_signature_url(&self) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|f| f.asset_type == ASSET_TYPE_VSIX_SIGNATURE)
+            .and_then(|f| f.source.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the trimmed non-empty license asset or property link, if present.
+    #[must_use]
+    pub fn license_link(&self) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|f| f.asset_type == ASSET_TYPE_LICENSE)
+            .and_then(|f| f.source.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.properties
+                    .iter()
+                    .find(|p| p.key == PROPERTY_LICENSE_LINK)
+                    .and_then(|p| p.value.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
     }
 
     /// Returns the trimmed non-empty version string, if present.
@@ -453,4 +604,194 @@ pub fn post_extension_query(
     }
 
     Ok(parsed)
+}
+
+/// Forward-compatible response returned by the Open VSX `/api/<namespace>/<name>` endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenVsxExtensionResponse {
+    /// Publisher namespace on Open VSX.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Extension name on Open VSX.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Latest extension version published on Open VSX.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// RFC 3339 publication timestamp of the latest Open VSX release.
+    #[serde(default)]
+    pub timestamp: Option<String>,
+    /// SPDX license string reported by Open VSX (for example `"MIT"` or `"Apache-2.0"`).
+    #[serde(default)]
+    pub license: Option<String>,
+    /// Total download count reported by Open VSX.
+    #[serde(default)]
+    pub download_count: Option<u64>,
+    /// Whether the Open VSX publisher namespace is verified.
+    #[serde(default)]
+    pub verified: Option<bool>,
+    /// Open VSX namespace access mode (`"restricted"` indicates a claimed/verified namespace).
+    #[serde(default)]
+    pub namespace_access: Option<String>,
+}
+
+impl OpenVsxExtensionResponse {
+    /// Returns `true` when Open VSX reports a verified/restricted publisher namespace.
+    #[must_use]
+    pub fn is_namespace_verified(&self) -> bool {
+        self.verified == Some(true)
+            || self
+                .namespace_access
+                .as_deref()
+                .is_some_and(|access| access.eq_ignore_ascii_case("restricted"))
+    }
+}
+
+/// Queries the Open VSX Registry REST API (`/api/<publisher>/<name>`) for a single extension.
+///
+/// Returns `Ok(None)` when the registry responds with HTTP `404` (extension absent on Open VSX).
+/// Any transport failure, timeout, non-2xx/non-404 status, or malformed JSON body fails closed
+/// with [`VspError::IncompleteObservation`] (exit `7`).
+///
+/// # Errors
+///
+/// Returns [`VspError::UsageOrConfig`] if `ext_id` lacks a `publisher.name` separator, or
+/// [`VspError::IncompleteObservation`] (exit `7`) if the Open VSX registry is unreachable or
+/// returns malformed JSON.
+pub fn fetch_open_vsx_extension(
+    agent: &ureq::Agent,
+    api_base_url: &str,
+    ext_id: &str,
+) -> VspResult<Option<OpenVsxExtensionResponse>> {
+    let Some((publisher, name)) = ext_id.split_once('.') else {
+        return Err(VspError::UsageOrConfig(format!(
+            "invalid extension id '{ext_id}' (expected publisher.name)"
+        )));
+    };
+    let base = api_base_url.trim_end_matches('/');
+    let url = format!("{base}/{publisher}/{name}");
+    let mut resp = match agent.get(&url).call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(err) => {
+            return Err(VspError::IncompleteObservation(format!(
+                "Open VSX API request failed for '{ext_id}': {err}"
+            )));
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        return Err(VspError::IncompleteObservation(format!(
+            "Open VSX API returned HTTP {status} for '{ext_id}'"
+        )));
+    }
+    let parsed: OpenVsxExtensionResponse = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_MARKETPLACE_RESPONSE_BYTES)
+        .read_json()
+        .map_err(|err| {
+            VspError::IncompleteObservation(format!(
+                "malformed Open VSX JSON for '{ext_id}': {err}"
+            ))
+        })?;
+    Ok(Some(parsed))
+}
+
+/// Canonical upstream extension registry identifier recorded during pinning and auditing.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegistrySource {
+    /// Microsoft Visual Studio Marketplace (`marketplace.visualstudio.com`).
+    Marketplace,
+    /// Eclipse Open VSX Registry (`open-vsx.org`).
+    OpenVsx,
+}
+
+impl RegistrySource {
+    /// Returns the canonical kebab-case wire string (`"marketplace"` or `"open-vsx"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Marketplace => "marketplace",
+            Self::OpenVsx => "open-vsx",
+        }
+    }
+}
+
+/// Outcome of evaluating registry preference across Visual Studio Marketplace and Open VSX.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryPreferenceDecision {
+    /// Selected registry source, or `None` when the extension was unavailable on both registries.
+    pub selected: Option<RegistrySource>,
+    /// Human-readable justification for the registry selection.
+    pub reason: String,
+}
+
+/// Applies the registry preference rule when an extension is observed on one or both registries:
+///
+/// - When available on both Visual Studio Marketplace and Open VSX, selects
+///   [`RegistrySource::Marketplace`] unless `prefer_open_vsx_when_verified` is `true` **and**
+///   `open_vsx_namespace_verified` is `true`. An unverified Open VSX namespace NEVER overrides
+///   Visual Studio Marketplace.
+/// - When available only on Visual Studio Marketplace, selects [`RegistrySource::Marketplace`].
+/// - When available only on Open VSX, selects [`RegistrySource::OpenVsx`] only when its namespace
+///   is verified (or discloses unverified Open VSX-only availability).
+#[must_use]
+pub fn select_preferred_registry(
+    marketplace_available: bool,
+    open_vsx_available: bool,
+    open_vsx_namespace_verified: bool,
+    prefer_open_vsx_when_verified: bool,
+) -> RegistryPreferenceDecision {
+    match (marketplace_available, open_vsx_available) {
+        (true, true) => {
+            if prefer_open_vsx_when_verified && open_vsx_namespace_verified {
+                RegistryPreferenceDecision {
+                    selected: Some(RegistrySource::OpenVsx),
+                    reason: "available on both registries; Open VSX selected because publisher namespace is verified".to_string(),
+                }
+            } else if open_vsx_namespace_verified {
+                RegistryPreferenceDecision {
+                    selected: Some(RegistrySource::Marketplace),
+                    reason: "available on both registries; Visual Studio Marketplace selected as primary default".to_string(),
+                }
+            } else {
+                RegistryPreferenceDecision {
+                    selected: Some(RegistrySource::Marketplace),
+                    reason: "available on both registries; Visual Studio Marketplace required because Open VSX namespace is unverified".to_string(),
+                }
+            }
+        }
+        (true, false) => RegistryPreferenceDecision {
+            selected: Some(RegistrySource::Marketplace),
+            reason: "available only on Visual Studio Marketplace".to_string(),
+        },
+        (false, true) => {
+            if open_vsx_namespace_verified {
+                RegistryPreferenceDecision {
+                    selected: Some(RegistrySource::OpenVsx),
+                    reason: "available only on Open VSX (verified publisher namespace)".to_string(),
+                }
+            } else {
+                RegistryPreferenceDecision {
+                    selected: Some(RegistrySource::OpenVsx),
+                    reason:
+                        "available only on Open VSX (warning: publisher namespace is unverified)"
+                            .to_string(),
+                }
+            }
+        }
+        (false, false) => RegistryPreferenceDecision {
+            selected: None,
+            reason: "unavailable on both Visual Studio Marketplace and Open VSX".to_string(),
+        },
+    }
 }

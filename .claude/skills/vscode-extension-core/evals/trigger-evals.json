@@ -1,0 +1,86 @@
+{
+  "contract_version": "artagon/skill-evals/v2",
+  "skill_name": "vscode-extension-core",
+  "queries": [
+    {
+      "query": "Why does my VS Code extension activate on every startup with activationEvents: [\"*\"]?",
+      "should_trigger": true,
+      "split": "train"
+    },
+    {
+      "query": "How do I declare configuration scopes in package.json contributes.configuration?",
+      "should_trigger": true,
+      "split": "val"
+    },
+    {
+      "query": "How do I gate a command menu item with a when-clause in package.json?",
+      "should_trigger": true,
+      "split": "test"
+    },
+    {
+      "query": "How do I declare capabilities.untrustedWorkspaces for Workspace Trust?",
+      "should_trigger": true,
+      "split": "train"
+    },
+    {
+      "query": "How do I bundle a VS Code extension with esbuild into dist/extension.js?",
+      "should_trigger": true,
+      "split": "val"
+    },
+    {
+      "query": "How do I localize package.json strings with package.nls.json and @vscode/l10n?",
+      "should_trigger": true,
+      "split": "test"
+    },
+    {
+      "query": "How should I register disposables in ExtensionContext.subscriptions?",
+      "should_trigger": true,
+      "split": "train"
+    },
+    {
+      "query": "How do I lint my extension package.json manifest for startup activation and missing scopes?",
+      "should_trigger": true,
+      "split": "val"
+    },
+    {
+      "query": "How do I build a TreeDataProvider sidebar tree view in VS Code?",
+      "should_trigger": false,
+      "split": "test"
+    },
+    {
+      "query": "How do I set a strict Content-Security-Policy nonce in a WebviewPanel?",
+      "should_trigger": false,
+      "split": "train"
+    },
+    {
+      "query": "How do I connect a vscode-languageclient LSP server?",
+      "should_trigger": false,
+      "split": "val"
+    },
+    {
+      "query": "How do I publish an extension to Open VSX with ovsx?",
+      "should_trigger": false,
+      "split": "test"
+    },
+    {
+      "query": "How do I register a tool with vscode.lm.registerTool?",
+      "should_trigger": false,
+      "split": "train"
+    },
+    {
+      "query": "Where does VS Code store user settings.json on Linux?",
+      "should_trigger": false,
+      "split": "val"
+    },
+    {
+      "query": "Write a .prompt.md file for Copilot chat.",
+      "should_trigger": false,
+      "split": "test"
+    },
+    {
+      "query": "Create a .instructions.md file for TypeScript.",
+      "should_trigger": false,
+      "split": "train"
+    }
+  ]
+}
