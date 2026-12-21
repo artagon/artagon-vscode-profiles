@@ -35,6 +35,15 @@ ruby -c Formula/vsp.rb
 
 The `vsp --catalog . dev validate` command checks the canonical catalog, packs, dependency graph, scope rules, and extension policy. The `vsp --catalog . dev docs --check` command verifies both the `README.md` matrix block and the `docs/rust.md` §12 policy blocks. Use `vsp dev dist` to render release bundles. For changes to composition or export, compare two distribution runs in separate directories and review `SHA256SUMS`. Also run validation with the embedded catalog for changes to the snapshot or its loader.
 
+## Build caching (`kache`) and fast local checks
+
+Local Rust builds stay fast across branches and worktrees with [`kache`](https://github.com/kunobi-ninja/kache) (compiler cache) and [`cargo-nextest`](https://nexte.st/). Both are optional: plain `cargo` and GitHub Actions CI build without them.
+
+- **Per-machine `kache` setup:** Run `kache init --check` to preview and `kache init` to configure `rustc-wrapper = "kache"` in your user Cargo config (`~/.cargo/config.toml`). Do not commit `rustc-wrapper = "kache"` in `.cargo/config.toml`, and do not commit `.kache.toml` (it is gitignored because `kache` replaces `~/.config/kache/config.toml` instead of merging).
+- **Incremental compilation:** Leave `CARGO_INCREMENTAL` unset. `kache 2.x` uses adaptive incremental compilation for edited workspace crates while restoring dependencies from its content-addressed cache.
+- **Diagnostics and bypass:** Run `kache doctor`, `kache stats --last-build`, or `kache explain` to inspect hits and misses. Bypass `kache` for a single invocation with `RUSTC_WRAPPER="" KACHE_DISABLED=1 cargo ...`.
+- **Workspace aliases & nextest:** `.cargo/config.toml` defines portable shortcuts (`cargo xcheck`, `cargo xclippy`, `cargo xtest`, `cargo xnextest`, `cargo xdoc`, `cargo xvalidate`), and `.config/nextest.toml` configures `cargo nextest run --workspace --all-features` (`--profile ci` for JUnit output). Cargo builds dependencies with `opt-level = 2` and `debug = false` in dev/test profiles, while `vsp` itself compiles with `debug = "line-tables-only"`.
+
 For changes under `packs/rtk-terminal/scripts/`, run:
 
 ```sh

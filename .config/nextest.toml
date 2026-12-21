@@ -1,0 +1,23 @@
+# Nextest configuration for `vsp` (`artagon-vscode-profiles`).
+# Reference: https://nexte.st/docs/configuration/reference/
+#
+# Tests are deterministic; retries stay at zero so intermittent failures are
+# never masked as passes.
+
+[profile.default]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 3 }
+leak-timeout = "500ms"
+
+[profile.ci]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 4 }
+leak-timeout = "500ms"
+
+[profile.ci.junit]
+path = "junit.xml"
+report-name = "vsp-nextest"
+store-success-output = false
+store-failure-output = true
