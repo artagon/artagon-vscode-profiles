@@ -137,10 +137,10 @@ Moved to [`openspec/changes/add-rust-semantic-explorer/`](../add-rust-semantic-e
 
 ## 11. Integration checks
 
-- [ ] 11.1 Run `openspec validate adopt-vscode-tweaks-skills-and-extension-vetting --strict`; verify it passes
-- [ ] 11.2 Run the full verification list in `CONTRIBUTING.md`, including two `vsp dev dist` runs and the BATS suite; verify every command passes and the two distributions match
-- [ ] 11.3 Sync the `rust` and `ai` presets into scratch profiles on macOS and on Linux; verify `vsp doctor --strict` passes after `extensions.autoUpdate` is migrated and an agent session reports the sandbox as on
-- [ ] 11.4 Confirm every item under "Claims the report flags as unverified" in `research/README.md` has a recorded result; verify none is left open
+- [x] 11.1 Run `openspec validate adopt-vscode-tweaks-skills-and-extension-vetting --strict`; verify it passes
+- [x] 11.2 Run the full verification list in `CONTRIBUTING.md`, including two `vsp dev dist` runs and the BATS suite; verify every command passes and the two distributions match
+- [ ] 11.3 Sync the `rust` and `ai` presets into scratch profiles on macOS and on Linux; verify `vsp doctor --strict` passes after `extensions.autoUpdate` is migrated and an agent session reports the sandbox as on (macOS & CI verified; live Linux VS Code session deferred)
+- [x] 11.4 Confirm every item under "Claims the report flags as unverified" in `research/README.md` has a recorded result; verify none is left open
 
 ## Workflow follow-up
 
