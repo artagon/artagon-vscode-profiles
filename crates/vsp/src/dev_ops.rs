@@ -1,5 +1,5 @@
 //! Maintainer operations backing `vsp dev pins`, `vsp dev compat`, `vsp dev docs`,
-//! `vsp dev golden`, `vsp dev inventory`, and `vsp dev hooks`.
+//! `vsp dev golden`, `vsp dev inventory`, `vsp dev audit`, and `vsp dev hooks`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -15,10 +16,14 @@ use serde_with::skip_serializing_none;
 
 use crate::exit_codes::{write_stdout, write_stdout_line, ExitCode, VspError, VspResult};
 use crate::marketplace::{
-    post_extension_query, ExtensionQueryCriterion, ExtensionQueryFilter, ExtensionQueryRequest,
-    MarketplaceExtension, FLAGS_COMPAT_ALL_VERSIONS, FLAGS_COMPAT_LATEST,
+    fetch_open_vsx_extension, post_extension_query, select_preferred_registry,
+    ExtensionQueryCriterion, ExtensionQueryFilter, ExtensionQueryRequest, MarketplaceExtension,
+    OpenVsxExtensionResponse, DEFAULT_OPEN_VSX_API_URL, FLAGS_COMPAT_ALL_VERSIONS,
+    FLAGS_COMPAT_LATEST,
 };
-use crate::model::{ExtensionPinsManifest, PinVsixUrl, PinsLoadState, UxPreset, WorkspaceCatalog};
+use crate::model::{
+    ExtensionPinsManifest, ExtensionStatus, PinVsixUrl, PinsLoadState, UxPreset, WorkspaceCatalog,
+};
 use crate::policy::audit_settings_inventory;
 use crate::provenance::write_file_atomic;
 use crate::resolver::{
@@ -42,9 +47,12 @@ use crate::types::{
 use crate::vscode::{find_binary, find_code_binary, run_code_command};
 use crate::vsix::{
     build_marketplace_http_agent, build_vsix_http_agent, catalog_is_embedded,
-    current_lock_platform, download_and_cache_vsix_with_agent, load_lockfile_strict,
-    query_marketplace_extension_versions, query_marketplace_universal_pin_with_agent,
-    resolve_vsix_cache_dir,
+    compare_manifest_facts, current_lock_platform, download_and_cache_vsix_with_agent,
+    download_vsix_signature_archive, enforce_manifest_admission, extract_vsix_manifest_facts,
+    extract_vsix_manifest_facts_from_bytes, load_lockfile_strict, probe_vsix_signature_verifier,
+    query_marketplace_extension_version_assets, query_marketplace_extension_versions,
+    query_marketplace_universal_pin_with_agent, resolve_vsix_cache_dir, verify_vsix_signature,
+    ManifestFacts,
 };
 
 pub use crate::marketplace::DEFAULT_MARKETPLACE_API_URL;
@@ -562,6 +570,8 @@ struct LockfileRefreshContext<'a> {
     api_url: &'a str,
     effective_cache: Option<&'a Path>,
     allow_test: bool,
+    accept_manifest_changes: bool,
+    verifier_bin: Option<PathBuf>,
     now: Rfc3339Timestamp,
     emit_stdout: bool,
 }
@@ -571,6 +581,7 @@ struct RefreshLockfileRequest<'a> {
     catalog_root: &'a Path,
     lock_path: &'a Path,
     dry_run: bool,
+    accept_manifest_changes: bool,
     json: bool,
     quiet: bool,
     api_url: &'a str,
@@ -585,6 +596,7 @@ fn refresh_lockfile(
     catalog_root: &Path,
     lock_path: &Path,
     dry_run: bool,
+    accept_manifest_changes: bool,
     json: bool,
     quiet: bool,
     settings: &RuntimeSettings,
@@ -596,6 +608,7 @@ fn refresh_lockfile(
         catalog_root,
         lock_path,
         dry_run,
+        accept_manifest_changes,
         json,
         quiet,
         api_url,
@@ -604,12 +617,77 @@ fn refresh_lockfile(
     })
 }
 
+fn is_zip_archive_file(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"PK\x03\x04"
+}
+
+fn verify_downloaded_vsix_admission(
+    ctx: &LockfileRefreshContext<'_>,
+    ext_id: &str,
+    new_sha: &str,
+    prev_sha: Option<&str>,
+    signature_url: Option<&str>,
+) -> VspResult<()> {
+    let Some(cache_dir) = ctx.effective_cache else {
+        return Ok(());
+    };
+    let new_vsix = cache_dir.join(format!("{ext_id}-{new_sha}.vsix"));
+    if !new_vsix.is_file() {
+        return Ok(());
+    }
+
+    // 1. Optional VSIX signature verification when Marketplace publishes a `.sigzip` archive
+    //    and a `vsce-sign` binary is available on this host.
+    if let (Some(sig_url), Some(bin)) = (signature_url, ctx.verifier_bin.as_deref()) {
+        static SIGZIP_STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = SIGZIP_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let sig_tmp = cache_dir.join(format!("{ext_id}-{new_sha}.{pid}.{seq}.sigzip.tmp"));
+        let download_res = download_vsix_signature_archive(
+            ctx.vsix_agent,
+            sig_url,
+            &sig_tmp,
+            ctx.allow_test,
+            ext_id,
+        );
+        let verify_res = match download_res {
+            Ok(()) => verify_vsix_signature(ext_id, &new_vsix, Some(&sig_tmp), Some(bin)),
+            Err(err) => Err(err),
+        };
+        let _ = fs::remove_file(&sig_tmp);
+        let _report = verify_res?;
+    }
+
+    // 2. Bounded manifest inspection & admission comparison against previously cached VSIX.
+    if is_zip_archive_file(&new_vsix) {
+        let next_facts = extract_vsix_manifest_facts(&new_vsix)?;
+        if let Some(old_sha) = prev_sha {
+            if old_sha != new_sha {
+                let old_vsix = cache_dir.join(format!("{ext_id}-{old_sha}.vsix"));
+                if old_vsix.is_file() && is_zip_archive_file(&old_vsix) {
+                    let prev_facts = extract_vsix_manifest_facts(&old_vsix)?;
+                    let diff = compare_manifest_facts(&prev_facts, &next_facts);
+                    let _accepted =
+                        enforce_manifest_admission(ext_id, &diff, ctx.accept_manifest_changes)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn refresh_tier1_universal(
     ctx: &LockfileRefreshContext<'_>,
     ext_id: &str,
+    prev_sha: Option<&str>,
 ) -> VspResult<RefreshedLockEntry> {
-    let versions = query_marketplace_extension_versions(ctx.mp_agent, ext_id, ctx.api_url)?;
-    let (chosen_ver, vsix_url_raw) = versions
+    let versions = query_marketplace_extension_version_assets(ctx.mp_agent, ext_id, ctx.api_url)?;
+    let (chosen_ver, vsix_url_raw, sig_url) = versions
         .into_iter()
         .find_map(|v| {
             let is_universal = v
@@ -617,7 +695,7 @@ fn refresh_tier1_universal(
                 .as_deref()
                 .is_none_or(|tp| tp.eq_ignore_ascii_case("universal"));
             if !v.is_prerelease && is_universal {
-                v.vsix_url.map(|url| (v.version, url))
+                v.vsix_url.map(|url| (v.version, url, v.signature_url))
             } else {
                 None
             }
@@ -641,6 +719,7 @@ fn refresh_tier1_universal(
         ctx.allow_test,
     )?;
     let sha256 = Sha256Hex::try_new(sha_raw)?;
+    verify_downloaded_vsix_admission(ctx, ext_id, sha256.as_str(), prev_sha, sig_url.as_deref())?;
     if ctx.emit_stdout {
         write_stdout_line(&format!("pinned {ext_id}@{version} ({sha256})"))?;
     }
@@ -682,8 +761,9 @@ fn refresh_tier1_platform(
     ctx: &LockfileRefreshContext<'_>,
     ext_id: &str,
     lock_platforms: &[HostPlatform],
+    prev_targets: Option<&BTreeMap<HostPlatform, LockTargetDigest>>,
 ) -> VspResult<Option<RefreshedLockEntry>> {
-    let versions = query_marketplace_extension_versions(ctx.mp_agent, ext_id, ctx.api_url)?;
+    let versions = query_marketplace_extension_version_assets(ctx.mp_agent, ext_id, ctx.api_url)?;
     let mut matched_targets: Vec<(HostPlatform, Sha256Hex, RefreshVsixUrl)> = Vec::new();
     let mut selected_version: Option<SemverVersion> = None;
 
@@ -694,12 +774,14 @@ fn refresh_tier1_platform(
                 .as_deref()
                 .is_some_and(|tp| tp.eq_ignore_ascii_case(plat.as_str()));
             if !v.is_prerelease && plat_match {
-                v.vsix_url.as_deref().map(|url| (&v.version, url))
+                v.vsix_url
+                    .as_deref()
+                    .map(|url| (&v.version, url, v.signature_url.as_deref()))
             } else {
                 None
             }
         });
-        if let Some((ver_raw, vsix_url_raw)) = matched {
+        if let Some((ver_raw, vsix_url_raw, sig_url)) = matched {
             let validated_url = RefreshVsixUrl::parse(vsix_url_raw, ctx.allow_test)?;
             let sha_raw = download_and_cache_vsix_with_agent(
                 ctx.vsix_agent,
@@ -709,6 +791,10 @@ fn refresh_tier1_platform(
                 ctx.allow_test,
             )?;
             let sha256 = Sha256Hex::try_new(sha_raw)?;
+            let prev_sha = prev_targets
+                .and_then(|t| t.get(&plat))
+                .map(|d| d.sha256.as_str());
+            verify_downloaded_vsix_admission(ctx, ext_id, sha256.as_str(), prev_sha, sig_url)?;
             if selected_version.is_none() {
                 selected_version = Some(SemverVersion::parse(ver_raw).map_err(|err| {
                     VspError::IncompleteObservation(format!(
@@ -792,6 +878,8 @@ fn refresh_lockfile_with_request(req: &RefreshLockfileRequest<'_>) -> VspResult<
         api_url: req.api_url,
         effective_cache: if req.dry_run { None } else { req.cache_dir },
         allow_test: req.allow_test,
+        accept_manifest_changes: req.accept_manifest_changes,
+        verifier_bin: probe_vsix_signature_verifier(None),
         now: Rfc3339Timestamp::now_utc(),
         emit_stdout: !req.quiet && !req.json,
     };
@@ -808,13 +896,17 @@ fn refresh_lockfile_with_request(req: &RefreshLockfileRequest<'_>) -> VspResult<
     for (ext_id, entry) in &manifest.extensions {
         match entry {
             LockEntry::Tier1(
-                Tier1Lock::VerifiedUniversal { .. }
+                t1 @ (Tier1Lock::VerifiedUniversal { .. }
                 | Tier1Lock::PendingRefresh {
                     universal: Some(true),
                     ..
-                },
+                }),
             ) => {
-                match refresh_tier1_universal(&ctx, ext_id)? {
+                let prev_sha = match t1 {
+                    Tier1Lock::VerifiedUniversal { digest, .. } => Some(digest.sha256.as_str()),
+                    _ => None,
+                };
+                match refresh_tier1_universal(&ctx, ext_id, prev_sha)? {
                     RefreshedLockEntry::Domain(updated) => {
                         raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(&updated));
                         domain_extensions.insert(ext_id.clone(), updated);
@@ -827,28 +919,34 @@ fn refresh_lockfile_with_request(req: &RefreshLockfileRequest<'_>) -> VspResult<
                 refreshed_t1_universal.push(ext_id.clone());
             }
             LockEntry::Tier1(
-                Tier1Lock::VerifiedPlatform { .. }
+                t1 @ (Tier1Lock::VerifiedPlatform { .. }
                 | Tier1Lock::PendingRefresh {
                     universal: Some(false) | None,
                     ..
-                },
-            ) => match refresh_tier1_platform(&ctx, ext_id, &lock_platforms)? {
-                Some(RefreshedLockEntry::Domain(updated)) => {
-                    raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(&updated));
-                    domain_extensions.insert(ext_id.clone(), updated);
-                    refreshed_t1_native.push(ext_id.clone());
+                }),
+            ) => {
+                let prev_targets = match t1 {
+                    Tier1Lock::VerifiedPlatform { targets, .. } => Some(targets),
+                    _ => None,
+                };
+                match refresh_tier1_platform(&ctx, ext_id, &lock_platforms, prev_targets)? {
+                    Some(RefreshedLockEntry::Domain(updated)) => {
+                        raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(&updated));
+                        domain_extensions.insert(ext_id.clone(), updated);
+                        refreshed_t1_native.push(ext_id.clone());
+                    }
+                    Some(RefreshedLockEntry::TestFixtureRaw(raw)) => {
+                        used_test_fixture_url = true;
+                        raw_extensions.insert(ext_id.clone(), raw);
+                        refreshed_t1_native.push(ext_id.clone());
+                    }
+                    None => {
+                        raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(entry));
+                        domain_extensions.insert(ext_id.clone(), entry.clone());
+                        skipped_native.push(ext_id.clone());
+                    }
                 }
-                Some(RefreshedLockEntry::TestFixtureRaw(raw)) => {
-                    used_test_fixture_url = true;
-                    raw_extensions.insert(ext_id.clone(), raw);
-                    refreshed_t1_native.push(ext_id.clone());
-                }
-                None => {
-                    raw_extensions.insert(ext_id.clone(), RawLockEntryDto::from(entry));
-                    domain_extensions.insert(ext_id.clone(), entry.clone());
-                    skipped_native.push(ext_id.clone());
-                }
-            },
+            }
             LockEntry::Tier2(t2) => {
                 let universal = match t2 {
                     Tier2Lock::Verified { universal, .. }
@@ -1022,6 +1120,24 @@ pub fn run_dev_pins_with_action(
     json: bool,
     quiet: bool,
 ) -> VspResult<ExitCode> {
+    run_dev_pins_with_action_and_admission(catalog, action, false, json, quiet)
+}
+
+/// Executes a pre-validated [`PinsAction`] with explicit manifest-change acceptance control
+/// (`--accept-manifest-changes`) during `--refresh`.
+///
+/// # Errors
+///
+/// Same as [`run_dev_pins_with_action`], plus [`VspError::SafetyRefusal`] (exit `5`) if a
+/// refreshed VSIX adds unaccepted `extensionDependencies`/`extensionPack` members or fails
+/// `vsce-sign` signature verification.
+pub fn run_dev_pins_with_action_and_admission(
+    catalog: &WorkspaceCatalog,
+    action: PinsAction,
+    accept_manifest_changes: bool,
+    json: bool,
+    quiet: bool,
+) -> VspResult<ExitCode> {
     let settings = RuntimeSettings::from_env();
 
     match action {
@@ -1043,6 +1159,7 @@ pub fn run_dev_pins_with_action(
                         &catalog.root,
                         &lock_path,
                         dry_run,
+                        accept_manifest_changes,
                         json,
                         quiet,
                         &settings,
@@ -4676,6 +4793,543 @@ fn verify_hooks_usable(hooks_dir: &Path) -> VspResult<()> {
     Ok(())
 }
 
+/// Options controlling [`audit_extensions_with_options`] and [`run_dev_audit_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct DevAuditOptions {
+    /// Optional path to write the canonical JSON audit report atomically (`--out`).
+    pub out: Option<PathBuf>,
+    /// Optional newline- or JSON-array file of extension IDs to audit (`--extensions-file`).
+    pub extensions_file: Option<PathBuf>,
+    /// Optional profile names whose resolved extensions should be audited.
+    pub profiles: Vec<String>,
+    /// Override Visual Studio Marketplace `extensionquery` API URL (`--marketplace-url`).
+    pub marketplace_url: Option<String>,
+    /// Override Open VSX Registry API base URL (`--openvsx-url`).
+    pub openvsx_url: Option<String>,
+    /// Run strictly offline without querying registries (marks registry fields unobserved and
+    /// exits `7` [`ExitCode::IncompleteObservation`]).
+    pub offline: bool,
+    /// Optional local VS Code extensions directory used for manifest/activation inspection.
+    pub extensions_dir: Option<PathBuf>,
+    /// Optional VSIX cache directory used for locked VSIX manifest/activation inspection.
+    pub vsix_cache: Option<PathBuf>,
+    /// Emit machine-readable JSON output on stdout (`--json`).
+    pub json: bool,
+    /// Suppress informational human stdout output (`--quiet`).
+    pub quiet: bool,
+}
+
+/// Per-extension registry metadata, activation, and vetting audit record emitted by
+/// `vsp dev audit --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionAuditRecordDto {
+    /// Sorted `activationEvents` observed in the locked VSIX or local extension manifest.
+    pub activation_events: Vec<String>,
+    /// Primary security advisory URL/reference recorded in `catalog/extensions.jsonc`, if any.
+    pub advisory: Option<String>,
+    /// Version-scoped compromised releases recorded in `catalog/extensions.jsonc`.
+    pub compromised_versions: Vec<String>,
+    /// Lowercase extension identifier (`publisher.name`).
+    pub id: String,
+    /// Observed Marketplace (or Open VSX fallback) install/download count; `None` if unobserved.
+    pub install_count: Option<u64>,
+    /// Observed latest release timestamp (RFC 3339); `None` if unobserved.
+    pub last_release_date: Option<String>,
+    /// Observed license identifier or link; `None` if unobserved.
+    pub license: Option<String>,
+    /// Whether the extension is published on Visual Studio Marketplace; `None` if unobserved.
+    pub marketplace_available: Option<bool>,
+    /// Whether the publisher is domain-verified on Visual Studio Marketplace; `None` if unobserved.
+    pub marketplace_verified_publisher: Option<bool>,
+    /// Whether the extension is published on Open VSX; `None` if unobserved.
+    pub open_vsx_available: Option<bool>,
+    /// Whether the Open VSX publisher namespace is verified; `None` if unobserved.
+    pub open_vsx_namespace_verified: Option<bool>,
+    /// Selected upstream registry (`"marketplace"` or `"open-vsx"`) per registry preference rule.
+    pub preferred_registry: Option<String>,
+    /// Lowercase publisher prefix (`publisher`).
+    pub publisher: String,
+    /// `true` when the locked/local manifest declares the eager `*` startup activation event.
+    pub startup_activation: bool,
+    /// Catalog lifecycle status (`"active"`, `"superseded"`, `"removed"`, `"compromised"`, `"retired"`, or `"external"`).
+    pub status: String,
+    /// Security lock tier from `vsp.lock.json` (`1`, `2`, `3`), when locked.
+    pub tier: Option<u8>,
+    /// Effective verified-publisher status (Marketplace domain-verified or Open VSX verified namespace).
+    pub verified_publisher: Option<bool>,
+    /// Locked or observed latest extension version string.
+    pub version: Option<String>,
+}
+
+/// Typed CLI JSON DTO emitted by `vsp dev audit --json` (Draft 2020-12 JSON Schema enabled).
+///
+/// Field declaration order matches canonical alphabetical camelCase wire serialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DevAuditReportDto {
+    /// RFC 3339 UTC timestamp when this audit report was generated.
+    pub audited_at: String,
+    /// Number of extension records included in [`Self::records`].
+    pub catalog_extension_count: usize,
+    /// `true` when either Visual Studio Marketplace or Open VSX could not be reached (triggers exit `7`).
+    pub incomplete_observation: bool,
+    /// Whether Visual Studio Marketplace queries succeeded during this audit run.
+    pub marketplace_reachable: bool,
+    /// Whether Open VSX Registry queries succeeded during this audit run.
+    pub open_vsx_reachable: bool,
+    /// Deterministic sorted per-extension audit records.
+    pub records: Vec<ExtensionAuditRecordDto>,
+    /// Whether a `vsce-sign` VSIX signature verifier binary was discovered on this host.
+    pub signature_verifier_available: bool,
+    /// Filesystem path of the discovered `vsce-sign` verifier binary, if available.
+    pub signature_verifier_path: Option<String>,
+    /// Sorted extension IDs whose locked/local manifest activates eagerly on startup (`*`).
+    pub startup_activation_extensions: Vec<String>,
+    /// Sorted active pack extension IDs lacking a vetting record in `catalog/extensions.jsonc`.
+    pub unvetted_extensions: Vec<String>,
+    /// Human-readable audit warnings (unreachable registries, missing advisories, unverified Open VSX namespaces).
+    pub warnings: Vec<String>,
+}
+
+fn collect_audit_extension_ids(
+    catalog: &WorkspaceCatalog,
+    opts: &DevAuditOptions,
+) -> VspResult<Vec<String>> {
+    if let Some(ref ext_file) = opts.extensions_file {
+        if !ext_file.is_file() {
+            return Err(VspError::TargetMissing(format!(
+                "extensions file not found: {}",
+                ext_file.display()
+            )));
+        }
+        let raw = fs::read_to_string(ext_file).map_err(|err| {
+            VspError::Operational(format!("failed to read {}: {err}", ext_file.display()))
+        })?;
+        let mut ids = BTreeSet::new();
+        if let Ok(items) = serde_json::from_str::<Vec<ExtensionsFileItem>>(&raw) {
+            for item in items {
+                let id = item.extension_id().trim();
+                if !id.is_empty() {
+                    ids.insert(id.to_ascii_lowercase());
+                }
+            }
+        } else {
+            for line in raw.lines() {
+                let no_comment = line.split('#').next().unwrap_or("").trim();
+                if !no_comment.is_empty() {
+                    ids.insert(no_comment.to_ascii_lowercase());
+                }
+            }
+        }
+        return Ok(ids.into_iter().collect());
+    }
+    if !opts.profiles.is_empty() {
+        let mut ids = BTreeSet::new();
+        for profile in &opts.profiles {
+            let resolved = resolve_profile_recipe(catalog, profile, &[], &[], None, None)?;
+            let compiled = compile_profile_extensions(catalog, &resolved)?;
+            for entry in compiled {
+                ids.insert(entry.identifier.id.to_ascii_lowercase());
+            }
+        }
+        return Ok(ids.into_iter().collect());
+    }
+    Ok(catalog
+        .extensions
+        .extensions
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .collect())
+}
+
+fn extract_local_manifest_facts_for_audit(
+    catalog: &WorkspaceCatalog,
+    ext_id: &str,
+    cache_dir: &Path,
+    local_manifests: &BTreeMap<String, Vec<(String, Vec<u8>)>>,
+) -> Option<ManifestFacts> {
+    let lock_entry = catalog
+        .lockfile
+        .as_ref()
+        .and_then(|lf| lf.extensions.get(ext_id));
+    let locked_ver = lock_entry
+        .and_then(|e| e.version())
+        .map(|v| v.as_str().to_string());
+    let host_platform = current_lock_platform();
+
+    // 1. Prefer SHA-256-verified cached Tier 1 VSIX on disk.
+    if let Some(LockEntry::Tier1(t1)) = lock_entry {
+        if let Some((sha, _url)) = tier1_target_for_host(t1, host_platform) {
+            let cached = cache_dir.join(format!("{ext_id}-{sha}.vsix"));
+            if cached.is_file() && is_zip_archive_file(&cached) {
+                if let Ok(facts) = extract_vsix_manifest_facts(&cached) {
+                    return Some(facts);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to local installed extension manifest matching exact locked version (or latest
+    //    local version for unlocked Tier 3 extensions).
+    if let Some(candidates) = local_manifests.get(ext_id) {
+        let raw_bytes = if let Some(ref req_ver) = locked_ver {
+            candidates
+                .iter()
+                .find(|(v, _)| v == req_ver)
+                .map(|(_, b)| b.as_slice())
+        } else {
+            candidates.first().map(|(_, b)| b.as_slice())
+        };
+        if let Some(bytes) = raw_bytes {
+            if let Ok(facts) = extract_vsix_manifest_facts_from_bytes(bytes, &[]) {
+                return Some(facts);
+            }
+        }
+    }
+
+    None
+}
+
+/// Runs the maintainer registry metadata, startup-activation, and vetting audit over `catalog`
+/// and returns a structured [`DevAuditReportDto`].
+///
+/// Never runs during `vsp sync`. When `opts.offline` is `true` or either Visual Studio
+/// Marketplace or Open VSX cannot be reached, unread fields remain `None` and
+/// `report.incomplete_observation` is set to `true` (so [`run_dev_audit_with_options`] exits `7`).
+///
+/// # Errors
+///
+/// Returns [`VspError::TargetMissing`] or [`VspError::Operational`] if `--profile` or
+/// `--extensions-file` cannot be resolved.
+pub fn audit_extensions_with_options(
+    catalog: &WorkspaceCatalog,
+    opts: &DevAuditOptions,
+) -> VspResult<DevAuditReportDto> {
+    let audit_ids = collect_audit_extension_ids(catalog, opts)?;
+    let settings = RuntimeSettings::from_env();
+    let mp_url = opts
+        .marketplace_url
+        .as_deref()
+        .unwrap_or_else(|| settings.effective_marketplace_api_url())
+        .to_string();
+    let ovsx_env = std::env::var("VSP_OPEN_VSX_API_URL").ok();
+    let ovsx_url = opts
+        .openvsx_url
+        .as_deref()
+        .or_else(|| ovsx_env.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(DEFAULT_OPEN_VSX_API_URL)
+        .to_string();
+
+    let cache_dir = resolve_vsix_cache_dir(opts.vsix_cache.as_deref());
+    let local_ext_dir = opts
+        .extensions_dir
+        .clone()
+        .or_else(default_vscode_extensions_dir);
+    let local_manifests = local_ext_dir
+        .as_deref()
+        .map(scan_local_extension_manifests)
+        .unwrap_or_default();
+
+    let verifier_path = probe_vsix_signature_verifier(None);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut mp_map: BTreeMap<String, MarketplaceExtension> = BTreeMap::new();
+    let mut ovsx_map: BTreeMap<String, Option<OpenVsxExtensionResponse>> = BTreeMap::new();
+
+    let mut marketplace_reachable = !opts.offline;
+    let mut open_vsx_reachable = !opts.offline;
+
+    if opts.offline {
+        warnings.push(
+            "offline mode enabled: Visual Studio Marketplace and Open VSX metadata marked unobserved"
+                .to_string(),
+        );
+    } else {
+        let mp_agent = build_marketplace_http_agent();
+        for chunk in audit_ids.chunks(40) {
+            let req = ExtensionQueryRequest::for_audit_batch(chunk);
+            match post_extension_query(&mp_agent, &mp_url, &req, "dev audit") {
+                Ok(resp) => match resp.first_result_extensions() {
+                    Ok(exts) => {
+                        for ext in exts {
+                            if let Some(full_id) = ext.full_id() {
+                                mp_map.insert(full_id.to_ascii_lowercase(), ext.clone());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        marketplace_reachable = false;
+                        warnings.push(format!(
+                            "Visual Studio Marketplace response incomplete: {err}"
+                        ));
+                        break;
+                    }
+                },
+                Err(err) => {
+                    marketplace_reachable = false;
+                    warnings.push(format!("Visual Studio Marketplace unreachable: {err}"));
+                    break;
+                }
+            }
+        }
+
+        let ovsx_agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(std::time::Duration::from_secs(10)))
+            .timeout_global(Some(std::time::Duration::from_secs(20)))
+            .build()
+            .into();
+        for ext_id in &audit_ids {
+            match fetch_open_vsx_extension(&ovsx_agent, &ovsx_url, ext_id) {
+                Ok(entry) => {
+                    ovsx_map.insert(ext_id.clone(), entry);
+                }
+                Err(err) => {
+                    open_vsx_reachable = false;
+                    warnings.push(format!("Open VSX registry unreachable: {err}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut pack_ext_ids: BTreeSet<String> = BTreeSet::new();
+    for module in catalog.modules.values() {
+        for ext_id in module
+            .manifest
+            .extensions
+            .workspace
+            .iter()
+            .chain(module.manifest.extensions.profile.iter())
+        {
+            pack_ext_ids.insert(ext_id.to_ascii_lowercase());
+        }
+    }
+
+    let mut records = Vec::with_capacity(audit_ids.len());
+    let mut startup_activation_extensions = Vec::new();
+    let mut unvetted_extensions = Vec::new();
+
+    for ext_id in &audit_ids {
+        let cat_rec = catalog.extension_record(ext_id);
+        let publisher = cat_rec
+            .map(|r| r.publisher.to_ascii_lowercase())
+            .or_else(|| ext_id.split_once('.').map(|(p, _)| p.to_string()))
+            .unwrap_or_default();
+        let status = cat_rec
+            .map(|r| r.status.as_str().to_string())
+            .unwrap_or_else(|| "external".to_string());
+        let advisory = cat_rec.and_then(|r| r.advisory.clone());
+        let compromised_versions = cat_rec
+            .map(|r| r.compromised_versions.clone())
+            .unwrap_or_default();
+
+        if let Some(rec) = cat_rec {
+            if !rec.has_valid_compromise_advisory() {
+                warnings.push(format!(
+                    "compromise record '{ext_id}' is missing a primary advisory reference"
+                ));
+            }
+            if rec.status == ExtensionStatus::Active
+                && pack_ext_ids.contains(ext_id)
+                && rec.vetting.is_none()
+            {
+                unvetted_extensions.push(ext_id.clone());
+            }
+        }
+
+        let lock_entry = catalog
+            .lockfile
+            .as_ref()
+            .and_then(|lf| lf.extensions.get(ext_id));
+        let tier = lock_entry.map(LockEntry::tier);
+        let locked_ver = lock_entry
+            .and_then(LockEntry::version)
+            .map(|v| v.as_str().to_string());
+
+        let local_facts =
+            extract_local_manifest_facts_for_audit(catalog, ext_id, &cache_dir, &local_manifests);
+        let startup_activation = local_facts
+            .as_ref()
+            .is_some_and(ManifestFacts::has_startup_activation);
+        if startup_activation {
+            startup_activation_extensions.push(ext_id.clone());
+        }
+        let activation_events = local_facts
+            .as_ref()
+            .map(|f| f.activation_events.clone())
+            .unwrap_or_default();
+        let manifest_license = local_facts.as_ref().and_then(|f| f.license.clone());
+
+        let mp_ext = marketplace_reachable.then(|| mp_map.get(ext_id)).flatten();
+        let marketplace_available = marketplace_reachable.then(|| mp_ext.is_some());
+        let marketplace_verified_publisher =
+            mp_ext.and_then(MarketplaceExtension::is_verified_publisher);
+
+        let ovsx_entry = open_vsx_reachable
+            .then(|| ovsx_map.get(ext_id).and_then(Option::as_ref))
+            .flatten();
+        let open_vsx_available = open_vsx_reachable.then(|| ovsx_entry.is_some());
+        let open_vsx_namespace_verified =
+            ovsx_entry.map(OpenVsxExtensionResponse::is_namespace_verified);
+
+        let install_count = mp_ext
+            .and_then(MarketplaceExtension::install_count)
+            .or_else(|| ovsx_entry.and_then(|o| o.download_count));
+        let last_release_date = mp_ext
+            .and_then(MarketplaceExtension::latest_release_date)
+            .map(str::to_string)
+            .or_else(|| ovsx_entry.and_then(|o| o.timestamp.clone()));
+        let license = manifest_license
+            .or_else(|| ovsx_entry.and_then(|o| o.license.clone()))
+            .or_else(|| {
+                mp_ext
+                    .and_then(|e| e.versions.as_deref())
+                    .and_then(|vs| vs.first())
+                    .and_then(|v| v.license_link())
+                    .map(str::to_string)
+            });
+        let verified_publisher = marketplace_verified_publisher.or(open_vsx_namespace_verified);
+        let version = locked_ver
+            .or_else(|| {
+                mp_ext
+                    .and_then(|e| e.versions.as_deref())
+                    .and_then(|vs| vs.first())
+                    .and_then(|v| v.trimmed_version())
+                    .map(str::to_string)
+            })
+            .or_else(|| ovsx_entry.and_then(|o| o.version.clone()));
+
+        let preferred_registry = match (marketplace_available, open_vsx_available) {
+            (Some(mp_ok), Some(ovsx_ok)) => select_preferred_registry(
+                mp_ok,
+                ovsx_ok,
+                open_vsx_namespace_verified.unwrap_or(false),
+                false,
+            )
+            .selected
+            .map(|s| s.as_str().to_string()),
+            (Some(true), None) => Some(
+                crate::marketplace::RegistrySource::Marketplace
+                    .as_str()
+                    .to_string(),
+            ),
+            (None, Some(true)) => Some(
+                crate::marketplace::RegistrySource::OpenVsx
+                    .as_str()
+                    .to_string(),
+            ),
+            _ => None,
+        };
+
+        records.push(ExtensionAuditRecordDto {
+            activation_events,
+            advisory,
+            compromised_versions,
+            id: ext_id.clone(),
+            install_count,
+            last_release_date,
+            license,
+            marketplace_available,
+            marketplace_verified_publisher,
+            open_vsx_available,
+            open_vsx_namespace_verified,
+            preferred_registry,
+            publisher,
+            startup_activation,
+            status,
+            tier,
+            verified_publisher,
+            version,
+        });
+    }
+
+    startup_activation_extensions.sort();
+    unvetted_extensions.sort();
+
+    let incomplete_observation = !marketplace_reachable || !open_vsx_reachable;
+    Ok(DevAuditReportDto {
+        audited_at: Rfc3339Timestamp::now_utc().to_rfc3339_utc_secs(),
+        catalog_extension_count: records.len(),
+        incomplete_observation,
+        marketplace_reachable,
+        open_vsx_reachable,
+        records,
+        signature_verifier_available: verifier_path.is_some(),
+        signature_verifier_path: verifier_path.map(|p| p.display().to_string()),
+        startup_activation_extensions,
+        unvetted_extensions,
+        warnings,
+    })
+}
+
+/// Runs `vsp dev audit`, optionally writing the JSON report to `opts.out`, emitting stdout
+/// safely (handling `BrokenPipe`), and returning [`ExitCode::IncompleteObservation`] (`7`)
+/// whenever a registry could not be reached.
+///
+/// # Errors
+///
+/// Returns [`VspError::SafetyRefusal`] (exit `5`) if `opts.out` is a symlink, or
+/// [`VspError::Operational`] on filesystem/serialization errors.
+pub fn run_dev_audit_with_options(
+    catalog: &WorkspaceCatalog,
+    opts: &DevAuditOptions,
+) -> VspResult<ExitCode> {
+    let report = audit_extensions_with_options(catalog, opts)?;
+    let canonical = to_canonical_json_string(&report)?;
+
+    if let Some(ref out_path) = opts.out {
+        if let Ok(meta) = fs::symlink_metadata(out_path) {
+            if meta.file_type().is_symlink() {
+                return Err(VspError::SafetyRefusal(format!(
+                    "vsp dev audit: refusing to write through symlink {}",
+                    out_path.display()
+                )));
+            }
+        }
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    VspError::Operational(format!(
+                        "vsp dev audit: failed to create parent directory {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        write_file_atomic(out_path, canonical.as_bytes(), 0o644, false)?;
+    }
+
+    if opts.json {
+        write_stdout(&canonical)?;
+    } else if !opts.quiet {
+        for warn in &report.warnings {
+            let _ = writeln!(io::stderr(), "warning: {warn}");
+        }
+        write_stdout_line(&format!(
+            "vsp dev audit: audited {} extension(s) (marketplace={}, open-vsx={}, startup_activation={}, unvetted={}, signature_verifier={})",
+            report.catalog_extension_count,
+            if report.marketplace_reachable { "reachable" } else { "unreachable" },
+            if report.open_vsx_reachable { "reachable" } else { "unreachable" },
+            report.startup_activation_extensions.len(),
+            report.unvetted_extensions.len(),
+            if report.signature_verifier_available { "available" } else { "missing" },
+        ))?;
+        if !report.startup_activation_extensions.is_empty() {
+            write_stdout_line(&format!(
+                "startup activation (*): {}",
+                report.startup_activation_extensions.join(", ")
+            ))?;
+        }
+    }
+
+    if report.incomplete_observation {
+        Ok(ExitCode::IncompleteObservation)
+    } else {
+        Ok(ExitCode::Ok)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5008,6 +5662,7 @@ mod tests {
             catalog_root: tmp.path(),
             lock_path: &lock_path,
             dry_run: true,
+            accept_manifest_changes: false,
             json: false,
             quiet: true,
             api_url: &api_url,

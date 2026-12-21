@@ -1559,7 +1559,7 @@ fn diff_profile_extensions(
     if !prune_retired {
         for lc in &installed_norm {
             if let Some(rec) = catalog.extension_record(lc) {
-                if rec.status == ExtensionStatus::Retired {
+                if rec.status == ExtensionStatus::Retired && !rec.is_superseded_by_builtin() {
                     for pm in &rec.pack_members {
                         retained_pack_members.insert(normalize_ext_id_key(pm));
                     }
@@ -1579,35 +1579,52 @@ fn diff_profile_extensions(
 
     let mut changes = Vec::new();
     let mut emitted_uninstalls = BTreeSet::new();
-    for lc in &installed_norm {
+    for (lc, inst) in installed_norm.iter().zip(installed.iter()) {
         let action = match catalog.extension_record(lc) {
-            Some(rec) => match rec.status {
-                ExtensionStatus::Compromised | ExtensionStatus::Removed => {
+            Some(rec) => {
+                if rec.requires_step0_removal(inst.version.as_deref()) {
                     Some(ExtensionChangeKind::UninstallCompromised)
+                } else {
+                    match rec.status {
+                        ExtensionStatus::Compromised | ExtensionStatus::Removed => None,
+                        ExtensionStatus::Superseded => {
+                            if rec.is_superseded_by_builtin() {
+                                Some(ExtensionChangeKind::Uninstall)
+                            } else {
+                                rec.replaced_by
+                                    .as_deref()
+                                    .map(normalize_ext_id_key)
+                                    .filter(|rep| {
+                                        installed_lc.contains(rep.as_str())
+                                            || desired_lc.contains(rep.as_str())
+                                    })
+                                    .map(|_| ExtensionChangeKind::Uninstall)
+                            }
+                        }
+                        _ if ai_off && rec.group.eq_ignore_ascii_case("AI") => {
+                            Some(ExtensionChangeKind::Uninstall)
+                        }
+                        ExtensionStatus::Retired => {
+                            if rec.is_superseded_by_builtin() || prune_retired {
+                                Some(ExtensionChangeKind::Uninstall)
+                            } else {
+                                None
+                            }
+                        }
+                        ExtensionStatus::Active => {
+                            let is_switch_retired = prune_retired
+                                && retired_switch_exts.contains(lc.as_str())
+                                && !desired_lc.contains(lc.as_str())
+                                && !retained_pack_members.contains(lc.as_str());
+                            let is_unmanaged = prune_unmanaged
+                                && !desired_lc.contains(lc.as_str())
+                                && !retained_pack_members.contains(lc.as_str());
+                            (is_switch_retired || is_unmanaged)
+                                .then_some(ExtensionChangeKind::Uninstall)
+                        }
+                    }
                 }
-                ExtensionStatus::Superseded => rec
-                    .replaced_by
-                    .as_deref()
-                    .map(normalize_ext_id_key)
-                    .filter(|rep| {
-                        installed_lc.contains(rep.as_str()) || desired_lc.contains(rep.as_str())
-                    })
-                    .map(|_| ExtensionChangeKind::Uninstall),
-                _ if ai_off && rec.group.eq_ignore_ascii_case("AI") => {
-                    Some(ExtensionChangeKind::Uninstall)
-                }
-                ExtensionStatus::Retired => prune_retired.then_some(ExtensionChangeKind::Uninstall),
-                ExtensionStatus::Active => {
-                    let is_switch_retired = prune_retired
-                        && retired_switch_exts.contains(lc.as_str())
-                        && !desired_lc.contains(lc.as_str())
-                        && !retained_pack_members.contains(lc.as_str());
-                    let is_unmanaged = prune_unmanaged
-                        && !desired_lc.contains(lc.as_str())
-                        && !retained_pack_members.contains(lc.as_str());
-                    (is_switch_retired || is_unmanaged).then_some(ExtensionChangeKind::Uninstall)
-                }
-            },
+            }
             None => {
                 let is_unmanaged_member = prune_unmanaged
                     && known_pack_members.contains(lc.as_str())

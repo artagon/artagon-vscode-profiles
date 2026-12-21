@@ -381,8 +381,12 @@ fn dev_dist_is_100_percent_byte_deterministic_across_two_runs() {
     assert_eq!(set1, set2);
     assert_eq!(
         set1.len(),
-        38,
-        "15 canonical + 22 aliases + SHA256SUMS = 38 files"
+        39,
+        "15 canonical + 22 aliases + SHA256SUMS + extensions-allowed.json = 39 files"
+    );
+    assert!(
+        set1.contains("extensions-allowed.json"),
+        "vsp dev dist must emit deterministic extensions-allowed.json"
     );
 
     for fname in set1 {

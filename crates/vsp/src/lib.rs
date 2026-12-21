@@ -9,7 +9,7 @@
 //! - [`types`]: Validated domain newtypes (`nutype` + thin wrappers), [`SecretString`](types::SecretString) + URL userinfo redaction, RFC 3339 timestamps, and Draft 2020-12 JSON Schema support.
 //! - [`validation`]: Path-indexed multi-error validation diagnostics bridging `serde_path_to_error` and `garde::Report` with `Safety(5) > Config(4) > Operational(1)` precedence.
 //! - [`settings`]: Typed `envconfig`-backed [`RuntimeSettings`](settings::RuntimeSettings) consolidating all 21 runtime environment variables.
-//! - [`marketplace`]: Typed forward-compatible Visual Studio Marketplace Gallery API request/response DTOs.
+//! - [`marketplace`]: Typed forward-compatible Visual Studio Marketplace & Open VSX Registry API DTOs and registry preference logic.
 //! - [`jsonc`]: Neutral strict JSONC and JSON parsing helpers shared across loaders, CST merging, and validators.
 //! - [`model`]: Typed catalog, module, profile recipe, extension, and bundle structs.
 //! - [`legacy_loader`]: Offline reader for `catalog/`, `modules/`, and `profiles/` using strict JSONC parsing.
@@ -26,7 +26,7 @@
 //! - [`sync`]: Unified mutating `vsp sync` engine for profiles, workspaces, Default user settings, bundle imports, and emergency sweeps.
 //! - [`open`]: Single-window `--user-data-dir`-aware `vsp open` (alias `use`) launcher with `--sync` convergence.
 //! - [`doctor`]: Read-only environment, catalog, Default-profile security, provenance, user-config, and live VS Code auditor.
-//! - [`dev_ops`]: Maintainer workflows (`dev pins`, `dev compat`, `dev docs`, `dev golden`, `dev inventory`, `dev hooks`).
+//! - [`dev_ops`]: Maintainer workflows (`dev pins`, `dev compat`, `dev docs`, `dev golden`, `dev inventory`, `dev audit`, `dev hooks`).
 //! - [`user_config`]: Personal `${XDG_CONFIG_HOME:-~/.config}/vsp/config.jsonc` loader (defaults, custom profiles, exact-ID extra extensions) and `vsp init` starter writer.
 //! - [`self_ops`]: `vsp self {path, install, uninstall, update}` symbolic-link installer and offline upgrade guidance.
 //! - [`compat_vspcli`]: Legacy `vspcli` command-line translation with legacy exit codes.
