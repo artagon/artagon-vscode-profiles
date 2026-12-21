@@ -179,7 +179,7 @@ out_a="$(VSPCLI_ROOT="${INJ_ROOT}" "${BASH}" "${ROOT}/scripts/install-extensions
 rc_a=$?
 set -e
 [[ "${rc_a}" -ne 0 ]] || fail "install-extensions.sh accepted injection id"
-printf '%s\n' "${out_a}" | grep -q 'rejected extension id' || fail "Missing 'rejected extension id' in install-extensions.sh output: ${out_a}"
+[[ "${out_a}" == *'rejected extension id'* ]] || fail "Missing 'rejected extension id' in install-extensions.sh output: ${out_a}"
 
 INJ_BUNDLE="${TMP}/injection.code-profile"
 printf '{"settings":{},"extensions":{"enabled":["%s"]}}\n' "${INJ_ID}" > "${INJ_BUNDLE}"
@@ -188,14 +188,14 @@ out_b="$("${BASH}" "${ROOT}/scripts/import-profile.sh" "inj-prof" "${INJ_BUNDLE}
 rc_b=$?
 set -e
 [[ "${rc_b}" -ne 0 ]] || fail "import-profile.sh accepted injection id"
-printf '%s\n' "${out_b}" | grep -q 'rejected extension id' || fail "Missing 'rejected extension id' in import-profile.sh output: ${out_b}"
+[[ "${out_b}" == *'rejected extension id'* ]] || fail "Missing 'rejected extension id' in import-profile.sh output: ${out_b}"
 
 set +e
 out_c="$("${BASH}" "${ROOT}/scripts/vspcli" --install-ext "ai" "${INJ_ID}" 2>&1)"
 rc_c=$?
 set -e
 [[ "${rc_c}" -ne 0 ]] || fail "vspcli --install-ext accepted injection id"
-printf '%s\n' "${out_c}" | grep -q 'rejected extension id' || fail "Missing 'rejected extension id' in vspcli output: ${out_c}"
+[[ "${out_c}" == *'rejected extension id'* ]] || fail "Missing 'rejected extension id' in vspcli output: ${out_c}"
 
 log "rand_hex_8 pure POSIX dd+od fallback works when openssl fails (zero Python)"
 STUB_OPENSSL="${TMP}/stub-openssl"
