@@ -79,15 +79,15 @@ Phases follow design.md: group 0 has landed, groups 1–5 adopt now, groups 6–
 
 ## 6. Validation runs
 
-- [ ] 6.1 Compare `tombi-toml.tombi` with `tamasfe.even-better-toml` on this repository's TOML files and a Cargo workspace (schema completion, formatting output, diagnostics); record pass or fail with the evidence in `research/README.md`
-- [ ] 6.2 Run rust-analyzer's run and debug lenses, a single test and an ignored test through the nextest override command; record the working command or the failure
-- [ ] 6.3 Exercise `rust-analyzer.completion.termSearch.enable`, the extended `rust-analyzer.typing.triggerChars` and `rust-analyzer.testExplorer` on a real workspace after confirming each key in the locked manifest; record a decision per key
-- [ ] 6.4 Check whether the locked CodeLLDB maps standard library sources without an absolute path; record the mechanism or its absence
-- [ ] 6.5 Check whether the default `sessions.changes.testFilePatterns` already cover Rust test layouts; record the result
-- [ ] 6.6 Check every candidate in the `editor-experience-settings` spec against the inventory and write its decision record, including whether the workbench navigation keys from group 0 move to `core-editor`; verify each candidate has a record with a reason and version
+- [x] 6.1 Compare `tombi-toml.tombi` with `tamasfe.even-better-toml` on this repository's TOML files and a Cargo workspace (schema completion, formatting output, diagnostics); record pass or fail with the evidence in `research/README.md`
+- [x] 6.2 Run rust-analyzer's run and debug lenses, a single test and an ignored test through the nextest override command; record the working command or the failure
+- [x] 6.3 Exercise `rust-analyzer.completion.termSearch.enable`, the extended `rust-analyzer.typing.triggerChars` and `rust-analyzer.testExplorer` on a real workspace after confirming each key in the locked manifest; record a decision per key
+- [x] 6.4 Check whether the locked CodeLLDB maps standard library sources without an absolute path; record the mechanism or its absence
+- [x] 6.5 Check whether the default `sessions.changes.testFilePatterns` already cover Rust test layouts; record the result
+- [x] 6.6 Check every candidate in the `editor-experience-settings` spec against the inventory and write its decision record, including whether the workbench navigation keys from group 0 move to `core-editor`; verify each candidate has a record with a reason and version
 - [ ] 6.7 Measure the experimental tokenizer and GPU renderer on macOS Apple Silicon and on Linux, including the fallback after a GPU failure; record the figures as measured locally
-- [ ] 6.8 Determine whether registry signatures can be verified outside VS Code; record the verifier or the reason none is usable
-- [ ] 6.9 Re-check the status of `extensions.experimental.affinity` on the baseline; record it in the experimental settings register
+- [x] 6.8 Determine whether registry signatures can be verified outside VS Code; record the verifier or the reason none is usable
+- [x] 6.9 Re-check the status of `extensions.experimental.affinity` on the baseline; record it in the experimental settings register
 
 ## 7. Adoption of validated items
 
