@@ -60,15 +60,8 @@
     "editor.insertSpaces": true
   },
 
-  "evenBetterToml.schema.enabled": true,
-  "evenBetterToml.syntax.semanticTokens": true,
-  "evenBetterToml.formatter.indentString": "  ",
-  "evenBetterToml.formatter.columnWidth": 100,
-  "evenBetterToml.formatter.arrayTrailingComma": true,
-  "evenBetterToml.formatter.trailingNewline": true,
-  "evenBetterToml.formatter.allowedBlankLines": 1,
   "[toml]": {
-    "editor.defaultFormatter": "tamasfe.even-better-toml",
+    "editor.defaultFormatter": "tombi-toml.tombi",
     "editor.formatOnSave": true
   },
 

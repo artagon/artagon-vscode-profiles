@@ -728,21 +728,6 @@
       "verifiedAt": "2026-11-27T17:48:41Z",
       "version": "3.0.0"
     },
-    "tamasfe.even-better-toml": {
-      "sha256": "21b8d66af4285eee31e21a4492f921ab36dffcd859a67f1115d2930274650808",
-      "status": "verified",
-      "targets": {
-        "universal": {
-          "sha256": "21b8d66af4285eee31e21a4492f921ab36dffcd859a67f1115d2930274650808",
-          "vsixUrl": "https://tamasfe.gallerycdn.vsassets.io/extensions/tamasfe/even-better-toml/0.21.2/1734716634992/Microsoft.VisualStudio.Services.VSIXPackage"
-        }
-      },
-      "tier": 1,
-      "universal": true,
-      "verifiedAt": "2026-11-27T17:48:41Z",
-      "version": "0.21.2",
-      "vsixUrl": "https://tamasfe.gallerycdn.vsassets.io/extensions/tamasfe/even-better-toml/0.21.2/1734716634992/Microsoft.VisualStudio.Services.VSIXPackage"
-    },
     "teabyii.ayu": {
       "tier": 3
     },
@@ -760,6 +745,44 @@
       "verifiedAt": "2026-11-27T17:48:41Z",
       "version": "0.48.4",
       "vsixUrl": "https://timonwong.gallerycdn.vsassets.io/extensions/timonwong/shellcheck/0.48.4/1792898059773/Microsoft.VisualStudio.Services.VSIXPackage"
+    },
+    "tombi-toml.tombi": {
+      "manifestFacts": {
+        "activationEvents": [
+          "onLanguage:cargoLock",
+          "workspaceContains:**/*.toml"
+        ],
+        "license": "MIT",
+        "main": "./dist/main"
+      },
+      "signatureStatus": "verified",
+      "status": "verified",
+      "targets": {
+        "darwin-arm64": {
+          "sha256": "10975a580e068d0ed6d7636d5cf83f6c80f79945ece57c2d48dbf01b342948df",
+          "vsixUrl": "https://tombi-toml.gallerycdn.vsassets.io/extensions/tombi-toml/tombi/1.12.1/1797659885448/Microsoft.VisualStudio.Services.VSIXPackage"
+        },
+        "darwin-x64": {
+          "sha256": "07793a34159711d4cf67757c1b443331526fc793758a81d7fc1166e49becc1e3",
+          "vsixUrl": "https://tombi-toml.gallerycdn.vsassets.io/extensions/tombi-toml/tombi/1.12.1/1797659888010/Microsoft.VisualStudio.Services.VSIXPackage"
+        },
+        "linux-arm64": {
+          "sha256": "de5a873df6ec4bb036389e7bed3539d6d9c8f799f03fb0eb6f5c24c2f14e63fb",
+          "vsixUrl": "https://tombi-toml.gallerycdn.vsassets.io/extensions/tombi-toml/tombi/1.12.1/1797659890694/Microsoft.VisualStudio.Services.VSIXPackage"
+        },
+        "linux-x64": {
+          "sha256": "247e36b20f7a7fbc598ed439cd946307d1e9f14b28769ddaf9fa252a66ad1ad1",
+          "vsixUrl": "https://tombi-toml.gallerycdn.vsassets.io/extensions/tombi-toml/tombi/1.12.1/1797659909746/Microsoft.VisualStudio.Services.VSIXPackage"
+        },
+        "win32-x64": {
+          "sha256": "0181787853d75b4b7c78098fee838c4b9c24c12d8294f9e7f5bc6f55b1175718",
+          "vsixUrl": "https://tombi-toml.gallerycdn.vsassets.io/extensions/tombi-toml/tombi/1.12.1/1797659915151/Microsoft.VisualStudio.Services.VSIXPackage"
+        }
+      },
+      "tier": 1,
+      "universal": false,
+      "verifiedAt": "2026-12-21T18:00:00Z",
+      "version": "1.12.1"
     },
     "usernamehw.errorlens": {
       "sha256": "c8686859442fc68db5ae4769812f39080822850752d7ddfeaaec76f1ed2c6748",

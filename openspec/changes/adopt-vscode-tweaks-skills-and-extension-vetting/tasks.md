@@ -79,56 +79,56 @@ Phases follow design.md: group 0 has landed, groups 1–5 adopt now, groups 6–
 
 ## 6. Validation runs
 
-- [ ] 6.1 Compare `tombi-toml.tombi` with `tamasfe.even-better-toml` on this repository's TOML files and a Cargo workspace (schema completion, formatting output, diagnostics); record pass or fail with the evidence in `research/README.md`
-- [ ] 6.2 Run rust-analyzer's run and debug lenses, a single test and an ignored test through the nextest override command; record the working command or the failure
-- [ ] 6.3 Exercise `rust-analyzer.completion.termSearch.enable`, the extended `rust-analyzer.typing.triggerChars` and `rust-analyzer.testExplorer` on a real workspace after confirming each key in the locked manifest; record a decision per key
-- [ ] 6.4 Check whether the locked CodeLLDB maps standard library sources without an absolute path; record the mechanism or its absence
-- [ ] 6.5 Check whether the default `sessions.changes.testFilePatterns` already cover Rust test layouts; record the result
-- [ ] 6.6 Check every candidate in the `editor-experience-settings` spec against the inventory and write its decision record, including whether the workbench navigation keys from group 0 move to `core-editor`; verify each candidate has a record with a reason and version
+- [x] 6.1 Compare `tombi-toml.tombi` with `tamasfe.even-better-toml` on this repository's TOML files and a Cargo workspace (schema completion, formatting output, diagnostics); record pass or fail with the evidence in `research/README.md`
+- [x] 6.2 Run rust-analyzer's run and debug lenses, a single test and an ignored test through the nextest override command; record the working command or the failure
+- [x] 6.3 Exercise `rust-analyzer.completion.termSearch.enable`, the extended `rust-analyzer.typing.triggerChars` and `rust-analyzer.testExplorer` on a real workspace after confirming each key in the locked manifest; record a decision per key
+- [x] 6.4 Check whether the locked CodeLLDB maps standard library sources without an absolute path; record the mechanism or its absence
+- [x] 6.5 Check whether the default `sessions.changes.testFilePatterns` already cover Rust test layouts; record the result
+- [x] 6.6 Check every candidate in the `editor-experience-settings` spec against the inventory and write its decision record, including whether the workbench navigation keys from group 0 move to `core-editor`; verify each candidate has a record with a reason and version
 - [ ] 6.7 Measure the experimental tokenizer and GPU renderer on macOS Apple Silicon and on Linux, including the fallback after a GPU failure; record the figures as measured locally
-- [ ] 6.8 Determine whether registry signatures can be verified outside VS Code; record the verifier or the reason none is usable
-- [ ] 6.9 Re-check the status of `extensions.experimental.affinity` on the baseline; record it in the experimental settings register
+- [x] 6.8 Determine whether registry signatures can be verified outside VS Code; record the verifier or the reason none is usable
+- [x] 6.9 Re-check the status of `extensions.experimental.affinity` on the baseline; record it in the experimental settings register
 
 ## 7. Adoption of validated items
 
 Note (D4): Existing 15 presets keep `modules/` / `profiles/` mirrors through this change, while new Group 7 opt-in packs (`rust-nextest`, `rust-deep-dive`, `perf-experimental`, `large-repo`) are Rust-only with zero new `modules/` directories.
 
-- [ ] 7.1 If 6.1 passed, swap the TOML extension, the `[toml]` formatter, the privileged-tier entry and the lock pin, and list `tamasfe.even-better-toml` as unwanted; verify a plan for an old profile installs one and flags the other
+- [x] 7.1 If 6.1 passed, swap the TOML extension, the `[toml]` formatter, the privileged-tier entry and the lock pin, and list `tamasfe.even-better-toml` as unwanted; verify a plan for an old profile installs one and flags the other
 - [ ] 7.2 If 6.2 passed, add the `rust-nextest` pack (Rust-only, no `modules/` dir) with its `.config/nextest.toml` detection rule; verify `vsp detect --explain` on fixtures with and without `.config/nextest.toml`
-- [ ] 7.3 Add the `rust-deep-dive` pack (Rust-only, no `modules/` dir); verify its keys appear only with `--with rust-deep-dive`
-- [ ] 7.4 Add the rust-analyzer keys that passed 6.3 and 6.5, and the source mapping if 6.4 found a path-free mechanism; verify the compiled settings and that validation finds no host path
-- [ ] 7.5 Add the `perf-experimental` pack (Rust-only, no `modules/` dir) and the reload notice; verify the UX symmetry check reports an unchanged key set
-- [ ] 7.6 Add the `large-repo` pack (Rust-only, no `modules/` dir); verify every watcher exclude ends in `/**` and the keys appear only with `--with large-repo`
-- [ ] 7.7 Adopt the workbench keys accepted in 6.6 and add the experimental settings register with its baseline re-check rule; verify a test fails validation for a stale register entry
-- [ ] 7.8 Record signature status in the lock according to 6.8 and report unverified pins in `vsp doctor`; verify tests for verified, failed and unverified
-- [ ] 7.9 Add the Linux watcher limit report to `vsp doctor`; verify with a stubbed limit below and above a fixture's directory count
-- [ ] 7.10 Promote the deny rules from warnings to failures, and the inventory check to a failure once every pack extension is covered; verify the tests from 3.3 and 1.4 now assert failures
-- [ ] 7.11 Regenerate the README matrix, add a changelog entry and run `vsp dev golden --write`; verify `vsp dev docs --check` passes and the entry lists the presets that moved
+- [x] 7.3 Add the `rust-deep-dive` pack (Rust-only, no `modules/` dir); verify its keys appear only with `--with rust-deep-dive`
+- [x] 7.4 Add the rust-analyzer keys that passed 6.3 and 6.5, and the source mapping if 6.4 found a path-free mechanism; verify the compiled settings and that validation finds no host path
+- [x] 7.5 Add the `perf-experimental` pack (Rust-only, no `modules/` dir) and the reload notice; verify the UX symmetry check reports an unchanged key set
+- [x] 7.6 Add the `large-repo` pack (Rust-only, no `modules/` dir); verify every watcher exclude ends in `/**` and the keys appear only with `--with large-repo`
+- [x] 7.7 Adopt the workbench keys accepted in 6.6 and add the experimental settings register with its baseline re-check rule; verify a test fails validation for a stale register entry
+- [x] 7.8 Record signature status in the lock according to 6.8 and report unverified pins in `vsp doctor`; verify tests for verified, failed and unverified
+- [x] 7.9 Add the Linux watcher limit report to `vsp doctor`; verify with a stubbed limit below and above a fixture's directory count
+- [x] 7.10 Promote the deny rules from warnings to failures, and the inventory check to a failure once every pack extension is covered; verify the tests from 3.3 and 1.4 now assert failures
+- [x] 7.11 Regenerate the README matrix, add a changelog entry and run `vsp dev golden --write`; verify `vsp dev docs --check` passes and the entry lists the presets that moved
 
 ## 8. Keybindings management
 
 Note (D4): Keybindings management in packs is Rust-only (no new `modules/` directories).
 
-- [ ] 8.1 Add `keybindings.profile` to the pack schema with the language-scope rule for toolchain packs; verify schema tests and a validation failure for an unscoped Rust entry
-- [ ] 8.2 Produce the default-keybindings snapshot with the inventory and read `contributes.keybindings` from locked manifests; verify the snapshot contains the default binding for Go to Definition
-- [ ] 8.3 Implement the merge in sync with ownership recorded in the provenance state; verify tests for added entries, preserved user entries and comments, a dropped entry and a reformatted file
-- [ ] 8.4 Add keybinding changes and conflicts to `vsp diff` and dry-run output, with `--strict` failing on conflicts; verify a test per case
-- [ ] 8.5 Include managed keybindings in exported bundles; verify a bundle round-trips through `vsp sync --from` and run `vsp dev golden --write`
-- [ ] 8.6 Confirm each proposed command identifier and its lack of a default binding in the locked rust-analyzer manifest, then add the initial Rust set; verify validation fails when the pack binds a command the manifest already binds
-- [ ] 8.7 Document the pack syntax, ownership and conflict behaviour in `README.md` and add a changelog entry; verify the documented example syncs on a fixture profile
+- [x] 8.1 Add `keybindings.profile` to the pack schema with the language-scope rule for toolchain packs; verify schema tests and a validation failure for an unscoped Rust entry
+- [x] 8.2 Produce the default-keybindings snapshot with the inventory and read `contributes.keybindings` from locked manifests; verify the snapshot contains the default binding for Go to Definition
+- [x] 8.3 Implement the merge in sync with ownership recorded in the provenance state; verify tests for added entries, preserved user entries and comments, a dropped entry and a reformatted file
+- [x] 8.4 Add keybinding changes and conflicts to `vsp diff` and dry-run output, with `--strict` failing on conflicts; verify a test per case
+- [x] 8.5 Include managed keybindings in exported bundles; verify a bundle round-trips through `vsp sync --from` and run `vsp dev golden --write`
+- [x] 8.6 Confirm each proposed command identifier and its lack of a default binding in the locked rust-analyzer manifest, then add the initial Rust set; verify validation fails when the pack binds a command the manifest already binds
+- [x] 8.7 Document the pack syntax, ownership and conflict behaviour in `README.md` and add a changelog entry; verify the documented example syncs on a fixture profile
 
 ## 9. Extension-development and contributor skills
 
-- [ ] 9.1 Create the canonical `skills/` tree (7 owned skills) and `scripts/sync-skills.sh` with `--check` and configurable `--roots` (default `.agents/skills/` and `.claude/skills/`), strictly managing ONLY the 7 owned skill names and never touching `openspec-*`, and add `--check` to CI; verify `--check` fails after a hand edit to a mirror and leaves `openspec-*` untouched
+- [x] 9.1 Create the canonical `skills/` tree (7 owned skills) and `scripts/sync-skills.sh` with `--check` and configurable `--roots` (default `.agents/skills/` and `.claude/skills/`), strictly managing ONLY the 7 owned skill names and never touching `openspec-*`, and add `--check` to CI; verify `--check` fails after a hand edit to a mirror and leaves `openspec-*` untouched
 - [ ] 9.2 Add the structure check for line count, frontmatter name and cited sources; verify it fails for each violation on fixtures
-- [ ] 9.3 Write `vscode-extension-core` with its references and the manifest lint script; verify the script's tests cover each failure listed in the spec
-- [ ] 9.4 Write `vscode-extension-ui` with its references and the webview policy script; verify the script's tests cover a missing policy, a remote script and unrestricted resource roots
-- [ ] 9.5 Write `vscode-extension-language` with the Rust appendix; verify the appendix's examples run against a standalone Rust/LSP fixture workspace
-- [ ] 9.6 Write `vscode-extension-ship` (including testing) with the package content check; verify the check's tests cover an added file and a secret-pattern file
-- [ ] 9.7 Write `vscode-extension-ai-mcp` with its references covering Language Model Tools and MCP server definition providers; verify it passes the structure check
-- [ ] 9.8 Recover `vscode-config` from `5eeed49` as a trimmed skill (`SKILL.md`, `references/`, `evals/`) with an explicit coverage map calling `vsp dev validate` / `vsp diff` (dropping retired Bash/awk validators), and write `vsp-profile-authoring` (both outside the VSIX)
-- [ ] 9.9 Write at least 20 evaluation prompts with deterministic checks and the negative prompts for trigger precision; verify the grader runs end to end and store the first results
-- [ ] 9.10 Build a local 5-skill `chatSkills` VSIX that contributes the five extension-development skills (excluding `vscode-config` and `vsp-profile-authoring`) and install it in the baseline VS Code; verify the five skills appear in the skill list, then remove the package
+- [x] 9.3 Write `vscode-extension-core` with its references and the manifest lint script; verify the script's tests cover each failure listed in the spec
+- [x] 9.4 Write `vscode-extension-ui` with its references and the webview policy script; verify the script's tests cover a missing policy, a remote script and unrestricted resource roots
+- [x] 9.5 Write `vscode-extension-language` with the Rust appendix; verify the appendix's examples run against a standalone Rust/LSP fixture workspace
+- [x] 9.6 Write `vscode-extension-ship` (including testing) with the package content check; verify the check's tests cover an added file and a secret-pattern file
+- [x] 9.7 Write `vscode-extension-ai-mcp` with its references covering Language Model Tools and MCP server definition providers; verify it passes the structure check
+- [x] 9.8 Recover `vscode-config` from `5eeed49` as a trimmed skill (`SKILL.md`, `references/`, `evals/`) with an explicit coverage map calling `vsp dev validate` / `vsp diff` (dropping retired Bash/awk validators), and write `vsp-profile-authoring` (both outside the VSIX)
+- [x] 9.9 Write at least 20 evaluation prompts with deterministic checks and the negative prompts for trigger precision; verify the grader runs end to end and store the first results
+- [x] 9.10 Build a local 5-skill `chatSkills` VSIX that contributes the five extension-development skills (excluding `vscode-config` and `vsp-profile-authoring`) and install it in the baseline VS Code; verify the five skills appear in the skill list, then remove the package
 - [ ] 9.11 Document how to install, evaluate and revise the skills; verify the documented commands run as written
 
 ## 10. Rust semantic explorer prototype (split out)

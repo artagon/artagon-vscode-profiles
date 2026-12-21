@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::exit_codes::{VspError, VspResult};
-use crate::model::{AiMode, UxPreset};
+use crate::model::{AiMode, KeybindingIdentity, UxPreset};
 use crate::resolver::{sha256_hex, to_canonical_json_string};
 use crate::settings::RuntimeSettings;
 use crate::types::Rfc3339Timestamp;
@@ -52,6 +52,10 @@ pub struct ProfileProvenance {
     /// Extension IDs managed by `vsp` in the profile.
     #[serde(default)]
     pub managed_extensions: Vec<String>,
+    /// Keybinding identities `(key, command, when)` managed by `vsp` in the profile's
+    /// `keybindings.json` (stored outside the keybindings file so user formatting never loses ownership).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_keybindings: Vec<KeybindingIdentity>,
     /// Effective UX preset applied during the last sync, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ux: Option<UxPreset>,

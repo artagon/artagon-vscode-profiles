@@ -12,11 +12,11 @@ load test_helper
   [[ -f "${ws}/.vscode/settings.json" ]]
 
   # Exact workspace recommendations: core-editor (4) + markdown (4) + shell (6) + rust (4) = 18
-  expected_recs='["bierner.markdown-mermaid","bierner.markdown-preview-github-styles","bmalehorn.vscode-fish","davidanson.vscode-markdownlint","dotenv.dotenv-vscode","editorconfig.editorconfig","fill-labs.dependi","jeff-hykin.better-shellscript-syntax","kherring.bats-test-runner","mads-hartmann.bash-ide-vscode","mkhl.shfmt","redhat.vscode-yaml","rust-lang.rust-analyzer","ryanluker.vscode-coverage-gutters","tamasfe.even-better-toml","timonwong.shellcheck","vadimcn.vscode-lldb","yzhang.markdown-all-in-one"]'
+  expected_recs='["bierner.markdown-mermaid","bierner.markdown-preview-github-styles","bmalehorn.vscode-fish","davidanson.vscode-markdownlint","dotenv.dotenv-vscode","editorconfig.editorconfig","fill-labs.dependi","jeff-hykin.better-shellscript-syntax","kherring.bats-test-runner","mads-hartmann.bash-ide-vscode","mkhl.shfmt","redhat.vscode-yaml","rust-lang.rust-analyzer","ryanluker.vscode-coverage-gutters","timonwong.shellcheck","tombi-toml.tombi","vadimcn.vscode-lldb","yzhang.markdown-all-in-one"]'
   [[ "$(jq -S -c '.recommendations | sort' "${ws}/.vscode/extensions.json")" == "${expected_recs}" ]]
 
   # jscearcy.rust-doc-viewer is in unwantedRecommendations; github.copilot (profile-only ai-agents) is NOT leaked!
-  expected_unwanted='["barbosshack.crates-io","dustypomerleau.rust-syntax","foxundermoon.shell-format","jetmartin.bats","jscearcy.rust-doc-viewer","mikestead.dotenv","panicbit.cargo","serayuzgur.crates","shd101wyy.markdown-preview-enhanced","swellaby.vscode-rust-test-adapter"]'
+  expected_unwanted='["barbosshack.crates-io","dustypomerleau.rust-syntax","foxundermoon.shell-format","jetmartin.bats","jscearcy.rust-doc-viewer","mikestead.dotenv","panicbit.cargo","serayuzgur.crates","shd101wyy.markdown-preview-enhanced","swellaby.vscode-rust-test-adapter","tamasfe.even-better-toml"]'
   [[ "$(jq -S -c '.unwantedRecommendations | sort' "${ws}/.vscode/extensions.json")" == "${expected_unwanted}" ]]
 
   # Zero AI extensions and zero personal UX keys in workspace files.

@@ -1,0 +1,37 @@
+// Consolidated v2.2 opt-in pack: large-repo (capability, Rust-only per D4)
+// Select explicitly via `--with large-repo`; never part of any default preset.
+{
+  "version": 2,
+  "id": "large-repo",
+  "kind": "capability",
+  "description": "Opt-in large-repository Git and file-watcher tuning (open-editor repo detection, separate untracked changes, and vendored/dependency watcher excludes)",
+  "requires": [
+    "core-editor"
+  ],
+  "defaultWith": [],
+  "conflicts": [],
+  "extensions": {
+    "workspace": [],
+    "profile": [],
+    "unwanted": []
+  },
+  "settings": {
+    "workspace": {
+      "git.autoRepositoryDetection": "openEditors",
+      "git.untrackedChanges": "separate",
+      "files.watcherExclude": {
+        "**/vendor/**": true,
+        "**/third_party/**": true,
+        "**/third-party/**": true,
+        "**/.yarn/**": true,
+        "**/bazel-*/**": true,
+        "**/buck-out/**": true,
+        "**/Pods/**": true,
+        "**/bower_components/**": true
+      }
+    },
+    "profile": null
+  },
+  "tasks": null,
+  "detect": null
+}

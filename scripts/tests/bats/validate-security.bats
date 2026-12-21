@@ -986,6 +986,8 @@ EOF
     '{"Chat.Tools.Edits.AutoApprove":{"**/.env*":false}}' \
     '{"chat":{"tools":{"edits":{"autoApprove":{"**/.env*":false}}}}}' \
     '{"chat.tools.terminal.enableAutoApprove":false}' \
+    '{"chat.tools.terminal.blockDetectedFileWrites":"never"}' \
+    '{"chat":{"tools":{"terminal":{"blockDetectedFileWrites":"NEVER"}}}}' \
     '{"chat.tools.global.autoApprove":true}' \
     '{"chat":{"tools":{"global":{"autoApprove":"TRUE"}}}}' \
     '{"chat.agent.sandbox.allowUnsandboxedCommands":"TRUE"}' \
@@ -1010,7 +1012,7 @@ EOF
     [[ "${status}" -eq 1 ]]
   done
 
-  # 3. Safe Group 3 defaults pass catalog.sh cleanly (including chat.useHooks audit-only & blockDetectedFileWrites).
-  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chat.defaultConfiguration\":{\"mode\":\"interactive\",\"approvals\":\"manual\"},\"chat.agent.sandbox.enabled\":\"on\",\"chat.agent.sandbox.allowUnsandboxedCommands\":false,\"chat.mcp.autostart\":\"never\",\"chat.editing.autoAcceptDelay\":0,\"extensions.verifySignature\":true,\"task.allowAutomaticTasks\":\"off\",\"chat.useHooks\":true}' | check_autonomy_denylist_json safe.json"
+  # 3. Safe Group 3 defaults pass catalog.sh cleanly (including chat.useHooks audit-only & blockDetectedFileWrites="outsideWorkspace").
+  run "${BASH}" -c "source '${LIB_DIR}/catalog.sh'; printf '%s\n' '{\"chat.defaultConfiguration\":{\"mode\":\"interactive\",\"approvals\":\"manual\"},\"chat.agent.sandbox.enabled\":\"on\",\"chat.agent.sandbox.allowUnsandboxedCommands\":false,\"chat.mcp.autostart\":\"never\",\"chat.editing.autoAcceptDelay\":0,\"extensions.verifySignature\":true,\"task.allowAutomaticTasks\":\"off\",\"chat.useHooks\":true,\"chat.tools.terminal.blockDetectedFileWrites\":\"outsideWorkspace\"}' | check_autonomy_denylist_json safe.json"
   [[ "${status}" -eq 0 ]]
 }

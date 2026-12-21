@@ -28,6 +28,7 @@ use crate::doctor::{
     audit_user_config, audit_user_config_error, run_doctor_with_options, CheckSeverity,
 };
 use crate::exit_codes::{write_stdout, write_stdout_bytes, ExitCode, VspError, VspResult};
+use crate::keybindings::KeybindingChangeKind;
 use crate::model::{
     AiMode, ModuleExtensions, ModuleKind, UxPreset, WorkspaceCatalog, LEGACY_BUNDLE_ALIASES,
 };
@@ -1059,6 +1060,10 @@ pub struct DiffArgs {
     /// Preview with fail-closed VSIX pin checks bypassed (matches `vsp sync --allow-unlocked`).
     #[arg(long = "allow-unlocked", help_heading = "Safety & Supply Chain")]
     pub allow_unlocked: bool,
+
+    /// Fail with exit `1` if any managed keybinding conflicts with defaults, extensions, or user bindings.
+    #[arg(long = "strict", help_heading = "Safety & Supply Chain")]
+    pub strict: bool,
 }
 
 impl DiffArgs {
@@ -1178,6 +1183,10 @@ pub struct SyncArgs {
     /// Reconcile extensions only without modifying `settings.json`, `storage.json`, or RTK wrappers (native equivalent of `vspcli reconcile`).
     #[arg(long = "extensions-only", help_heading = "Composition")]
     pub extensions_only: bool,
+
+    /// Fail with exit `1` before mutating files if any managed keybinding conflicts with defaults, extensions, or user bindings.
+    #[arg(long = "strict", help_heading = "Safety & Supply Chain")]
+    pub strict: bool,
 }
 
 impl SyncArgs {
@@ -1754,7 +1763,7 @@ fn run_diff_cmd(
     let plan = compute_validated_plan(&catalog, &plan_req)
         .map_err(|err| enrich_unknown_profile_error("diff", &args.selector, err))?;
     print_plan(&plan, ctx)?;
-    Ok(plan_exit_code(&plan, args.check))
+    Ok(plan_exit_code(&plan, args.check, args.strict))
 }
 
 fn run_doctor_cmd(
@@ -1904,6 +1913,7 @@ fn run_sync_cmd(
         vscode_data_dir,
         user_overlay: UserOverlay::default(),
         extensions_only: args.extensions_only,
+        strict: args.strict,
     };
     let mut sync_req = ValidatedSyncRequest::try_from(&initial_sync_opts)?;
 
@@ -2005,9 +2015,11 @@ fn run_sync_cmd(
         let mut plan = compute_validated_plan(&catalog, &plan_req)
             .map_err(|err| enrich_unknown_profile_error("sync", &args.selector, err))?;
         if args.extensions_only {
-            // An extensions-only sync writes no settings, so the preview shows none.
+            // An extensions-only sync writes no settings or keybindings, so the preview shows none.
             plan.settings_changes.clear();
             plan.task_changes.clear();
+            plan.keybinding_changes.clear();
+            plan.keybinding_conflicts.clear();
             plan.has_drift = plan.observation_complete && !plan.extension_changes.is_empty();
         }
         print_plan(&plan, ctx)?;
@@ -2016,6 +2028,9 @@ fn run_sync_cmd(
         }
         if !plan.would_refuse.is_empty() {
             return Ok(ExitCode::SafetyRefusal);
+        }
+        if args.strict && !plan.keybinding_conflicts.is_empty() {
+            return Ok(ExitCode::Operational);
         }
         return Ok(ExitCode::Ok);
     }
@@ -2090,10 +2105,11 @@ fn run_sync_cmd(
             if let Some(plan) = &bundle_plan {
                 let _ = writeln!(
                     out,
-                    "  bundle ok: profile={} settings={} extensions={}",
+                    "  bundle ok: profile={} settings={} extensions={} keybindings={}",
                     plan.profile_name,
                     plan.settings_count,
-                    plan.install_ids.len()
+                    plan.install_ids.len(),
+                    plan.keybindings_count
                 );
                 for w in &plan.warnings {
                     let _ = writeln!(io::stderr(), "warning: {w}");
@@ -2540,10 +2556,13 @@ fn materialize_selector_presets(catalog: &mut WorkspaceCatalog, selector: &Selec
 }
 
 /// Exit code for a printed plan: `7` when the observation is incomplete (this has priority
-/// over a drift result), `3` for `--check` with drift, otherwise `0`.
-fn plan_exit_code(plan: &Plan, check: bool) -> ExitCode {
+/// over a drift result), `1` for `--strict` with keybinding conflicts, `3` for `--check` with
+/// drift, otherwise `0`.
+fn plan_exit_code(plan: &Plan, check: bool, strict: bool) -> ExitCode {
     if !plan.observation_complete {
         ExitCode::IncompleteObservation
+    } else if strict && !plan.keybinding_conflicts.is_empty() {
+        ExitCode::Operational
     } else if check && plan.has_drift {
         ExitCode::NegativeCheck
     } else {
@@ -3324,6 +3343,13 @@ const fn task_action_label(kind: TaskChangeKind) -> &'static str {
     }
 }
 
+const fn keybinding_action_label(kind: KeybindingChangeKind) -> &'static str {
+    match kind {
+        KeybindingChangeKind::Add => "add",
+        KeybindingChangeKind::Remove => "remove",
+    }
+}
+
 fn stdout_supports_color() -> bool {
     io::stdout().is_terminal() && !RuntimeSettings::from_env().no_color
 }
@@ -3393,6 +3419,44 @@ fn print_plan(plan: &Plan, ctx: RunContext) -> VspResult<()> {
     for tk in &plan.task_changes {
         let _ = writeln!(out, "  task {}: {}", task_action_label(tk.action), tk.label);
     }
+    for kb in &plan.keybinding_changes {
+        let when_suffix = kb
+            .when
+            .as_deref()
+            .filter(|w| !w.is_empty())
+            .map_or_else(String::new, |w| format!(" when [{w}]"));
+        let mac_suffix = kb
+            .mac
+            .as_deref()
+            .map_or_else(String::new, |m| format!(" (mac: {m})"));
+        let _ = writeln!(
+            out,
+            "  keybinding {}: {}{} -> {}{}",
+            keybinding_action_label(kb.action),
+            kb.key,
+            mac_suffix,
+            kb.command,
+            when_suffix
+        );
+    }
+    if !plan.keybinding_conflicts.is_empty() {
+        if use_color {
+            let _ = writeln!(
+                out,
+                "\x1b[33mKeybinding conflicts ({}):\x1b[0m",
+                plan.keybinding_conflicts.len()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Keybinding conflicts ({}):",
+                plan.keybinding_conflicts.len()
+            );
+        }
+        for conflict in &plan.keybinding_conflicts {
+            let _ = writeln!(out, "  - {}", conflict.message);
+        }
+    }
     if !plan.would_refuse.is_empty() {
         if use_color {
             let _ = writeln!(
@@ -3415,6 +3479,16 @@ fn print_plan(plan: &Plan, ctx: RunContext) -> VspResult<()> {
         plan.task_changes.len(),
         plan.has_drift
     );
+    if !plan.keybinding_changes.is_empty() {
+        let _ = write!(out, ", keybindings={}", plan.keybinding_changes.len());
+    }
+    if !plan.keybinding_conflicts.is_empty() {
+        let _ = write!(
+            out,
+            ", keybinding_conflicts={}",
+            plan.keybinding_conflicts.len()
+        );
+    }
     if !plan.would_refuse.is_empty() {
         let _ = write!(out, ", would_refuse={}", plan.would_refuse.len());
     }

@@ -97,6 +97,9 @@ jobs:
             fish -n "${s}"
           done
 
+      - name: Check canonical skills mirror parity
+        run: bash scripts/sync-skills.sh --check
+
       - name: Cache Rust build artifacts
         # Pinned to Swatinem/rust-cache v2.9.3 commit SHA to mitigate supply-chain
         # risk from a moved tag. Update the SHA when bumping versions.
@@ -274,6 +277,9 @@ jobs:
             modules/capabilities/rtk-terminal/scripts/rtk-init.fish; do
             fish -n "${s}"
           done
+
+      - name: Check canonical skills mirror parity
+        run: bash scripts/sync-skills.sh --check
 
       - name: Cache Rust build artifacts
         # Pinned to Swatinem/rust-cache v2.9.3 commit SHA to mitigate supply-chain

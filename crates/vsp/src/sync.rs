@@ -22,13 +22,19 @@ use serde_json::{json, Map, Value};
 use serde_with::{serde_as, DefaultOnNull};
 
 use crate::cst_merge::{
-    merge_jsonc_object_str, merge_workspace_extensions_jsonc, merge_workspace_tasks_jsonc,
-    CstMergeOptions,
+    merge_jsonc_object_str, merge_keybindings_jsonc, merge_workspace_extensions_jsonc,
+    merge_workspace_tasks_jsonc, CstMergeOptions, KeybindingsMergeResult,
 };
 use crate::detect::detect_workspace;
 use crate::exit_codes::{VspError, VspResult};
 use crate::jsonc::parse_jsonc_value;
-use crate::model::{AiMode, ExtensionStatus, UxPreset, WorkspaceCatalog};
+use crate::keybindings::{
+    compile_profile_keybindings, detect_keybinding_conflicts, filter_user_conflicting_entries,
+    parse_existing_keybindings_array, KeybindingConflict,
+};
+use crate::model::{
+    AiMode, ExtensionStatus, KeybindingEntry, KeybindingIdentity, UxPreset, WorkspaceCatalog,
+};
 use crate::plan::{
     apply_ai_overrides, apply_ux_to_map, compute_formatter_delete_paths, resolve_preset_name,
     retired_ai_off_keys, validate_non_empty_path, validate_selector_combination, SelectorKinds,
@@ -124,6 +130,9 @@ pub struct SyncOptions {
     /// (prune and `--repair-pins`). It writes no `storage.json` entry, installs no RTK
     /// wrappers, and writes no `settings.json`. The profile must exist already.
     pub extensions_only: bool,
+    /// Fail before mutating files when any managed keybinding conflicts with VS Code defaults,
+    /// locked extension contributions, or user-written bindings (`--strict`).
+    pub strict: bool,
 }
 
 /// Target scope kind serialized in [`SyncReport::kind`].
@@ -311,6 +320,9 @@ pub struct ValidatedSyncRequest {
     /// Resolved user-profile data from the personal user configuration.
     #[garde(skip)]
     pub user_overlay: UserOverlay,
+    /// Fail before mutating files on keybinding conflicts (`--strict`).
+    #[garde(skip)]
+    pub strict: bool,
 }
 
 impl TryFrom<&SyncOptions> for ValidatedSyncRequest {
@@ -400,6 +412,7 @@ impl TryFrom<&SyncOptions> for ValidatedSyncRequest {
             no_rtk: opts.no_rtk,
             vscode_data_dir: opts.vscode_data_dir.clone(),
             user_overlay: opts.user_overlay.clone(),
+            strict: opts.strict,
         };
         if let Err(report) = req.validate() {
             let mut acc = ValidationAccumulator::new("sync");
@@ -440,6 +453,153 @@ pub struct SyncReport {
     /// omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ext_errors: Vec<String>,
+    /// Keybinding conflicts detected during profile/user/bundle sync (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keybinding_conflicts: Vec<KeybindingConflict>,
+}
+
+struct PreparedKeybindingsSync {
+    path: PathBuf,
+    merge: KeybindingsMergeResult,
+    conflicts: Vec<KeybindingConflict>,
+}
+
+/// Pre-write keybinding preflight executed BEFORE any disk, `storage.json`, XDG wrapper, or
+/// extension mutation.
+///
+/// Validates symlink containment and JSONC array syntax when an existing `keybindings.json`
+/// path is known, and fails closed with exit `1` under `--strict` whenever any keybinding
+/// conflict is detected.
+#[allow(clippy::too_many_arguments)]
+fn preflight_keybindings_sync(
+    catalog: &WorkspaceCatalog,
+    enabled_ext_ids: &[String],
+    user_dir: &Path,
+    kb_path: Option<&Path>,
+    desired: &[KeybindingEntry],
+    prev_managed: &[KeybindingIdentity],
+    strict: bool,
+) -> VspResult<()> {
+    let existing_entries = match kb_path {
+        Some(path) => {
+            check_path_contained(user_dir, path)?;
+            let existing_text = read_optional_file_text(path)?;
+            parse_existing_keybindings_array(&existing_text, &path.display().to_string())?
+        }
+        None => Vec::new(),
+    };
+    if strict {
+        let conflicts = detect_keybinding_conflicts(
+            catalog,
+            enabled_ext_ids,
+            &existing_entries,
+            prev_managed,
+            desired,
+        );
+        if !conflicts.is_empty() {
+            let details = conflicts
+                .iter()
+                .map(|c| c.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(VspError::Operational(format!(
+                "--strict: {} keybinding conflict(s) detected: {details}",
+                conflicts.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_keybindings_sync(
+    catalog: &WorkspaceCatalog,
+    enabled_ext_ids: &[String],
+    user_dir: &Path,
+    kb_path: &Path,
+    desired: &[KeybindingEntry],
+    prev_managed: &[KeybindingIdentity],
+    strict: bool,
+) -> VspResult<PreparedKeybindingsSync> {
+    check_path_contained(user_dir, kb_path)?;
+    let existing_kb_text = read_optional_file_text(kb_path)?;
+    let existing_entries =
+        parse_existing_keybindings_array(&existing_kb_text, &kb_path.display().to_string())?;
+    let conflicts = detect_keybinding_conflicts(
+        catalog,
+        enabled_ext_ids,
+        &existing_entries,
+        prev_managed,
+        desired,
+    );
+    if strict && !conflicts.is_empty() {
+        let details = conflicts
+            .iter()
+            .map(|c| c.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(VspError::Operational(format!(
+            "--strict: {} keybinding conflict(s) detected: {details}",
+            conflicts.len()
+        )));
+    }
+    let effective_desired = filter_user_conflicting_entries(desired, &conflicts);
+    let merge = merge_keybindings_jsonc(&existing_kb_text, &effective_desired, prev_managed)?;
+    Ok(PreparedKeybindingsSync {
+        path: kb_path.to_path_buf(),
+        merge,
+        conflicts,
+    })
+}
+
+fn commit_settings_and_keybindings_atomic(
+    settings_path: &Path,
+    merged_settings: &str,
+    prepared_kb: &PreparedKeybindingsSync,
+    files_written: &mut Vec<String>,
+) -> VspResult<()> {
+    let prior_settings = if settings_path.is_file() {
+        backup_file_bounded(settings_path, DEFAULT_BACKUP_RETENTION)?;
+        Some(fs::read(settings_path).map_err(|err| {
+            VspError::Operational(format!(
+                "failed to snapshot {} before write: {err}",
+                settings_path.display()
+            ))
+        })?)
+    } else {
+        None
+    };
+
+    write_file_atomic(settings_path, merged_settings.as_bytes(), 0o600, true)?;
+
+    if prepared_kb.merge.changed {
+        let kb_write_res = (|| -> VspResult<()> {
+            if prepared_kb.path.is_file() {
+                backup_file_bounded(&prepared_kb.path, DEFAULT_BACKUP_RETENTION)?;
+            }
+            write_file_atomic(
+                &prepared_kb.path,
+                prepared_kb.merge.content.as_bytes(),
+                0o600,
+                true,
+            )
+        })();
+        if let Err(err) = kb_write_res {
+            // Roll back settings.json so a failed keybindings write never leaves partial drift.
+            let _ = match prior_settings {
+                Some(bytes) => write_file_atomic(settings_path, &bytes, 0o600, true),
+                None => fs::remove_file(settings_path)
+                    .map_err(|e| VspError::Operational(format!("rollback remove failed: {e}"))),
+            };
+            return Err(err);
+        }
+        files_written.push(settings_path.display().to_string());
+        files_written.push(prepared_kb.path.display().to_string());
+    } else {
+        files_written.push(settings_path.display().to_string());
+    }
+
+    Ok(())
 }
 
 /// Returns the canonical OS advisory lock path for a profile target.
@@ -786,6 +946,7 @@ fn run_workspace_sync(
         unlocked_bypass: false,
         warnings: req.user_overlay.warnings.clone(),
         ext_errors: Vec::new(),
+        keybinding_conflicts: Vec::new(),
     })
 }
 
@@ -900,6 +1061,28 @@ fn run_user_default_sync(
         req.allow_unsafe_settings,
     )?;
 
+    // Pre-write keybindings conflict & containment gate BEFORE installing XDG RTK wrappers
+    // or writing any file.
+    let prev_prov = load_profile_provenance(&store.user_dir, "default");
+    let desired_ext_ids: Vec<String> = compile_profile_extensions(catalog, &resolved_modules)?
+        .into_iter()
+        .map(|entry| entry.identifier.id)
+        .collect();
+    let desired_keybindings = compile_profile_keybindings(catalog, &resolved_modules);
+    let prev_managed_kbs = prev_prov
+        .as_ref()
+        .map_or(&[][..], |p| p.managed_keybindings.as_slice());
+    let kb_path = store.user_dir.join("keybindings.json");
+    let prepared_kb = prepare_keybindings_sync(
+        catalog,
+        &desired_ext_ids,
+        &store.user_dir,
+        &kb_path,
+        &desired_keybindings,
+        prev_managed_kbs,
+        req.strict,
+    )?;
+
     if !req.no_rtk && resolved_modules.iter().any(|m| m == "rtk-terminal") {
         let rtk_dir = install_rtk_xdg_wrappers(&catalog.root)?;
         let rtk_settings = build_rtk_terminal_settings(&rtk_dir);
@@ -914,7 +1097,6 @@ fn run_user_default_sync(
         delete_keys.extend(retired_ai_off_keys(catalog, &existing_map));
         restore_quick_suggestions_if_needed(&existing_map, &mut desired_settings);
     }
-    let prev_prov = load_profile_provenance(&store.user_dir, "default");
     if let Some(prev) = &prev_prov {
         for old_k in &prev.managed_settings_keys {
             if !desired_settings.contains_key(old_k) && !delete_keys.contains(old_k) {
@@ -930,9 +1112,6 @@ fn run_user_default_sync(
     );
     let delete_paths = compute_formatter_delete_paths(&resolved_modules);
 
-    if settings_path.is_file() {
-        backup_file_bounded(&settings_path, DEFAULT_BACKUP_RETENTION)?;
-    }
     let merged = merge_jsonc_object_str(
         &existing_text,
         &desired_settings,
@@ -942,7 +1121,23 @@ fn run_user_default_sync(
             ..Default::default()
         },
     )?;
-    write_file_atomic(&settings_path, merged.as_bytes(), 0o600, true)?;
+    let mut files_written = Vec::new();
+    commit_settings_and_keybindings_atomic(
+        &settings_path,
+        &merged,
+        &prepared_kb,
+        &mut files_written,
+    )?;
+
+    let mut warnings = req.user_overlay.warnings.clone();
+    for conflict in &prepared_kb.conflicts {
+        warnings.push(conflict.message.clone());
+    }
+    if resolved_modules.iter().any(|m| m == "perf-experimental") {
+        warnings.push(
+            "perf-experimental: window reload required (Developer: Reload Window) for editor.textMateWebAssembly and editor.experimentalGpuAcceleration to take effect".to_string(),
+        );
+    }
 
     // A settings-only sync verifies no extension, so it preserves earlier bypass records.
     let prov = ProfileProvenance {
@@ -955,6 +1150,7 @@ fn run_user_default_sync(
         managed_extensions: prev_prov
             .as_ref()
             .map_or_else(Vec::new, |p| p.managed_extensions.clone()),
+        managed_keybindings: prepared_kb.merge.managed_identities,
         ux: effective_ux,
         ai_mode: req.ai,
         unlocked_bypass: prev_prov.as_ref().is_some_and(|p| p.unlocked_bypass),
@@ -970,15 +1166,16 @@ fn run_user_default_sync(
     Ok(SyncReport {
         kind: SyncReportKind::User,
         target: settings_path.display().to_string(),
-        files_written: vec![settings_path.display().to_string()],
+        files_written,
         step0_uninstalled: Vec::new(),
         installed: Vec::new(),
         pruned: Vec::new(),
         repaired_pins: Vec::new(),
         storage_mutated: false,
         unlocked_bypass: false,
-        warnings: req.user_overlay.warnings.clone(),
+        warnings,
         ext_errors: Vec::new(),
+        keybinding_conflicts: prepared_kb.conflicts,
     })
 }
 
@@ -1031,6 +1228,7 @@ fn run_profile_sync_with_code(
             unlocked_bypass: false,
             warnings: Vec::new(),
             ext_errors: Vec::new(),
+            keybinding_conflicts: Vec::new(),
         });
     }
 
@@ -1127,6 +1325,11 @@ fn run_profile_sync_with_code(
     let mut user_unlocked_ids: Vec<String> = Vec::new();
     let mut user_unlocked_lc: BTreeSet<String> = BTreeSet::new();
     let mut warnings: Vec<String> = req.user_overlay.warnings.clone();
+    if resolved_modules.iter().any(|m| m == "perf-experimental") {
+        warnings.push(
+            "perf-experimental: window reload required (Developer: Reload Window) for editor.textMateWebAssembly and editor.experimentalGpuAcceleration to take effect".to_string(),
+        );
+    }
     if let Some(p_name) = &preset_name {
         for extra in req.user_overlay.effective_extras(catalog, p_name, req.ai)? {
             let extra_lc = normalize_ext_id_key(&extra.id);
@@ -1182,6 +1385,36 @@ fn run_profile_sync_with_code(
         return Err(VspError::SafetyRefusal(
             "VS Code appears to be running; creating a new profile in storage.json while VS Code is open risks lost updates (close VS Code or pass --force)".to_string(),
         ));
+    }
+
+    // Pre-write keybinding conflict & containment gate BEFORE Step 0 uninstalls, Step 1
+    // `storage.json` / profile-dir creation, Step 2 installs, Step 3 prunes, or XDG wrappers.
+    if !extensions_only {
+        let preflight_desired_kbs = compile_profile_keybindings(catalog, &resolved_modules);
+        let preflight_prev_prov = load_profile_provenance(&store.user_dir, profile_name.as_str());
+        let preflight_prev_kbs = preflight_prev_prov
+            .as_ref()
+            .map_or(&[][..], |p| p.managed_keybindings.as_slice());
+        let preflight_kb_path = if profile_name.is_default() {
+            Some(store.user_dir.join("keybindings.json"))
+        } else {
+            pre_existing_loc.as_deref().map(|loc| {
+                store
+                    .user_dir
+                    .join("profiles")
+                    .join(loc)
+                    .join("keybindings.json")
+            })
+        };
+        preflight_keybindings_sync(
+            catalog,
+            &desired_ext_ids,
+            &store.user_dir,
+            preflight_kb_path.as_deref(),
+            &preflight_desired_kbs,
+            preflight_prev_kbs,
+            req.strict,
+        )?;
     }
 
     let code_bin = match resolved_code_bin {
@@ -1473,9 +1706,10 @@ fn run_profile_sync_with_code(
     }
     let recorded_tier2_unpinned: Vec<String> = recorded_tier2_unpinned.into_iter().collect();
 
+    let mut recorded_kb_conflicts: Vec<KeybindingConflict> = Vec::new();
     if let Some(outcome) = &ensure_outcome {
-        // STEP 4: Theme failure fallback + lossless CST merge of settings.json + save XDG
-        // provenance!
+        // STEP 4: Theme failure fallback + lossless CST merge of settings.json & keybindings.json
+        // + save XDG provenance!
         apply_theme_failure_fallback(
             catalog,
             &failed_install_ids,
@@ -1508,9 +1742,20 @@ fn run_profile_sync_with_code(
         );
         let delete_paths = compute_formatter_delete_paths(&resolved_modules);
 
-        if settings_path.is_file() {
-            backup_file_bounded(&settings_path, DEFAULT_BACKUP_RETENTION)?;
-        }
+        let desired_keybindings = compile_profile_keybindings(catalog, &resolved_modules);
+        let prev_managed_kbs = prev_prov
+            .as_ref()
+            .map_or(&[][..], |p| p.managed_keybindings.as_slice());
+        let kb_path = outcome.profile_dir.join("keybindings.json");
+        let prepared_kb = prepare_keybindings_sync(
+            catalog,
+            &desired_ext_ids,
+            &store.user_dir,
+            &kb_path,
+            &desired_keybindings,
+            prev_managed_kbs,
+            req.strict,
+        )?;
 
         let merged_settings = merge_jsonc_object_str(
             &existing_text,
@@ -1521,8 +1766,16 @@ fn run_profile_sync_with_code(
                 ..Default::default()
             },
         )?;
-        write_file_atomic(&settings_path, merged_settings.as_bytes(), 0o600, true)?;
-        files_written.push(settings_path.display().to_string());
+        commit_settings_and_keybindings_atomic(
+            &settings_path,
+            &merged_settings,
+            &prepared_kb,
+            &mut files_written,
+        )?;
+        for conflict in &prepared_kb.conflicts {
+            warnings.push(conflict.message.clone());
+        }
+        recorded_kb_conflicts = prepared_kb.conflicts;
 
         let prov = ProfileProvenance {
             version: 1,
@@ -1532,6 +1785,7 @@ fn run_profile_sync_with_code(
             resolved_modules,
             managed_settings_keys: desired_settings.keys().cloned().collect(),
             managed_extensions: desired_ext_ids,
+            managed_keybindings: prepared_kb.merge.managed_identities,
             ux: effective_ux,
             ai_mode: req.ai,
             unlocked_bypass: recorded_unlocked_bypass,
@@ -1542,9 +1796,9 @@ fn run_profile_sync_with_code(
         };
         save_profile_provenance(&prov)?;
     } else {
-        // Extensions-only mode wrote no settings, so the managed-settings record of an
-        // earlier full sync stays as it is. Only the extension facts are updated, and any
-        // bypass or unpinned Tier 2 state is always recorded.
+        // Extensions-only mode wrote no settings or keybindings, so earlier managed-settings and
+        // managed-keybindings records stay as they are. Only the extension facts are updated, and
+        // any bypass or unpinned Tier 2 state is always recorded.
         let audit_state_now = recorded_unlocked_bypass
             || recorded_publisher_trust_bypass
             || recorded_pins_file_override
@@ -1558,6 +1812,7 @@ fn run_profile_sync_with_code(
                 resolved_modules: Vec::new(),
                 managed_settings_keys: Vec::new(),
                 managed_extensions: Vec::new(),
+                managed_keybindings: Vec::new(),
                 ux: None,
                 ai_mode: None,
                 unlocked_bypass: false,
@@ -1604,6 +1859,7 @@ fn run_profile_sync_with_code(
         unlocked_bypass,
         warnings,
         ext_errors,
+        keybinding_conflicts: recorded_kb_conflicts,
     })
 }
 
@@ -1756,6 +2012,89 @@ pub struct RawBundleImportDto {
     #[serde_as(as = "DefaultOnNull")]
     #[garde(dive)]
     pub extensions: RawBundleExtensionsDto,
+    /// Optional managed profile keybindings (`null` or omitted defaults to empty list;
+    /// accepts either a canonical JSON array or VS Code's JSON-encoded string envelope).
+    #[serde(default, deserialize_with = "deserialize_bundle_keybindings")]
+    #[garde(skip)]
+    pub keybindings: Vec<KeybindingEntry>,
+}
+
+fn deserialize_bundle_keybindings<'de, D>(deserializer: D) -> Result<Vec<KeybindingEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(_) => serde_json::from_value(val).map_err(serde::de::Error::custom),
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let inner = crate::jsonc::parse_jsonc_value(trimmed, "<bundle.keybindings>").map_err(
+                |err| {
+                    serde::de::Error::custom(format!("invalid JSON string in keybindings: {err}"))
+                },
+            )?;
+            match inner {
+                Value::Array(items) => items
+                    .into_iter()
+                    .map(|item| {
+                        serde_json::from_value::<KeybindingEntry>(item)
+                            .map_err(serde::de::Error::custom)
+                    })
+                    .collect(),
+                Value::Object(map) => match map.get("keybindings") {
+                    Some(Value::Null) => Ok(Vec::new()),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .cloned()
+                        .map(|item| {
+                            serde_json::from_value::<KeybindingEntry>(item)
+                                .map_err(serde::de::Error::custom)
+                        })
+                        .collect(),
+                    Some(Value::String(nested)) => {
+                        let nested_trimmed = nested.trim();
+                        if nested_trimmed.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        let nested_val = crate::jsonc::parse_jsonc_value(
+                            nested_trimmed,
+                            "<bundle.keybindings.nested>",
+                        )
+                        .map_err(|err| {
+                            serde::de::Error::custom(format!(
+                                "invalid nested JSON string in keybindings: {err}"
+                            ))
+                        })?;
+                        let Value::Array(items) = nested_val else {
+                            return Err(serde::de::Error::custom(
+                                "nested keybindings string must decode to a JSON array",
+                            ));
+                        };
+                        items
+                            .into_iter()
+                            .map(|item| {
+                                serde_json::from_value::<KeybindingEntry>(item)
+                                    .map_err(serde::de::Error::custom)
+                            })
+                            .collect()
+                    }
+                    _ => Err(serde::de::Error::custom(
+                        "keybindings string object must contain a 'keybindings' array, JSON string, or null",
+                    )),
+                },
+                other => Err(serde::de::Error::custom(format!(
+                    "keybindings JSON string must decode to an array or envelope object, got {other}"
+                ))),
+            }
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "invalid type: {other}, expected a keybindings array, JSON string, or null"
+        ))),
+    }
 }
 
 impl RawBundleImportDto {
@@ -1825,10 +2164,32 @@ impl RawBundleImportDto {
             );
             acc.finish_vsp()?;
         }
+        for (idx, kb) in self.keybindings.iter().enumerate() {
+            if kb.key.trim().is_empty() || kb.command.trim().is_empty() {
+                let source = match label {
+                    Some(src) => format!("invalid .code-profile schema in {src}"),
+                    None => "invalid .code-profile schema".to_string(),
+                };
+                return Err(VspError::Operational(format!(
+                    "{source}: keybindings[{idx}] must have non-empty 'key' and 'command'"
+                )));
+            }
+            if kb.command.trim().starts_with('-') && !kb.remove {
+                let source = match label {
+                    Some(src) => format!("invalid .code-profile schema in {src}"),
+                    None => "invalid .code-profile schema".to_string(),
+                };
+                return Err(VspError::Operational(format!(
+                    "{source}: keybindings[{idx}] unbinds '{}' without explicit \"remove\": true",
+                    kb.command
+                )));
+            }
+        }
         Ok(ParsedBundleImport {
             name: self.name,
             settings: self.settings,
             enabled_extensions: self.extensions.enabled,
+            keybindings: self.keybindings,
         })
     }
 
@@ -1855,6 +2216,8 @@ pub struct ParsedBundleImport {
     pub settings: Map<String, Value>,
     /// Non-empty raw extension ID strings from `.extensions.enabled`.
     pub enabled_extensions: Vec<String>,
+    /// Optional managed keybinding entries from `.keybindings`.
+    pub keybindings: Vec<KeybindingEntry>,
 }
 
 impl TryFrom<RawBundleImportDto> for ParsedBundleImport {
@@ -1882,8 +2245,14 @@ pub struct BundleImportPlan {
     /// Settings keys to delete from the profile.
     #[serde(skip)]
     pub delete_keys: Vec<String>,
+    /// Managed keybindings carried in the bundle.
+    #[serde(skip)]
+    pub desired_keybindings: Vec<KeybindingEntry>,
     /// Number of settings keys in the bundle after transformations.
     pub settings_count: usize,
+    /// Number of managed keybindings carried in the bundle.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub keybindings_count: usize,
     /// Extension IDs to install, after catalog status and AI-mode filtering.
     pub install_ids: Vec<String>,
     /// `true` when `ARTAGON_VSCODE_TRUST_UNKNOWN_PUBLISHER=1` bypassed the allowlist.
@@ -2070,8 +2439,10 @@ fn prepare_bundle_import_validated(
         profile_name: profile_name.as_str().to_string(),
         ux: effective_ux,
         settings_count: desired_settings.len(),
+        keybindings_count: parsed.keybindings.len(),
         desired_settings,
         delete_keys,
+        desired_keybindings: parsed.keybindings,
         install_ids,
         publisher_trust_bypass,
         warnings,
@@ -2089,6 +2460,7 @@ fn run_bundle_import_apply(
         ux: effective_ux,
         mut desired_settings,
         mut delete_keys,
+        desired_keybindings,
         install_ids,
         publisher_trust_bypass,
         mut warnings,
@@ -2107,6 +2479,35 @@ fn run_bundle_import_apply(
             "VS Code appears to be running; importing a new profile into storage.json risks lost updates (close VS Code or pass --force)".to_string(),
         ));
     }
+
+    let ordered_ids = order_extensions_by_group(catalog, &install_ids);
+
+    // Pre-write keybinding conflict & containment gate BEFORE Step 0 uninstalls, VSIX preflight,
+    // Step 1 `storage.json`/profile-dir creation, Step 2 installs, or Step 3 prunes.
+    let preflight_prev_prov = load_profile_provenance(&store.user_dir, profile_name.as_str());
+    let preflight_prev_kbs = preflight_prev_prov
+        .as_ref()
+        .map_or(&[][..], |p| p.managed_keybindings.as_slice());
+    let preflight_kb_path = if profile_name.is_default() {
+        Some(store.user_dir.join("keybindings.json"))
+    } else {
+        pre_existing_loc.as_deref().map(|loc| {
+            store
+                .user_dir
+                .join("profiles")
+                .join(loc)
+                .join("keybindings.json")
+        })
+    };
+    preflight_keybindings_sync(
+        catalog,
+        &ordered_ids,
+        &store.user_dir,
+        preflight_kb_path.as_deref(),
+        &desired_keybindings,
+        preflight_prev_kbs,
+        req.strict,
+    )?;
 
     let code_bin = require_code_binary()?;
     let lock_path = profile_sync_lock_path(&store.user_dir, profile_name.as_str());
@@ -2141,7 +2542,6 @@ fn run_bundle_import_apply(
         installed_lc.remove(&normalize_ext_id_key(rem));
     }
 
-    let ordered_ids = order_extensions_by_group(catalog, &install_ids);
     let missing_ids: Vec<String> = ordered_ids
         .iter()
         .filter(|id| !installed_lc.contains(&normalize_ext_id_key(id)))
@@ -2265,9 +2665,22 @@ fn run_bundle_import_apply(
     if req.ai == Some(AiMode::Off) {
         delete_keys.extend(retired_ai_off_keys(catalog, &existing_map));
     }
-    if settings_path.is_file() {
-        backup_file_bounded(&settings_path, DEFAULT_BACKUP_RETENTION)?;
-    }
+
+    // Sticky: an import cannot clear earlier bypass audit records.
+    let prev_prov = load_profile_provenance(&store.user_dir, profile_name.as_str());
+    let prev_managed_kbs = prev_prov
+        .as_ref()
+        .map_or(&[][..], |p| p.managed_keybindings.as_slice());
+    let kb_path = ensure_outcome.profile_dir.join("keybindings.json");
+    let prepared_kb = prepare_keybindings_sync(
+        catalog,
+        &ordered_ids,
+        &store.user_dir,
+        &kb_path,
+        &desired_keybindings,
+        prev_managed_kbs,
+        req.strict,
+    )?;
 
     let merged = merge_jsonc_object_str(
         &existing_text,
@@ -2278,11 +2691,16 @@ fn run_bundle_import_apply(
             ..Default::default()
         },
     )?;
-    write_file_atomic(&settings_path, merged.as_bytes(), 0o600, true)?;
-    files_written.push(settings_path.display().to_string());
+    commit_settings_and_keybindings_atomic(
+        &settings_path,
+        &merged,
+        &prepared_kb,
+        &mut files_written,
+    )?;
+    for conflict in &prepared_kb.conflicts {
+        warnings.push(conflict.message.clone());
+    }
 
-    // Sticky: an import cannot clear earlier bypass audit records.
-    let prev_prov = load_profile_provenance(&store.user_dir, profile_name.as_str());
     let prev_unlocked = prev_prov.as_ref().is_some_and(|p| p.unlocked_bypass);
     let prev_publisher_trust_bypass = prev_prov.as_ref().is_some_and(|p| p.publisher_trust_bypass);
     let prev_pins_override = prev_prov.as_ref().is_some_and(|p| p.pins_file_override);
@@ -2307,6 +2725,7 @@ fn run_bundle_import_apply(
         resolved_modules: Vec::new(),
         managed_settings_keys: desired_settings.keys().cloned().collect(),
         managed_extensions: ordered_ids,
+        managed_keybindings: prepared_kb.merge.managed_identities,
         ux: effective_ux,
         ai_mode: req.ai,
         unlocked_bypass: unlocked_bypass || prev_unlocked,
@@ -2343,6 +2762,7 @@ fn run_bundle_import_apply(
         unlocked_bypass,
         warnings,
         ext_errors,
+        keybinding_conflicts: prepared_kb.conflicts,
     })
 }
 
@@ -2490,7 +2910,13 @@ fn run_all_sweep(
         unlocked_bypass: false,
         warnings: all_warnings,
         ext_errors: Vec::new(),
+        keybinding_conflicts: Vec::new(),
     })
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3461,5 +3887,69 @@ mod tests {
         let exts = collect_retire_on_switch_extensions(&catalog, &["biome".to_string()]);
         assert!(exts.contains("dbaeumer.vscode-eslint"));
         assert!(exts.contains("esbenp.prettier-vscode"));
+    }
+
+    #[test]
+    fn commit_settings_and_keybindings_atomic_rolls_back_settings_on_keybindings_failure() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+
+        // Case 1: Pre-existing settings.json is restored byte-for-byte if keybindings.json write fails.
+        let settings_existing = dir.path().join("settings.json");
+        let kb_collision = dir.path().join("keybindings.json");
+        let prior = "// prior settings\n{\n  \"editor.tabSize\": 2\n}\n";
+        fs::write(&settings_existing, prior).expect("write prior settings");
+        fs::create_dir(&kb_collision).expect("create colliding directory at keybindings.json");
+
+        let prepared = PreparedKeybindingsSync {
+            path: kb_collision.clone(),
+            merge: crate::cst_merge::KeybindingsMergeResult {
+                content:
+                    "[{\"key\":\"ctrl+k\",\"command\":\"foo\",\"when\":\"editorTextFocus\"}]\n"
+                        .to_string(),
+                managed_identities: Vec::new(),
+                added: 1,
+                removed: 0,
+                changed: true,
+            },
+            conflicts: Vec::new(),
+        };
+        let mut files_written = Vec::new();
+        let err = commit_settings_and_keybindings_atomic(
+            &settings_existing,
+            "{\n  \"editor.tabSize\": 4\n}\n",
+            &prepared,
+            &mut files_written,
+        )
+        .expect_err("colliding keybindings directory must fail atomic rename");
+        assert!(
+            !err.to_string().is_empty(),
+            "error message should describe write failure"
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_existing).expect("read restored settings"),
+            prior,
+            "pre-existing settings.json must roll back to exact prior bytes"
+        );
+        assert!(
+            files_written.is_empty(),
+            "files_written must stay empty on rolled-back commit"
+        );
+
+        // Case 2: Newly created settings.json is removed cleanly if keybindings.json write fails.
+        let settings_fresh = dir.path().join("fresh-settings.json");
+        assert!(!settings_fresh.exists());
+        let err_fresh = commit_settings_and_keybindings_atomic(
+            &settings_fresh,
+            "{\n  \"editor.tabSize\": 4\n}\n",
+            &prepared,
+            &mut files_written,
+        )
+        .expect_err("colliding keybindings directory must fail fresh commit");
+        assert!(!err_fresh.to_string().is_empty());
+        assert!(
+            !settings_fresh.exists(),
+            "newly created settings.json must be removed on keybindings rollback"
+        );
+        assert!(files_written.is_empty());
     }
 }

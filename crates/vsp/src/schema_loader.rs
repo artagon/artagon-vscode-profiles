@@ -28,10 +28,10 @@ use crate::exit_codes::{VspError, VspResult};
 use crate::jsonc::{parse_jsonc_bytes, parse_strict_json_bytes_typed};
 use crate::model::{
     DefaultsManifest, DetectSpec, ExtensionCatalog, ExtensionPin, ExtensionPinsManifest,
-    ExtensionRecord, ExtensionStatus, JsonValueType, ModuleDefinition, ModuleExtensions,
-    ModuleKind, ModuleManifest, ModuleSettingsRefs, PinVsixUrl, PinsLoadState, ProfileRecipe,
-    PublishersManifest, RawDetectSpecDto, ScopedOverrides, SettingScopeSpec, SettingScopesManifest,
-    TypedJsonValue, UxPreset, WorkspaceCatalog,
+    ExtensionRecord, ExtensionStatus, JsonValueType, KeybindingEntry, ModuleDefinition,
+    ModuleExtensions, ModuleKind, ModuleManifest, ModuleSettingsRefs, PinVsixUrl, PinsLoadState,
+    ProfileRecipe, PublishersManifest, RawDetectSpecDto, ScopedOverrides, SettingScopeSpec,
+    SettingScopesManifest, TypedJsonValue, UxPreset, WorkspaceCatalog,
 };
 use crate::resolver::{recursive_object_multiply, sha256_hex, to_canonical_json_string};
 use crate::settings::RuntimeSettings;
@@ -103,6 +103,8 @@ pub struct InventorySettingEntry {
 struct RawInventoryExtensionDto {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     keybinding_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    keybindings: Vec<InventoryKeybindingEntry>,
     manifest_sha256: String,
     settings: BTreeMap<String, InventorySettingEntry>,
     source: String,
@@ -118,6 +120,10 @@ pub struct InventoryExtensionRecord {
     /// Command identifiers bound in `contributes.keybindings` for Group 8 conflict analysis.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keybinding_commands: Vec<String>,
+    /// Full keybinding entries declared in `contributes.keybindings` (key, mac, linux, win, when)
+    /// for Group 8 keybinding conflict detection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keybindings: Vec<InventoryKeybindingEntry>,
     /// Lowercase 64-hex SHA-256 digest of the raw `package.json` manifest bytes.
     pub manifest_sha256: Sha256Hex,
     /// Setting keys declared by `contributes.configuration` in the manifest.
@@ -154,12 +160,18 @@ pub struct InventoryKeybindingEntry {
     pub command: String,
     /// Default keybinding chord, when declared.
     pub key: Option<String>,
+    /// Linux keybinding chord, when declared.
+    #[serde(default)]
+    pub linux: Option<String>,
     /// macOS keybinding chord, when declared.
     pub mac: Option<String>,
-    /// Provenance label (`"core"` or `"builtin:<ext>"`).
+    /// Provenance label (`"core"`, `"builtin:<ext>"`, or `"extension:<id>"`).
     pub source: String,
     /// Optional VS Code `when` context expression.
     pub when: Option<String>,
+    /// Windows keybinding chord, when declared.
+    #[serde(default)]
+    pub win: Option<String>,
 }
 
 /// Strict wire DTO parsed from `catalog/settings-inventory.json` prior to validating domain
@@ -366,6 +378,7 @@ pub fn parse_settings_inventory_bytes(
             ext_id,
             InventoryExtensionRecord {
                 keybinding_commands: ext_dto.keybinding_commands,
+                keybindings: ext_dto.keybindings,
                 manifest_sha256,
                 settings: ext_dto.settings,
                 source: ext_dto.source,
@@ -575,6 +588,57 @@ pub struct UxPolicy {
     pub managed_keys: Vec<String>,
 }
 
+/// Evidence strength backing an experimental or preview setting in `catalog/policy.jsonc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ExperimentalEvidence {
+    /// Performance or behavioral benefit published by the upstream vendor (for example Microsoft).
+    MeasuredByVendor,
+    /// Benefit and fallback behavior empirically measured locally against the declared baseline.
+    MeasuredLocally,
+    /// Anecdotal or qualitative benefit without reproducible benchmark measurements.
+    Anecdotal,
+}
+
+impl ExperimentalEvidence {
+    /// Returns the canonical camelCase string label for this evidence grade.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MeasuredByVendor => "measuredByVendor",
+            Self::MeasuredLocally => "measuredLocally",
+            Self::Anecdotal => "anecdotal",
+        }
+    }
+}
+
+/// Experimental or preview setting registered in `catalog/policy.jsonc`'s `experimentalSettings`.
+///
+/// Every register entry MUST be re-verified whenever `catalog/policy.jsonc`'s `vscodeVersion`
+/// baseline advances; `vsp dev validate` fails closed on stale entries.
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExperimentalSettingEntry {
+    /// Pack identifiers that carry this experimental or preview setting.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(length(min = 1))]
+    pub packs: Vec<String>,
+    /// Upstream stability status (`"experimental"` or `"preview"`).
+    #[garde(length(min = 1))]
+    pub status: String,
+    /// Evidence grade supporting retention of this experimental setting.
+    #[garde(skip)]
+    pub evidence: ExperimentalEvidence,
+    /// VS Code baseline version (`MAJOR.MINOR.PATCH`) on which this entry was last re-checked.
+    #[garde(length(min = 1))]
+    pub baseline_checked: String,
+    /// Concise rationale explaining why the setting is carried and how it behaves.
+    #[garde(length(min = 1))]
+    pub rationale: String,
+}
+
 /// Strict Phase 1 wire DTO for `catalog/policy.jsonc` (Draft 2020-12 JSON Schema enabled).
 #[serde_as]
 #[derive(Debug, Clone, Deserialize, Validate, JsonSchema)]
@@ -616,6 +680,12 @@ pub struct RawPolicyFile {
     #[serde_as(as = "DefaultOnNull")]
     #[garde(skip)]
     pub tier1_privileged: Vec<String>,
+    /// Register of experimental and preview settings carried by packs, checked against
+    /// [`Self::vscode_version`] during `vsp dev validate`.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub experimental_settings: BTreeMap<String, ExperimentalSettingEntry>,
     /// Authoritative VS Code setting scope and schema rules.
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
@@ -643,6 +713,9 @@ pub struct PolicyManifest {
     pub ux: UxPolicy,
     /// Privileged extension IDs guaranteed Tier 1 hash-locking.
     pub tier1_privileged: Vec<String>,
+    /// Register of experimental and preview settings carried by packs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub experimental_settings: BTreeMap<String, ExperimentalSettingEntry>,
     /// Authoritative VS Code setting scope and schema rules.
     pub scopes: BTreeMap<String, SettingScopeSpec>,
 }
@@ -1252,6 +1325,18 @@ pub struct RawExtensionsFile {
     pub extensions: BTreeMap<String, ExtensionRecord>,
 }
 
+/// Strict Phase 1 wire DTO for the `keybindings` block inside a `packs/*.jsonc` manifest.
+#[serde_as]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RawPackKeybindings {
+    /// Profile-layer keybinding entries (`null` or omitted defaults to empty).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub profile: Vec<KeybindingEntry>,
+}
+
 /// Strict Phase 1 wire DTO for the `settings` block inside a `packs/*.jsonc` manifest.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Validate, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -1311,6 +1396,11 @@ pub struct RawPackFile {
     #[serde_as(as = "DefaultOnNull")]
     #[garde(dive)]
     pub settings: RawPackSettings,
+    /// Optional profile-layer keybindings declared by this pack (Rust-only per D4).
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(dive)]
+    pub keybindings: RawPackKeybindings,
     /// Optional inline VS Code `tasks.json` object (`null` or omitted when absent).
     #[serde(default)]
     #[garde(skip)]
@@ -2343,6 +2433,7 @@ fn load_catalog_from_slices(
         mut modules,
         retire_on_switch,
         pinned_by_intent,
+        pack_keybindings,
         pack_scripts,
     } = parse_packs_from_snapshot(&root_label, files, collect_scripts)?;
 
@@ -2444,6 +2535,7 @@ fn load_catalog_from_slices(
         policy: Some(policy),
         retire_on_switch,
         pinned_by_intent,
+        pack_keybindings,
         lockfile: Some(lockfile),
         group_order: raw_exts.group_order,
         settings_inventory,
@@ -2628,6 +2720,32 @@ fn convert_raw_policy_file(raw: RawPolicyFile) -> VspResult<PolicyManifest> {
         }
     }
 
+    let exp_reg_root = FieldPath::from_key("experimentalSettings");
+    for (key, entry) in &raw.experimental_settings {
+        if SemverVersion::parse(entry.baseline_checked.as_str()).is_err() {
+            acc.push(
+                exp_reg_root.with_key(key).with_key("baselineChecked"),
+                ValidationCode::InvalidFormat,
+                ErrorClass::Config,
+                format!(
+                    "experimentalSettings['{key}'].baselineChecked '{}' must be a valid semantic version",
+                    entry.baseline_checked
+                ),
+            );
+        }
+        if !matches!(entry.status.as_str(), "experimental" | "preview") {
+            acc.push(
+                exp_reg_root.with_key(key).with_key("status"),
+                ValidationCode::ValueConstraint,
+                ErrorClass::Config,
+                format!(
+                    "experimentalSettings['{key}'].status '{}' must be 'experimental' or 'preview'",
+                    entry.status
+                ),
+            );
+        }
+    }
+
     acc.finish_vsp()?;
 
     let vscode_version = vscode_version.ok_or_else(|| {
@@ -2643,6 +2761,7 @@ fn convert_raw_policy_file(raw: RawPolicyFile) -> VspResult<PolicyManifest> {
         default_profile_expectations: typed_expectations,
         ux: raw.ux,
         tier1_privileged: raw.tier1_privileged,
+        experimental_settings: raw.experimental_settings,
         scopes: raw.scopes,
     })
 }
@@ -2821,6 +2940,7 @@ struct ParsedPacks {
     modules: BTreeMap<String, ModuleDefinition>,
     retire_on_switch: BTreeMap<String, PackRetireOnSwitch>,
     pinned_by_intent: BTreeMap<String, BTreeMap<String, String>>,
+    pack_keybindings: BTreeMap<String, Vec<KeybindingEntry>>,
     pack_scripts: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
 }
 
@@ -2886,6 +3006,7 @@ fn parse_packs_from_snapshot(
     let mut modules = BTreeMap::new();
     let mut retire_on_switch = BTreeMap::new();
     let mut pinned_by_intent = BTreeMap::new();
+    let mut pack_keybindings = BTreeMap::new();
     let mut pack_scripts = BTreeMap::new();
 
     for (expected_id, rel_path, manifest_file, pack_dir, bytes) in pack_manifests {
@@ -2977,6 +3098,97 @@ fn parse_packs_from_snapshot(
             }
         }
 
+        let kb_path = FieldPath::from_key("keybindings").with_key("profile");
+        let mut seen_kb_ids: BTreeSet<crate::model::KeybindingIdentity> = BTreeSet::new();
+        for (idx, kb) in raw.keybindings.profile.iter().enumerate() {
+            let entry_path = kb_path.with_index(idx);
+            if kb.key.trim().is_empty() {
+                acc.push(
+                    entry_path.with_key("key"),
+                    ValidationCode::ValueConstraint,
+                    ErrorClass::Config,
+                    "keybinding entry must specify a non-empty 'key'".to_string(),
+                );
+            }
+            let cmd = kb.command.trim();
+            if cmd.is_empty() {
+                acc.push(
+                    entry_path.with_key("command"),
+                    ValidationCode::ValueConstraint,
+                    ErrorClass::Config,
+                    "keybinding entry must specify a non-empty 'command'".to_string(),
+                );
+            } else if cmd.starts_with('-') {
+                if !kb.remove {
+                    acc.push(
+                        entry_path.with_key("remove"),
+                        ValidationCode::CrossFieldConflict,
+                        ErrorClass::Config,
+                        format!(
+                            "unbinding keybinding '{cmd}' must explicitly set \"remove\": true"
+                        ),
+                    );
+                } else if cmd.len() == 1 {
+                    acc.push(
+                        entry_path.with_key("command"),
+                        ValidationCode::ValueConstraint,
+                        ErrorClass::Config,
+                        "removal keybinding command '-' must name a command to unbind".to_string(),
+                    );
+                }
+            } else if kb.remove {
+                acc.push(
+                    entry_path.with_key("command"),
+                    ValidationCode::CrossFieldConflict,
+                    ErrorClass::Config,
+                    format!(
+                        "keybinding with \"remove\": true must prefix command '{cmd}' with '-'"
+                    ),
+                );
+            }
+            if kb.when.as_deref().map(str::trim).is_none_or(str::is_empty) {
+                acc.push(
+                    entry_path.with_key("when"),
+                    ValidationCode::ValueConstraint,
+                    ErrorClass::Config,
+                    format!(
+                        "keybinding entry for '{}' must specify a non-empty 'when' clause",
+                        kb.command
+                    ),
+                );
+            }
+            for (plat_name, plat_val) in [("mac", &kb.mac), ("linux", &kb.linux), ("win", &kb.win)]
+            {
+                if let Some(raw_chord) = plat_val {
+                    if raw_chord.trim().is_empty() {
+                        acc.push(
+                            entry_path.with_key(plat_name),
+                            ValidationCode::ValueConstraint,
+                            ErrorClass::Config,
+                            format!("keybinding '{plat_name}' override must be non-empty when set"),
+                        );
+                    }
+                }
+            }
+            if !kb.key.trim().is_empty() && !cmd.is_empty() {
+                let ident = kb.identity();
+                if !seen_kb_ids.insert(ident) {
+                    acc.push(
+                        entry_path,
+                        ValidationCode::CrossFieldConflict,
+                        ErrorClass::Config,
+                        format!(
+                            "duplicate keybinding entry ({}, {}, {}) in pack '{}'",
+                            kb.key,
+                            kb.command,
+                            kb.when.as_deref().unwrap_or(""),
+                            raw.id
+                        ),
+                    );
+                }
+            }
+        }
+
         acc.finish_vsp()?;
 
         let workspace_settings = raw.settings.workspace.map(strip_settings_metadata);
@@ -3012,6 +3224,9 @@ fn parse_packs_from_snapshot(
         }
         if !raw.pinned_by_intent.is_empty() {
             pinned_by_intent.insert(raw.id.clone(), raw.pinned_by_intent);
+        }
+        if !raw.keybindings.profile.is_empty() {
+            pack_keybindings.insert(raw.id.clone(), raw.keybindings.profile);
         }
 
         let settings_refs = ModuleSettingsRefs {
@@ -3052,6 +3267,7 @@ fn parse_packs_from_snapshot(
         modules,
         retire_on_switch,
         pinned_by_intent,
+        pack_keybindings,
         pack_scripts,
     })
 }

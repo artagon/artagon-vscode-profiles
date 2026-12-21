@@ -978,6 +978,7 @@ fn lock_status_and_sync_report_kind_wire_serialization_snapshots() {
         unlocked_bypass: false,
         warnings: Vec::new(),
         ext_errors: Vec::new(),
+        keybinding_conflicts: Vec::new(),
     };
     let report_json = serde_json::to_value(&report).expect("serialize SyncReport");
     assert_eq!(
@@ -1109,10 +1110,10 @@ fn extension_change_option_a_typed_lock_status_and_skip_serializing_none() {
                 include_empty_targets: false,
             });
         }
-        if let Some(entry) = lockfile.extensions.get_mut("tamasfe.even-better-toml") {
+        if let Some(entry) = lockfile.extensions.get_mut("tombi-toml.tombi") {
             *entry = LockEntry::Tier2(Tier2Lock::Verified {
-                universal: Some(true),
-                version: SemverVersion::parse("0.21.2").expect("ver"),
+                universal: Some(false),
+                version: SemverVersion::parse("1.12.1").expect("ver"),
                 verified_at: None,
             });
         }
@@ -1157,10 +1158,7 @@ fn extension_change_option_a_typed_lock_status_and_skip_serializing_none() {
         Some(LockStatus::Verified)
     );
     assert_eq!(typed_of("anthropic.claude-code"), Some(LockStatus::Pending));
-    assert_eq!(
-        typed_of("tamasfe.even-better-toml"),
-        Some(LockStatus::Version)
-    );
+    assert_eq!(typed_of("tombi-toml.tombi"), Some(LockStatus::Version));
     assert_eq!(
         typed_of("zz-external.typed-tool"),
         Some(LockStatus::UserUnlocked)

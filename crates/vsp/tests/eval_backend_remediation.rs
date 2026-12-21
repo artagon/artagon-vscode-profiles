@@ -143,7 +143,7 @@ impl Sandbox {
             r#"{
   "telemetry.telemetryLevel": "off",
   "security.workspace.trust.untrustedFiles": "prompt",
-  "extensions.autoUpdate": false
+  "extensions.autoUpdate": "off"
 }
 "#,
         )
@@ -919,6 +919,7 @@ fn carbon03_opus11_doctor_strict_rtk_gating_and_fail_closed_lockfile() {
         resolved_modules: vec!["core-editor".to_string(), "rtk-terminal".to_string()],
         managed_settings_keys: Vec::new(),
         managed_extensions: Vec::new(),
+        managed_keybindings: Vec::new(),
         ux: None,
         ai_mode: None,
         unlocked_bypass: false,
@@ -1063,7 +1064,7 @@ exit 0
     let bundle = sb.path("multi.code-profile");
     fs::write(
         &bundle,
-        r#"{"name":"rust","settings":{},"extensions":{"enabled":["editorconfig.editorconfig","tamasfe.even-better-toml"]}}"#,
+        r#"{"name":"rust","settings":{},"extensions":{"enabled":["editorconfig.editorconfig","tombi-toml.tombi"]}}"#,
     )
     .expect("write multi bundle");
     let smart_out = sb
@@ -1101,7 +1102,7 @@ exit 0
         1,
         "only the still-missing extension should be retried serially: {serial_install_lines:#?}"
     );
-    assert!(serial_install_lines[0].contains("tamasfe.even-better-toml"));
+    assert!(serial_install_lines[0].contains("tombi-toml.tombi"));
     assert!(!serial_install_lines[0].contains("editorconfig.editorconfig"));
 
     // 3. Hung `code` stub timed out cleanly with VSP_CODE_TIMEOUT_SECS=1 -> exit 7!

@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "extension-language-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "extension_language_fixture"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fixture-cli"
+path = "src/main.rs"

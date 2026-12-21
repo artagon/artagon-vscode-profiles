@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-21
+
+### Added
+
+- **Rust-only opt-in packs (`packs/` only, zero `modules/` mirrors):** Added `rust-deep-dive` (implicit drop hints + method/enum-variant reference lenses), `perf-experimental` (VS Code WASM TextMate tokenizer + GPU renderer with window reload notice in `vsp diff` and `vsp sync`), and `large-repo` (`git.autoRepositoryDetection: "openEditors"`, `git.untrackedChanges: "separate"`, and disjoint `/**`-terminated vendored/dependency watcher excludes). Zero effect on the 15 default presets.
+- **Declarative profile keybindings (Rust-only, lossless CST):** Added `keybindings.profile` pack schema (`key`, `command`, `when`, platform overrides `mac`/`linux`/`win`, `args`, explicit `remove: true` unbinding guard, toolchain language-scope and locked-manifest collision validation in `vsp dev validate`), initial 6 Rust navigation/rust-analyzer bindings in `packs/rust.jsonc`, lossless JSONC CST patching of profile `keybindings.json` preserving comments/escapes/user bindings with XDG provenance ownership (`managed_keybindings`) and rollback on write failure, conflict detection (`--strict` preflight exit `1`) across `vsp diff` and `vsp sync`, and `.code-profile` bundle export/import round-trip.
+- **Experimental settings register & Linux watcher check:** Added `experimentalSettings` register in `catalog/policy.jsonc` enforced on `baselineChecked == vscodeVersion` by `vsp dev validate`, plus bounded Linux `fs.inotify.max_user_watches` workspace directory count reporting in `vsp doctor`.
+- **Skills CI & Rust language fixture:** Wired `bash scripts/sync-skills.sh --check` into Ubuntu and macOS CI workflows and added the standalone Rust workspace fixture under `skills/vscode-extension-language/fixtures/rust-workspace/` (mirrored to `.agents/skills/` and `.claude/skills/`).
+
+### Changed
+
+- **Atomic TOML swap (`core-editor`):** Swapped `tamasfe.even-better-toml` (now `superseded` and listed in `extensions.unwanted`) for platform-specific Tier 1 `vsce-sign`-verified `tombi-toml.tombi@1.12.1`, updated `[toml].editor.defaultFormatter`, and removed 7 obsolete `evenBetterToml.*` keys. Re-baselined `v2_1_golden_{baseline,sha256}.json` (all 15 canonical presets and 22 legacy aliases moved on the TOML swap).
+- **Validated Rust additions (`rust`):** Added `rust-analyzer.testExplorer: true` (profile), `rust-analyzer.debug.sourceFileMap: "auto"` (workspace), and `sessions.changes.testFilePatterns: {"**/tests.rs": true, "**/*_tests.rs": true}` (workspace) to `packs/rust.jsonc` and mirrored `modules/toolchains/rust/` (`rust` preset and `rust-profile-{crisp,retina}` aliases moved in goldens). Deferred `rust-nextest` auto-detection while upstream `rust-analyzer` Debug lens breaks under `nextest` (`kind: "shell"`).
+
+### Security
+
+- **Migration grace ended & batch vetting enforcement:** Promoted legacy boolean `extensions.autoUpdate: false` and `chat.tools.terminal.blockDetectedFileWrites: "never"` from warnings to hard failures across Rust (`vsp`) and Bash (`scripts/vspcli`, `scripts/lib/catalog.sh`), and populated verified `vetting` records for all `103/103` active pack extensions identically in `catalog/extensions.{json,jsonc}` (`0` warnings, `0` violations).
+
 ## [3.1.0] - 2026-12-21
 
 ### Added
