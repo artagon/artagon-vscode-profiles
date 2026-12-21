@@ -1,0 +1,18 @@
+[
+  {"query": "How do I configure @vscode/test-cli and .vscode-test.mjs for extension tests?", "should_trigger": true},
+  {"query": "How do I run VS Code extension integration tests with xvfb-run in Linux CI?", "should_trigger": true},
+  {"query": "How do I package a local .vsix with vsce package without publishing?", "should_trigger": true},
+  {"query": "How do I check a .vsix file listing for leaked .env or private key files?", "should_trigger": true},
+  {"query": "How do I publish a VS Code extension with OIDC Trusted Publishing?", "should_trigger": true},
+  {"query": "How do I publish an extension to Open VSX using ovsx?", "should_trigger": true},
+  {"query": "What should go in .vscodeignore to keep bundle size small?", "should_trigger": true},
+  {"query": "My extension is ready—can you package and prepare it to ship?", "should_trigger": true},
+  {"query": "How do I declare lazy activationEvents in package.json?", "should_trigger": false},
+  {"query": "How do I build a TreeDataProvider sidebar view?", "should_trigger": false},
+  {"query": "How do I connect a vscode-languageclient LSP server?", "should_trigger": false},
+  {"query": "How do I register a Language Model Tool with vscode.lm.registerTool?", "should_trigger": false},
+  {"query": "How do I regenerate v2_1_golden_sha256.json with vsp dev golden --write?", "should_trigger": false},
+  {"query": "Why is my .vscode/settings.json ignored?", "should_trigger": false},
+  {"query": "Write a .prompt.md file for release notes.", "should_trigger": false},
+  {"query": "Author a SKILL.md for a deployment workflow.", "should_trigger": false}
+]

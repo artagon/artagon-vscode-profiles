@@ -3,7 +3,7 @@
 // Tier 1 privileged extension IDs.
 {
   "version": 2,
-  "vscodeVersion": "1.147.0",
+  "vscodeVersion": "1.151.0",
   "forbiddenKeys": [
     "editor.hover.showDefinitionPreview",
     "editor.scrollbar.useShadows",

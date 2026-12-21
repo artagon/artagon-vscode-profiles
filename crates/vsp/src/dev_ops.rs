@@ -1,28 +1,38 @@
-//! Maintainer operations backing `vsp dev pins`, `vsp dev compat`, `vsp dev docs`, and
-//! `vsp dev hooks`.
+//! Maintainer operations backing `vsp dev pins`, `vsp dev compat`, `vsp dev docs`,
+//! `vsp dev golden`, `vsp dev inventory`, and `vsp dev hooks`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_with::skip_serializing_none;
 
-use crate::exit_codes::{ExitCode, VspError, VspResult};
+use crate::exit_codes::{write_stdout, write_stdout_line, ExitCode, VspError, VspResult};
 use crate::marketplace::{
-    post_extension_query, ExtensionQueryRequest, MarketplaceExtension, FLAGS_COMPAT_ALL_VERSIONS,
-    FLAGS_COMPAT_LATEST,
+    post_extension_query, ExtensionQueryCriterion, ExtensionQueryFilter, ExtensionQueryRequest,
+    MarketplaceExtension, FLAGS_COMPAT_ALL_VERSIONS, FLAGS_COMPAT_LATEST,
 };
 use crate::model::{ExtensionPinsManifest, PinVsixUrl, PinsLoadState, UxPreset, WorkspaceCatalog};
+use crate::policy::audit_settings_inventory;
 use crate::provenance::write_file_atomic;
 use crate::resolver::{
-    compile_profile_extensions, resolve_profile_recipe, to_canonical_json_string,
+    compare_golden_oracle, compile_golden_snapshot, compile_profile_extensions,
+    resolve_profile_recipe, sha256_hex, to_canonical_json_string, GoldenAggregateDiff,
+    GoldenBaselineSnapshot, GoldenChangeKind, GoldenDiffReport, GoldenDigestPair,
+    GoldenOracleFixture, GoldenPresetDiff, GOLDEN_BASELINE_REL_PATH, GOLDEN_FIXTURE_REL_PATH,
 };
 use crate::schema_loader::{
-    parse_lockfile_manifest_bytes, LockEntry, LockEntryStatus, LockTargetDigest, LockfileManifest,
-    RawLockEntryDto, RawLockTargetDigestDto, RawLockfileDto, Tier1Lock, Tier2Lock,
+    parse_lockfile_manifest_bytes, parse_settings_inventory_bytes, InventoryExtensionRecord,
+    InventoryKeybindingEntry, InventorySettingEntry, LockEntry, LockEntryStatus, LockTargetDigest,
+    LockfileManifest, RawLockEntryDto, RawLockTargetDigestDto, RawLockfileDto,
+    SettingsInventoryManifest, Tier1Lock, Tier2Lock, UncoveredExtensionRecord,
+    SETTINGS_INVENTORY_REL_PATH, SETTINGS_INVENTORY_SCHEMA_VERSION,
 };
 use crate::settings::RuntimeSettings;
 use crate::types::{
@@ -32,8 +42,9 @@ use crate::types::{
 use crate::vscode::{find_binary, find_code_binary, run_code_command};
 use crate::vsix::{
     build_marketplace_http_agent, build_vsix_http_agent, catalog_is_embedded,
-    download_and_cache_vsix_with_agent, load_lockfile_strict, query_marketplace_extension_versions,
-    query_marketplace_universal_pin_with_agent,
+    current_lock_platform, download_and_cache_vsix_with_agent, load_lockfile_strict,
+    query_marketplace_extension_versions, query_marketplace_universal_pin_with_agent,
+    resolve_vsix_cache_dir,
 };
 
 pub use crate::marketplace::DEFAULT_MARKETPLACE_API_URL;
@@ -193,6 +204,71 @@ impl TryFrom<&DevDocsOptions> for DocsAction {
     }
 }
 
+/// Options controlling [`run_dev_golden_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DevGoldenOptions {
+    /// Verify golden fixtures against the compiled catalog without modifying files (`--check`).
+    pub check: bool,
+    /// Atomically regenerate the golden SHA-256 fixture and resolved baseline snapshot (`--write`).
+    pub write: bool,
+    /// Preview planned golden fixture updates with zero file writes (`--dry-run`).
+    pub dry_run: bool,
+    /// Emit machine-readable JSON output (`--json`).
+    pub json: bool,
+    /// Suppress informational output (`--quiet`).
+    pub quiet: bool,
+}
+
+impl DevGoldenOptions {
+    /// Validates raw CLI/library flags into a mutually exclusive [`GoldenAction`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::UsageOrConfig`] (exit `4`) if both `check` and `write` are `true`.
+    pub fn action(&self) -> VspResult<GoldenAction> {
+        GoldenAction::try_from(*self)
+    }
+}
+
+/// Validated mutually exclusive action for `vsp dev golden`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoldenAction {
+    /// Verify golden SHA-256 fixture and baseline snapshot without mutating files (`--check`, default).
+    Check,
+    /// Atomically regenerate the golden SHA-256 fixture and resolved baseline snapshot (`--write`).
+    Write {
+        /// Preview planned updates with zero file writes (`--dry-run`).
+        dry_run: bool,
+    },
+}
+
+impl TryFrom<DevGoldenOptions> for GoldenAction {
+    type Error = VspError;
+
+    fn try_from(opts: DevGoldenOptions) -> Result<Self, Self::Error> {
+        if opts.check && opts.write {
+            return Err(VspError::UsageOrConfig(
+                "vsp dev golden: cannot combine --check and --write".to_string(),
+            ));
+        }
+        if opts.write {
+            Ok(Self::Write {
+                dry_run: opts.dry_run,
+            })
+        } else {
+            Ok(Self::Check)
+        }
+    }
+}
+
+impl TryFrom<&DevGoldenOptions> for GoldenAction {
+    type Error = VspError;
+
+    fn try_from(opts: &DevGoldenOptions) -> Result<Self, Self::Error> {
+        Self::try_from(*opts)
+    }
+}
+
 /// Options controlling [`run_dev_hooks_with_options`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DevHooksOptions {
@@ -275,6 +351,170 @@ pub struct DevHooksReportDto {
     pub hooks_path: String,
     /// Outcome status (`"dry_run"`, `"installed"`, or `"already_installed"`).
     pub status: String,
+}
+
+/// Typed `--json` wire report emitted by `vsp dev golden`.
+///
+/// Field declaration order is alphabetical by wire key to preserve byte-identical canonical
+/// JSON output across runs.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DevGoldenReportDto {
+    /// Aggregate `SHA256SUMS` digest drifts (`exports_sha256sums_15_sha256`, `dist_sha256sums_sha256`).
+    pub aggregate_diffs: Vec<GoldenAggregateDiff>,
+    /// Repository-relative path of the companion resolved baseline snapshot.
+    pub baseline_path: String,
+    /// Additional structural, count, alias, baseline, or formatting drift diagnostics.
+    pub drifts: Vec<String>,
+    /// Whether `--dry-run` suppressed file writes.
+    pub dry_run: bool,
+    /// Repository-relative path of the canonical golden SHA-256 fixture.
+    pub fixture_path: String,
+    /// `true` when zero golden drifts remain (`true` after a clean `--write`).
+    pub in_sync: bool,
+    /// Execution mode label (`"check"`, `"write"`, or `"dry_run"`).
+    pub mode: String,
+    /// Per-preset digest deltas paired with exact key-level setting and extension diffs.
+    pub preset_diffs: Vec<GoldenPresetDiff>,
+    /// Files rewritten (or planned for rewrite under `--dry-run`) during `--write`.
+    pub updated: Vec<String>,
+}
+
+/// Options controlling [`run_dev_inventory_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct DevInventoryOptions {
+    /// Verify `catalog/settings-inventory.json` offline without modifying files (`--check`).
+    pub check: bool,
+    /// Atomically regenerate `catalog/settings-inventory.json` (`--write`).
+    pub write: bool,
+    /// Preview planned inventory updates with zero file writes (`--dry-run`).
+    pub dry_run: bool,
+    /// Emit machine-readable JSON output (`--json`).
+    pub json: bool,
+    /// Suppress informational output (`--quiet`).
+    pub quiet: bool,
+    /// Optional override path to the VS Code app resources directory (`--vscode-app`).
+    pub vscode_app: Option<PathBuf>,
+    /// Optional override path to local VS Code extensions directory (`--extensions-dir`).
+    pub extensions_dir: Option<PathBuf>,
+    /// Optional override path to local VSIX cache directory (`--vsix-cache`).
+    pub vsix_cache: Option<PathBuf>,
+    /// Fetch missing locked Tier 1/2 manifests from Marketplace during `--write`.
+    pub fetch_manifests: bool,
+}
+
+impl DevInventoryOptions {
+    /// Validates raw CLI/library flags into a mutually exclusive [`InventoryAction`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::UsageOrConfig`] (exit `4`) if `check` and `write` are both `true`,
+    /// or if `fetch_manifests` is requested without `write`.
+    pub fn action(&self) -> VspResult<InventoryAction> {
+        InventoryAction::try_from(self)
+    }
+}
+
+/// Validated mutually exclusive action for `vsp dev inventory`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InventoryAction {
+    /// Verify `catalog/settings-inventory.json` integrity, baseline, lock versions, and pack keys
+    /// strictly offline (`--check`, default).
+    Check,
+    /// Atomically rebuild `catalog/settings-inventory.json` from the VS Code app bundle and
+    /// locked extension manifests (`--write`).
+    Write {
+        /// Preview planned updates with zero file writes (`--dry-run`).
+        dry_run: bool,
+        /// Optional override path to the VS Code app resources directory.
+        vscode_app: Option<PathBuf>,
+        /// Optional override path to local VS Code extensions directory.
+        extensions_dir: Option<PathBuf>,
+        /// Optional override path to local VSIX cache directory.
+        vsix_cache: Option<PathBuf>,
+        /// Fetch missing locked Tier 1/2 manifests from Marketplace.
+        fetch_manifests: bool,
+    },
+}
+
+impl TryFrom<DevInventoryOptions> for InventoryAction {
+    type Error = VspError;
+
+    fn try_from(opts: DevInventoryOptions) -> Result<Self, Self::Error> {
+        Self::try_from(&opts)
+    }
+}
+
+impl TryFrom<&DevInventoryOptions> for InventoryAction {
+    type Error = VspError;
+
+    fn try_from(opts: &DevInventoryOptions) -> Result<Self, Self::Error> {
+        if opts.check && opts.write {
+            return Err(VspError::UsageOrConfig(
+                "vsp dev inventory: cannot combine --check and --write".to_string(),
+            ));
+        }
+        if opts.write {
+            Ok(Self::Write {
+                dry_run: opts.dry_run,
+                vscode_app: opts.vscode_app.clone(),
+                extensions_dir: opts.extensions_dir.clone(),
+                vsix_cache: opts.vsix_cache.clone(),
+                fetch_manifests: opts.fetch_manifests,
+            })
+        } else {
+            if opts.fetch_manifests {
+                return Err(VspError::UsageOrConfig(
+                    "vsp dev inventory: --fetch-manifests requires --write (--check is strictly offline)"
+                        .to_string(),
+                ));
+            }
+            Ok(Self::Check)
+        }
+    }
+}
+
+/// Typed `--json` wire report emitted by `vsp dev inventory`.
+///
+/// Field declaration order is alphabetical by wire key to guarantee deterministic canonical
+/// JSON output across platforms.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DevInventoryReportDto {
+    /// VS Code baseline version recorded in `catalog/settings-inventory.json`.
+    pub baseline_version: String,
+    /// Self-verifying SHA-256 content digest of the inventory payload.
+    pub content_sha256: String,
+    /// Count of baseline VS Code core and built-in extension setting keys.
+    pub core_settings_count: usize,
+    /// Number of locked extensions with captured manifests in `extensions`.
+    pub covered_extensions: usize,
+    /// Number of pack-referenced extensions covered by the inventory.
+    pub covered_pack_extensions: usize,
+    /// Count of baseline default keybindings captured for Group 8 analysis.
+    pub default_keybindings_count: usize,
+    /// Hard integrity, staleness, or unknown-key (when coverage complete) violations.
+    pub drifts: Vec<String>,
+    /// Whether `--dry-run` suppressed file writes.
+    pub dry_run: bool,
+    /// `true` when zero hard violations remain.
+    pub in_sync: bool,
+    /// Repository-relative path of the settings inventory file.
+    pub inventory_path: String,
+    /// Execution mode label (`"check"`, `"write"`, or `"dry_run"`).
+    pub mode: String,
+    /// `true` when every extension referenced by a pack has a covered manifest.
+    pub pack_coverage_complete: bool,
+    /// Total distinct extensions referenced across all packs.
+    pub total_pack_extensions: usize,
+    /// Number of locked extensions explicitly listed in `uncoveredExtensions`.
+    pub uncovered_extensions: usize,
+    /// Files rewritten (or planned for rewrite under `--dry-run`) during `--write`.
+    pub updated: Vec<String>,
+    /// Advisory unknown-key warnings while pack coverage is incomplete.
+    pub warnings: Vec<String>,
 }
 
 /// Validated VSIX URL produced during lockfile refresh: strict [`MarketplaceVsixUrl`] in
@@ -402,7 +642,7 @@ fn refresh_tier1_universal(
     )?;
     let sha256 = Sha256Hex::try_new(sha_raw)?;
     if ctx.emit_stdout {
-        println!("pinned {ext_id}@{version} ({sha256})");
+        write_stdout_line(&format!("pinned {ext_id}@{version} ({sha256})"))?;
     }
     match validated_url {
         RefreshVsixUrl::Marketplace(vsix_url) => Ok(RefreshedLockEntry::Domain(LockEntry::Tier1(
@@ -484,7 +724,7 @@ fn refresh_tier1_platform(
         return Ok(None);
     };
     if ctx.emit_stdout {
-        println!("pinned native {ext_id}@{version}");
+        write_stdout_line(&format!("pinned native {ext_id}@{version}"))?;
     }
 
     let all_marketplace = matched_targets
@@ -622,7 +862,7 @@ fn refresh_lockfile_with_request(req: &RefreshLockfileRequest<'_>) -> VspResult<
                     .find_map(|v| SemverVersion::parse(&v.version).ok())
                 {
                     if ctx.emit_stdout {
-                        println!("locked Tier 2 {ext_id}@{parsed_ver}");
+                        write_stdout_line(&format!("locked Tier 2 {ext_id}@{parsed_ver}"))?;
                     }
                     refreshed_t2.push(ext_id.clone());
                     LockEntry::Tier2(Tier2Lock::Verified {
@@ -705,17 +945,17 @@ fn refresh_lockfile_with_request(req: &RefreshLockfileRequest<'_>) -> VspResult<
             strict_release_gate: None,
             verified: None,
         };
-        print!("{}", to_canonical_json_string(&payload)?);
+        write_stdout(&to_canonical_json_string(&payload)?)?;
     } else if !req.quiet {
         let verb = if req.dry_run { "Would write" } else { "Wrote" };
-        println!(
+        write_stdout_line(&format!(
             "{verb} {} ({} Tier 1 universal, {} Tier 1 platform-specific, {} Tier 2 refreshed; {} platform-specific unchanged)",
             req.lock_path.display(),
             refreshed_t1_universal.len(),
             refreshed_t1_native.len(),
             refreshed_t2.len(),
             skipped_native.len()
-        );
+        ))?;
     }
     Ok(ExitCode::Ok)
 }
@@ -840,7 +1080,12 @@ pub fn run_dev_pins_with_action(
                 pin.sha256 = Some(sha);
                 pin.verified_at = Some(now);
                 if !quiet && !json {
-                    println!("pinned {}@{} ({})", ext_id, pin.version, pin.sha256_str());
+                    write_stdout_line(&format!(
+                        "pinned {}@{} ({})",
+                        ext_id,
+                        pin.version,
+                        pin.sha256_str()
+                    ))?;
                 }
                 pins.insert(ext_id.clone(), pin);
             }
@@ -883,10 +1128,10 @@ pub fn run_dev_pins_with_action(
                     strict_release_gate: None,
                     verified: None,
                 };
-                print!("{}", to_canonical_json_string(&payload)?);
+                write_stdout(&to_canonical_json_string(&payload)?)?;
             } else if !quiet {
                 let verb = if dry_run { "Would write" } else { "Wrote" };
-                println!("{verb} {}", pins_path.display());
+                write_stdout_line(&format!("{verb} {}", pins_path.display()))?;
             }
             Ok(ExitCode::Ok)
         }
@@ -946,13 +1191,13 @@ pub fn run_dev_pins_with_action(
                             strict_release_gate: None,
                             verified: None,
                         };
-                        print!("{}", to_canonical_json_string(&payload)?);
+                        write_stdout(&to_canonical_json_string(&payload)?)?;
                     } else if passed {
                         if !quiet {
-                            println!(
+                            write_stdout_line(&format!(
                                 "{source_label}: {} valid pinned extension(s)",
                                 manifest.pins.len()
-                            );
+                            ))?;
                         }
                     } else {
                         for e in &errors {
@@ -1047,13 +1292,13 @@ fn check_v2_lockfile(
             strict_release_gate: Some(strict_release_gate),
             verified: Some(verified_count),
         };
-        print!("{}", to_canonical_json_string(&payload)?);
+        write_stdout(&to_canonical_json_string(&payload)?)?;
     } else if passed {
         if !quiet {
-            println!(
+            write_stdout_line(&format!(
                 "vsp.lock.json: {} valid lock entry(ies) ({verified_count} verified, {pending_t1} pending Tier 1, {pending_t2} pending Tier 2)",
                 lockfile.extensions.len()
-            );
+            ))?;
         }
     } else {
         for e in &errors {
@@ -1324,16 +1569,16 @@ pub fn run_dev_compat(
     };
 
     if json {
-        print!("{}", to_canonical_json_string(&report)?);
+        write_stdout(&to_canonical_json_string(&report)?)?;
     } else if !quiet {
-        println!(
+        write_stdout_line(&format!(
             "VS Code version: {} | total={} compatible={} incompatible={} not_found={}",
             report.vscode_version,
             report.summary.total,
             report.summary.compatible,
             report.summary.incompatible,
             report.summary.not_found
-        );
+        ))?;
         for item in &report.extensions {
             if item.status != CompatStatus::Compatible {
                 eprintln!(
@@ -1754,18 +1999,18 @@ pub fn run_dev_docs_with_action(
             mode: mode_label.to_string(),
             updated,
         };
-        print!("{}", to_canonical_json_string(&payload)?);
+        write_stdout(&to_canonical_json_string(&payload)?)?;
     } else if !quiet {
         if write_mode {
             if updated.is_empty() {
-                println!("ok: all docs already in sync");
+                write_stdout_line("ok: all docs already in sync")?;
             } else if dry_run {
-                println!("would update: {}", updated.join(", "));
+                write_stdout_line(&format!("would update: {}", updated.join(", ")))?;
             } else {
-                println!("updated: {}", updated.join(", "));
+                write_stdout_line(&format!("updated: {}", updated.join(", ")))?;
             }
         } else if in_sync {
-            println!("ok: RUST-DOCS-POLICY and README.md matrix blocks are in sync");
+            write_stdout_line("ok: RUST-DOCS-POLICY and README.md matrix blocks are in sync")?;
         } else {
             for d in &drifts {
                 eprintln!("drift: {d}");
@@ -1777,6 +2022,2259 @@ pub fn run_dev_docs_with_action(
         Ok(ExitCode::Ok)
     } else {
         Ok(ExitCode::Operational)
+    }
+}
+
+fn write_stderr_line_checked(text: &str) -> VspResult<()> {
+    match io::stderr().write_all(text.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(VspError::Operational(format!(
+            "failed to write to stderr: {err}"
+        ))),
+    }
+}
+
+fn validate_golden_target_path(repo_root: &Path, rel_path: &str) -> VspResult<()> {
+    let mut current = repo_root.to_path_buf();
+    for part in rel_path.split('/').filter(|p| !p.is_empty()) {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(VspError::SafetyRefusal(format!(
+                        "vsp dev golden: refusing to traverse or write through symlink: {}",
+                        current.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(VspError::Operational(format!(
+                    "vsp dev golden: failed to inspect {}: {err}",
+                    current.display()
+                )));
+            }
+        }
+    }
+
+    let path = repo_root.join(rel_path);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(VspError::SafetyRefusal(format!(
+                    "vsp dev golden: refusing to write through symlink: {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                return Err(VspError::Operational(format!(
+                    "vsp dev golden: target path is a directory, not a regular file: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(VspError::Operational(format!(
+            "vsp dev golden: failed to inspect {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn format_digest_pair(pair: &GoldenDigestPair) -> String {
+    format!(
+        "{} -> {}",
+        pair.expected.as_deref().unwrap_or("<missing>"),
+        pair.actual.as_deref().unwrap_or("<removed>")
+    )
+}
+
+fn format_golden_preset_diff(diff: &GoldenPresetDiff, prefix: &str) -> String {
+    let mut out = String::new();
+    if diff.affected_aliases.is_empty() {
+        let _ = writeln!(out, "{prefix}: preset '{}'", diff.preset);
+    } else {
+        let _ = writeln!(
+            out,
+            "{prefix}: preset '{}' (aliases: {})",
+            diff.preset,
+            diff.affected_aliases.join(", ")
+        );
+    }
+    if let Some(ref pair) = diff.settings_digest {
+        let _ = writeln!(out, "  merged_settings: {}", format_digest_pair(pair));
+    }
+    if let Some(ref pair) = diff.extensions_digest {
+        let _ = writeln!(out, "  profile_extensions: {}", format_digest_pair(pair));
+    }
+    if let Some(ref pair) = diff.bundle_digest {
+        let _ = writeln!(out, "  canonical_bundle: {}", format_digest_pair(pair));
+    }
+
+    if !diff.baseline_verified {
+        let _ = writeln!(
+            out,
+            "  key diff unavailable (no verified baseline snapshot matching expected digest)"
+        );
+        return out;
+    }
+
+    if !diff.setting_diffs.is_empty() {
+        let _ = writeln!(out, "  settings:");
+        for s in &diff.setting_diffs {
+            match s.kind {
+                GoldenChangeKind::Added => {
+                    let after = s
+                        .after
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), ToString::to_string);
+                    let _ = writeln!(out, "    + {}: {after}", s.key);
+                }
+                GoldenChangeKind::Removed => {
+                    let before = s
+                        .before
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), ToString::to_string);
+                    let _ = writeln!(out, "    - {}: {before}", s.key);
+                }
+                GoldenChangeKind::Changed => {
+                    let before = s
+                        .before
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), ToString::to_string);
+                    let after = s
+                        .after
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), ToString::to_string);
+                    let _ = writeln!(out, "    ~ {}: {before} -> {after}", s.key);
+                }
+            }
+        }
+    }
+
+    if !diff.extensions_added.is_empty()
+        || !diff.extensions_removed.is_empty()
+        || diff.extensions_reordered
+    {
+        let _ = writeln!(out, "  extensions:");
+        for ext in &diff.extensions_added {
+            let _ = writeln!(out, "    + {ext}");
+        }
+        for ext in &diff.extensions_removed {
+            let _ = writeln!(out, "    - {ext}");
+        }
+        if diff.extensions_reordered {
+            let _ = writeln!(out, "    ~ extension order changed");
+        }
+    }
+
+    out
+}
+
+/// Checks (`--check`) or atomically regenerates (`--write`) `v2_1_golden_sha256.json` and
+/// its companion resolved baseline snapshot `v2_1_golden_baseline.json`.
+///
+/// # Errors
+///
+/// Returns [`VspError::UsageOrConfig`] (exit `4`) if both `check` and `write` are `true`,
+/// [`VspError::SafetyRefusal`] (exit `5`) if a fixture path is a symlink during `--write`,
+/// or [`VspError::Operational`] (exit `1`) on missing/malformed fixtures or filesystem errors.
+pub fn run_dev_golden(
+    catalog: &WorkspaceCatalog,
+    check: bool,
+    write: bool,
+    json: bool,
+    quiet: bool,
+) -> VspResult<ExitCode> {
+    run_dev_golden_with_options(
+        catalog,
+        DevGoldenOptions {
+            check,
+            write,
+            dry_run: false,
+            json,
+            quiet,
+        },
+    )
+}
+
+/// Checks or regenerates golden SHA-256 fixtures with explicit [`DevGoldenOptions`].
+///
+/// When `opts.dry_run` is `true` with `opts.write`, performs ZERO file writes while reporting
+/// every moved digest, per-preset key diff, and planned file update.
+///
+/// # Errors
+///
+/// Same as [`run_dev_golden`].
+pub fn run_dev_golden_with_options(
+    catalog: &WorkspaceCatalog,
+    opts: DevGoldenOptions,
+) -> VspResult<ExitCode> {
+    let action = opts.action()?;
+    run_dev_golden_with_action(catalog, action, opts.json, opts.quiet)
+}
+
+/// Executes a pre-validated [`GoldenAction`] against the repository golden fixtures.
+///
+/// Preserves the 15 canonical preset + 22 legacy alias parity contract, verifies prior
+/// resolved baseline bytes by SHA-256 before reporting key-level diffs, and writes updated
+/// fixtures atomically via [`write_file_atomic`].
+///
+/// # Errors
+///
+/// Returns [`VspError::SafetyRefusal`] (exit `5`) if a fixture target is a symlink during
+/// `--write`, or [`VspError::Operational`] (exit `1`) on missing/malformed golden fixtures,
+/// compilation failures, or filesystem errors.
+pub fn run_dev_golden_with_action(
+    catalog: &WorkspaceCatalog,
+    action: GoldenAction,
+    json: bool,
+    quiet: bool,
+) -> VspResult<ExitCode> {
+    let (write_mode, dry_run) = match action {
+        GoldenAction::Check => (false, false),
+        GoldenAction::Write { dry_run } => (true, dry_run),
+    };
+    let should_write = write_mode && !dry_run;
+
+    let repo_root = if catalog_is_embedded(catalog) {
+        crate::schema_loader::resolve_repo_dir(None)?
+    } else {
+        catalog.root.clone()
+    };
+
+    let fixture_path = repo_root.join(GOLDEN_FIXTURE_REL_PATH);
+    let baseline_path = repo_root.join(GOLDEN_BASELINE_REL_PATH);
+
+    // 1. Read existing golden SHA-256 oracle fixture.
+    let existing_fixture_raw = match fs::read_to_string(&fixture_path) {
+        Ok(raw) => Some(raw),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !write_mode {
+                return Err(VspError::Operational(format!(
+                    "vsp dev golden: required golden fixture {GOLDEN_FIXTURE_REL_PATH} is missing in {}",
+                    repo_root.display()
+                )));
+            }
+            None
+        }
+        Err(err) => {
+            return Err(VspError::Operational(format!(
+                "vsp dev golden: failed to read {}: {err}",
+                fixture_path.display()
+            )));
+        }
+    };
+
+    let existing_oracle: Option<GoldenOracleFixture> = match &existing_fixture_raw {
+        Some(raw) => {
+            let parsed: GoldenOracleFixture = serde_json::from_str(raw).map_err(|err| {
+                VspError::Operational(format!(
+                    "vsp dev golden: failed to parse {}: {err}",
+                    fixture_path.display()
+                ))
+            })?;
+            if parsed.version != 1 {
+                return Err(VspError::Operational(format!(
+                    "vsp dev golden: unsupported fixture schema version {} in {} (expected 1)",
+                    parsed.version,
+                    fixture_path.display()
+                )));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    // 2. Read companion trusted resolved baseline snapshot, if present.
+    let (existing_baseline_raw, existing_baseline, baseline_parse_error) =
+        match fs::read_to_string(&baseline_path) {
+            Ok(raw) => match serde_json::from_str::<GoldenBaselineSnapshot>(&raw) {
+                Ok(parsed) if parsed.version == 1 => (Some(raw), Some(parsed), None),
+                Ok(parsed) => (
+                    Some(raw),
+                    None,
+                    Some(format!(
+                        "unsupported baseline schema version {} (expected 1)",
+                        parsed.version
+                    )),
+                ),
+                Err(err) => (Some(raw), None, Some(err.to_string())),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (None, None, None),
+            Err(err) => {
+                return Err(VspError::Operational(format!(
+                    "vsp dev golden: failed to read {}: {err}",
+                    baseline_path.display()
+                )));
+            }
+        };
+
+    // 3. Compile fresh golden snapshot (preserving existing version/source_commit/note metadata).
+    let compiled = compile_golden_snapshot(catalog, existing_oracle.as_ref())?;
+    let expected_fixture_json = to_canonical_json_string(&compiled.fixture)?;
+    let expected_baseline_json = to_canonical_json_string(&compiled.baseline)?;
+
+    // 4. Compare compiled snapshot against existing oracle & verified prior resolved bytes.
+    let mut diff_report = if let Some(ref expected) = existing_oracle {
+        let initial = compare_golden_oracle(expected, &compiled, existing_baseline.as_ref(), None)?;
+        let needs_embedded_fallback = existing_baseline_raw.is_none()
+            && initial.preset_diffs.iter().any(|d| !d.baseline_verified);
+        if needs_embedded_fallback {
+            let embedded_baseline = crate::schema_loader::load_embedded()
+                .ok()
+                .and_then(|emb| compile_golden_snapshot(&emb, None).ok())
+                .map(|c| c.baseline);
+            compare_golden_oracle(
+                expected,
+                &compiled,
+                existing_baseline.as_ref(),
+                embedded_baseline.as_ref(),
+            )?
+        } else {
+            initial
+        }
+    } else {
+        GoldenDiffReport {
+            drifts: vec![format!("{GOLDEN_FIXTURE_REL_PATH} missing")],
+            ..GoldenDiffReport::default()
+        }
+    };
+
+    if let Some(parse_err) = baseline_parse_error {
+        diff_report.drifts.push(format!(
+            "{GOLDEN_BASELINE_REL_PATH} is invalid JSON: {parse_err}"
+        ));
+    }
+
+    // Catch non-canonical formatting/key-ordering drift when all semantic digests match.
+    if diff_report.is_clean() {
+        if let Some(ref raw) = existing_fixture_raw {
+            if raw != &expected_fixture_json {
+                diff_report.drifts.push(format!(
+                    "{GOLDEN_FIXTURE_REL_PATH} formatting or key order is non-canonical"
+                ));
+            }
+        }
+        if let Some(ref raw) = existing_baseline_raw {
+            if raw != &expected_baseline_json {
+                diff_report.drifts.push(format!(
+                    "{GOLDEN_BASELINE_REL_PATH} is out of sync with {GOLDEN_FIXTURE_REL_PATH}"
+                ));
+            }
+        }
+    }
+
+    // 5. Perform atomic writes when `--write` is active (and not `--dry-run`).
+    let mut updated = Vec::new();
+    if write_mode {
+        if existing_fixture_raw.as_deref() != Some(expected_fixture_json.as_str()) {
+            updated.push(GOLDEN_FIXTURE_REL_PATH.to_string());
+        }
+        if existing_baseline_raw.as_deref() != Some(expected_baseline_json.as_str()) {
+            updated.push(GOLDEN_BASELINE_REL_PATH.to_string());
+        }
+
+        if should_write {
+            // Validate both target paths (and their parent components under `repo_root`)
+            // before mutating either file so a symlink or directory collision leaves both
+            // files untouched.
+            validate_golden_target_path(&repo_root, GOLDEN_FIXTURE_REL_PATH)?;
+            validate_golden_target_path(&repo_root, GOLDEN_BASELINE_REL_PATH)?;
+
+            // Stage and atomically rename the companion baseline first, then the primary
+            // SHA-256 fixture; an interrupted write leaves `v2_1_golden_sha256.json` intact.
+            write_file_atomic(
+                &baseline_path,
+                expected_baseline_json.as_bytes(),
+                0o644,
+                true,
+            )?;
+            write_file_atomic(&fixture_path, expected_fixture_json.as_bytes(), 0o644, true)?;
+        }
+    }
+
+    let mode_label = match action {
+        GoldenAction::Check => "check",
+        GoldenAction::Write { dry_run: false } => "write",
+        GoldenAction::Write { dry_run: true } => "dry_run",
+    };
+    let in_sync = match action {
+        GoldenAction::Check => diff_report.is_clean(),
+        GoldenAction::Write { dry_run: false } => true,
+        GoldenAction::Write { dry_run: true } => diff_report.is_clean() && updated.is_empty(),
+    };
+
+    if json {
+        let payload = DevGoldenReportDto {
+            aggregate_diffs: diff_report.aggregate_diffs,
+            baseline_path: GOLDEN_BASELINE_REL_PATH.to_string(),
+            drifts: diff_report.drifts,
+            dry_run,
+            fixture_path: GOLDEN_FIXTURE_REL_PATH.to_string(),
+            in_sync,
+            mode: mode_label.to_string(),
+            preset_diffs: diff_report.preset_diffs,
+            updated,
+        };
+        write_stdout(&to_canonical_json_string(&payload)?)?;
+    } else if !quiet {
+        if write_mode {
+            let mut out = String::new();
+            let prefix = if dry_run {
+                "would re-baseline"
+            } else {
+                "re-baselined"
+            };
+            for p_diff in &diff_report.preset_diffs {
+                out.push_str(&format_golden_preset_diff(p_diff, prefix));
+            }
+            for agg in &diff_report.aggregate_diffs {
+                let _ = writeln!(
+                    out,
+                    "{prefix}: aggregate {}: {} -> {}",
+                    agg.name, agg.expected, agg.actual
+                );
+            }
+            for drift in &diff_report.drifts {
+                let _ = writeln!(out, "{prefix}: {drift}");
+            }
+            if updated.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "ok: golden fixture already in sync ({} canonical presets, {} legacy aliases, {} dist digests)",
+                    compiled.fixture.counts.canonical_bundles,
+                    compiled.fixture.counts.legacy_aliases,
+                    compiled.fixture.counts.dist_sha256sums
+                );
+            } else if dry_run {
+                let _ = writeln!(out, "would update: {}", updated.join(", "));
+            } else {
+                let _ = writeln!(out, "updated: {}", updated.join(", "));
+            }
+            write_stdout(&out)?;
+        } else if in_sync {
+            write_stdout(&format!(
+                "ok: golden fixture is in sync ({} canonical presets, {} legacy aliases, {} dist digests)\n",
+                compiled.fixture.counts.canonical_bundles,
+                compiled.fixture.counts.legacy_aliases,
+                compiled.fixture.counts.dist_sha256sums
+            ))?;
+        } else {
+            let mut err_out = String::new();
+            for p_diff in &diff_report.preset_diffs {
+                err_out.push_str(&format_golden_preset_diff(p_diff, "drift"));
+            }
+            for agg in &diff_report.aggregate_diffs {
+                let _ = writeln!(
+                    err_out,
+                    "drift: aggregate {}: {} -> {}",
+                    agg.name, agg.expected, agg.actual
+                );
+            }
+            for drift in &diff_report.drifts {
+                let _ = writeln!(err_out, "drift: {drift}");
+            }
+            let _ = writeln!(
+                err_out,
+                "run `vsp --catalog . dev golden --write` to re-baseline after reviewing the diff above"
+            );
+            write_stderr_line_checked(&err_out)?;
+        }
+    }
+
+    if write_mode || in_sync {
+        Ok(ExitCode::Ok)
+    } else {
+        Ok(ExitCode::Operational)
+    }
+}
+
+const ASSET_TYPE_CODE_MANIFEST: &str = "Microsoft.VisualStudio.Code.Manifest";
+const MAX_EXTENSION_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Checks (`--check`) or atomically builds (`--write`) `catalog/settings-inventory.json`.
+///
+/// # Errors
+///
+/// Returns [`VspError::UsageOrConfig`] (exit `4`) on conflicting flags,
+/// [`VspError::SafetyRefusal`] (exit `5`) on symlink targets during `--write`, or
+/// [`VspError::Operational`] (exit `1`) on missing VS Code app bundle, malformed/tampered
+/// inventory, or filesystem errors.
+pub fn run_dev_inventory(
+    catalog: &WorkspaceCatalog,
+    check: bool,
+    write: bool,
+    json: bool,
+    quiet: bool,
+) -> VspResult<ExitCode> {
+    run_dev_inventory_with_options(
+        catalog,
+        DevInventoryOptions {
+            check,
+            write,
+            dry_run: false,
+            json,
+            quiet,
+            ..DevInventoryOptions::default()
+        },
+    )
+}
+
+/// Checks or regenerates `catalog/settings-inventory.json` with explicit [`DevInventoryOptions`].
+///
+/// # Errors
+///
+/// Same as [`run_dev_inventory`].
+pub fn run_dev_inventory_with_options(
+    catalog: &WorkspaceCatalog,
+    opts: DevInventoryOptions,
+) -> VspResult<ExitCode> {
+    let action = opts.action()?;
+    run_dev_inventory_with_action(catalog, &action, opts.json, opts.quiet)
+}
+
+/// Executes a pre-validated [`InventoryAction`] against `catalog/settings-inventory.json`.
+///
+/// `--check` runs strictly offline across both embedded and `--catalog` catalogs, validating
+/// `contentSha256` integrity, policy baseline parity, lockfile version currency, and pack key
+/// declarations. `--write` captures baseline settings from the installed VS Code app bundle
+/// plus locked extension manifests and writes `catalog/settings-inventory.json` atomically.
+///
+/// # Errors
+///
+/// Returns [`VspError::SafetyRefusal`] (exit `5`) on symlink targets during `--write`,
+/// [`VspError::IncompleteObservation`] (exit `7`) if `--fetch-manifests` fails to reach
+/// Marketplace, or [`VspError::Operational`] (exit `1`) on missing/malformed inputs.
+pub fn run_dev_inventory_with_action(
+    catalog: &WorkspaceCatalog,
+    action: &InventoryAction,
+    json: bool,
+    quiet: bool,
+) -> VspResult<ExitCode> {
+    match action {
+        InventoryAction::Check => {
+            let inventory = if let Some(inv) = &catalog.settings_inventory {
+                inv.clone()
+            } else {
+                let repo_root = if catalog_is_embedded(catalog) {
+                    crate::schema_loader::resolve_repo_dir(None)?
+                } else {
+                    catalog.root.clone()
+                };
+                let inv_path = repo_root.join(SETTINGS_INVENTORY_REL_PATH);
+                let bytes = fs::read(&inv_path).map_err(|err| {
+                    VspError::Operational(format!(
+                        "vsp dev inventory: required {SETTINGS_INVENTORY_REL_PATH} missing or unreadable at {}: {err}",
+                        inv_path.display()
+                    ))
+                })?;
+                parse_settings_inventory_bytes(&bytes, SETTINGS_INVENTORY_REL_PATH)?
+            };
+
+            let audit = audit_settings_inventory(catalog, &inventory);
+            let drifts: Vec<String> = audit
+                .violations
+                .iter()
+                .map(|v| format!("{}: {}", v.source, v.message))
+                .collect();
+            let warnings: Vec<String> = audit
+                .warnings
+                .iter()
+                .map(|w| format!("{}: {}", w.source, w.message))
+                .collect();
+            let in_sync = drifts.is_empty();
+
+            if json {
+                let payload = DevInventoryReportDto {
+                    baseline_version: inventory.baseline_version.as_str().to_string(),
+                    content_sha256: inventory.content_sha256.as_str().to_string(),
+                    core_settings_count: inventory.core_settings.len(),
+                    covered_extensions: inventory.extensions.len(),
+                    covered_pack_extensions: audit.covered_pack_extensions,
+                    default_keybindings_count: inventory.default_keybindings.len(),
+                    drifts,
+                    dry_run: false,
+                    in_sync,
+                    inventory_path: SETTINGS_INVENTORY_REL_PATH.to_string(),
+                    mode: "check".to_string(),
+                    pack_coverage_complete: audit.pack_coverage_complete,
+                    total_pack_extensions: audit.total_pack_extensions,
+                    uncovered_extensions: inventory.uncovered_extensions.len(),
+                    updated: Vec::new(),
+                    warnings,
+                };
+                write_stdout(&to_canonical_json_string(&payload)?)?;
+            } else if !quiet {
+                for w in &warnings {
+                    write_stderr_line_checked(&format!("warning: {w}\n"))?;
+                }
+                if in_sync {
+                    write_stdout_line(&format!(
+                        "ok: settings inventory is valid (baseline {}, {} core keys, {}/{} pack extensions covered, {} uncovered total, {} default keybindings)",
+                        inventory.baseline_version,
+                        inventory.core_settings.len(),
+                        audit.covered_pack_extensions,
+                        audit.total_pack_extensions,
+                        inventory.uncovered_extensions.len(),
+                        inventory.default_keybindings.len()
+                    ))?;
+                } else {
+                    for d in &drifts {
+                        write_stderr_line_checked(&format!("drift: {d}\n"))?;
+                    }
+                }
+            }
+
+            if in_sync {
+                Ok(ExitCode::Ok)
+            } else {
+                Ok(ExitCode::Operational)
+            }
+        }
+        InventoryAction::Write {
+            dry_run,
+            vscode_app,
+            extensions_dir,
+            vsix_cache,
+            fetch_manifests,
+        } => {
+            let repo_root = if catalog_is_embedded(catalog) {
+                crate::schema_loader::resolve_repo_dir(None)?
+            } else {
+                catalog.root.clone()
+            };
+            let inv_path = repo_root.join(SETTINGS_INVENTORY_REL_PATH);
+            let existing_raw = fs::read_to_string(&inv_path).ok();
+
+            let inventory = build_settings_inventory(
+                catalog,
+                vscode_app.as_deref(),
+                extensions_dir.as_deref(),
+                vsix_cache.as_deref(),
+                *fetch_manifests,
+            )?;
+            let rendered = to_canonical_json_string(&inventory)?;
+            let changed = existing_raw.as_deref() != Some(rendered.as_str());
+            let updated = if changed {
+                vec![SETTINGS_INVENTORY_REL_PATH.to_string()]
+            } else {
+                Vec::new()
+            };
+
+            if !dry_run {
+                validate_golden_target_path(&repo_root, SETTINGS_INVENTORY_REL_PATH)?;
+                write_file_atomic(&inv_path, rendered.as_bytes(), 0o644, true)?;
+            }
+
+            let audit = audit_settings_inventory(catalog, &inventory);
+            let drifts: Vec<String> = audit
+                .violations
+                .iter()
+                .map(|v| format!("{}: {}", v.source, v.message))
+                .collect();
+            let warnings: Vec<String> = audit
+                .warnings
+                .iter()
+                .map(|w| format!("{}: {}", w.source, w.message))
+                .collect();
+            let in_sync = drifts.is_empty() && (!dry_run || updated.is_empty());
+
+            if json {
+                let payload = DevInventoryReportDto {
+                    baseline_version: inventory.baseline_version.as_str().to_string(),
+                    content_sha256: inventory.content_sha256.as_str().to_string(),
+                    core_settings_count: inventory.core_settings.len(),
+                    covered_extensions: inventory.extensions.len(),
+                    covered_pack_extensions: audit.covered_pack_extensions,
+                    default_keybindings_count: inventory.default_keybindings.len(),
+                    drifts,
+                    dry_run: *dry_run,
+                    in_sync,
+                    inventory_path: SETTINGS_INVENTORY_REL_PATH.to_string(),
+                    mode: if *dry_run { "dry_run" } else { "write" }.to_string(),
+                    pack_coverage_complete: audit.pack_coverage_complete,
+                    total_pack_extensions: audit.total_pack_extensions,
+                    uncovered_extensions: inventory.uncovered_extensions.len(),
+                    updated,
+                    warnings,
+                };
+                write_stdout(&to_canonical_json_string(&payload)?)?;
+            } else if !quiet {
+                for w in &warnings {
+                    write_stderr_line_checked(&format!("warning: {w}\n"))?;
+                }
+                for d in &drifts {
+                    write_stderr_line_checked(&format!("drift: {d}\n"))?;
+                }
+                let verb = if *dry_run { "would write" } else { "wrote" };
+                write_stdout_line(&format!(
+                    "{verb} {SETTINGS_INVENTORY_REL_PATH} (baseline {}, {} core keys, {} covered / {} uncovered extensions, {}/{} pack extensions covered, {} default keybindings, sha256={})",
+                    inventory.baseline_version,
+                    inventory.core_settings.len(),
+                    inventory.extensions.len(),
+                    inventory.uncovered_extensions.len(),
+                    audit.covered_pack_extensions,
+                    audit.total_pack_extensions,
+                    inventory.default_keybindings.len(),
+                    inventory.content_sha256
+                ))?;
+            }
+
+            if audit.violations.is_empty() {
+                Ok(ExitCode::Ok)
+            } else {
+                Ok(ExitCode::Operational)
+            }
+        }
+    }
+}
+
+/// Builds a fresh, self-sealed [`SettingsInventoryManifest`] from a VS Code app bundle
+/// (`package.json`, `product.json`, `extensions/*/package.json`, and
+/// `out/vs/workbench/workbench.desktop.main.js`) and locked extension manifests.
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] if the VS Code app bundle cannot be located or parsed,
+/// or [`VspError::IncompleteObservation`] if `fetch_manifests` is `true` and Marketplace
+/// queries fail.
+pub fn build_settings_inventory(
+    catalog: &WorkspaceCatalog,
+    vscode_app_override: Option<&Path>,
+    extensions_dir_override: Option<&Path>,
+    vsix_cache_override: Option<&Path>,
+    fetch_manifests: bool,
+) -> VspResult<SettingsInventoryManifest> {
+    let app_dir = resolve_vscode_app_dir(vscode_app_override)?;
+    let app_inv = extract_vscode_app_inventory(&app_dir)?;
+
+    let cache_dir = resolve_vsix_cache_dir(vsix_cache_override);
+    let local_ext_dir = extensions_dir_override
+        .map(Path::to_path_buf)
+        .or_else(default_vscode_extensions_dir);
+    let local_manifests = local_ext_dir
+        .as_deref()
+        .map(scan_local_extension_manifests)
+        .unwrap_or_default();
+
+    let mut extensions = BTreeMap::new();
+    let mut uncovered_extensions = BTreeMap::new();
+    let mut used_marketplace = false;
+
+    let settings = RuntimeSettings::from_env();
+    let mp_agent = fetch_manifests.then(build_marketplace_http_agent);
+    let vsix_agent = fetch_manifests.then(|| {
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .https_only(!settings.allow_test_pin_urls)
+            .timeout_connect(Some(std::time::Duration::from_secs(10)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(15)))
+            .timeout_recv_body(Some(std::time::Duration::from_secs(15)))
+            .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .build()
+            .into()
+    });
+    let api_url = settings.effective_marketplace_api_url();
+    let host_platform = current_lock_platform();
+
+    if let Some(lockfile) = &catalog.lockfile {
+        for (ext_id, entry) in &lockfile.extensions {
+            let tier = entry.tier();
+            let locked_ver = entry.version().map(|v| v.as_str().to_string());
+
+            // 1. Check local SHA-256-verified VSIX cache for Tier 1 pins.
+            let mut resolved: Option<(String, Vec<u8>)> = None;
+            if let LockEntry::Tier1(t1) = entry {
+                if let Some((sha, _url)) = tier1_target_for_host(t1, host_platform) {
+                    let cached = cache_dir.join(format!("{ext_id}-{sha}.vsix"));
+                    if cached.is_file() {
+                        if let Ok(bytes) = extract_verified_vsix_package_json(&cached, &sha) {
+                            resolved = Some(("vsix-cache".to_string(), bytes));
+                        }
+                    }
+                }
+            }
+
+            // 2. Check local installed extension manifests matching exact locked version
+            //    (or any installed version for Tier 3 unlocked extensions).
+            if resolved.is_none() {
+                if let Some(candidates) = local_manifests.get(ext_id) {
+                    if let Some(ref req_ver) = locked_ver {
+                        if let Some((_, bytes)) = candidates.iter().find(|(v, _)| v == req_ver) {
+                            resolved = Some(("installed-extension".to_string(), bytes.clone()));
+                        }
+                    } else if let Some((_, bytes)) = candidates.first() {
+                        resolved = Some(("installed-extension".to_string(), bytes.clone()));
+                    }
+                }
+            }
+
+            // 3. Optional Marketplace manifest fetch for missing Tier 1/2 locked versions.
+            //    Fetches only the small `Microsoft.VisualStudio.Code.Manifest` (`package.json`)
+            //    asset rather than multi-hundred-MB VSIX archives.
+            if resolved.is_none() && fetch_manifests {
+                if let (Some(ref mp), Some(ref va), Some(ref req_ver)) =
+                    (&mp_agent, &vsix_agent, &locked_ver)
+                {
+                    if matches!(entry, LockEntry::Tier1(_) | LockEntry::Tier2(_)) {
+                        if let Some(bytes) = fetch_marketplace_extension_manifest(
+                            mp,
+                            va,
+                            api_url,
+                            ext_id,
+                            req_ver,
+                            settings.allow_test_pin_urls,
+                        )? {
+                            resolved = Some(("marketplace-manifest".to_string(), bytes));
+                            used_marketplace = true;
+                        }
+                    }
+                }
+            }
+
+            if let Some((source_label, raw_bytes)) = resolved {
+                match parse_extension_manifest_record(ext_id, tier, &source_label, &raw_bytes) {
+                    Ok(rec) => {
+                        if let Some(ref req_ver) = locked_ver {
+                            if rec.version != *req_ver {
+                                let reason = format!(
+                                    "manifest_version_mismatch (found {}, locked {req_ver})",
+                                    rec.version
+                                );
+                                uncovered_extensions.insert(
+                                    ext_id.clone(),
+                                    UncoveredExtensionRecord {
+                                        locked_version: locked_ver,
+                                        reason,
+                                        tier,
+                                    },
+                                );
+                                continue;
+                            }
+                        }
+                        extensions.insert(ext_id.clone(), rec);
+                    }
+                    Err(err) => {
+                        uncovered_extensions.insert(
+                            ext_id.clone(),
+                            UncoveredExtensionRecord {
+                                locked_version: locked_ver,
+                                reason: format!("manifest_parse_error: {err}"),
+                                tier,
+                            },
+                        );
+                    }
+                }
+            } else {
+                let reason = if tier == 3 {
+                    "unlocked_tier3_not_cached".to_string()
+                } else {
+                    "no_local_manifest_for_locked_version".to_string()
+                };
+                uncovered_extensions.insert(
+                    ext_id.clone(),
+                    UncoveredExtensionRecord {
+                        locked_version: locked_ver,
+                        reason,
+                        tier,
+                    },
+                );
+            }
+        }
+    }
+
+    let source = if used_marketplace {
+        "vscode-app-bundle+locked-manifests+marketplace-manifest".to_string()
+    } else {
+        "vscode-app-bundle+locked-manifests".to_string()
+    };
+
+    let placeholder_sha = Sha256Hex::try_new("0".repeat(64))?;
+    let mut manifest = SettingsInventoryManifest {
+        version: SETTINGS_INVENTORY_SCHEMA_VERSION,
+        baseline_version: app_inv.version,
+        baseline_commit: app_inv.commit,
+        platform: host_platform.to_string(),
+        source,
+        content_sha256: placeholder_sha,
+        builtin_languages: app_inv.builtin_languages,
+        default_keybindings: app_inv.default_keybindings,
+        core_settings: app_inv.core_settings,
+        extensions,
+        uncovered_extensions,
+    };
+    manifest.seal_content_sha256()?;
+    Ok(manifest)
+}
+
+fn tier1_target_for_host(t1: &Tier1Lock, host_platform: &str) -> Option<(String, String)> {
+    match t1 {
+        Tier1Lock::VerifiedUniversal { digest, .. } => Some((
+            digest.sha256.as_str().to_string(),
+            digest.vsix_url.as_str().to_string(),
+        )),
+        Tier1Lock::VerifiedPlatform { targets, .. } => targets
+            .iter()
+            .find(|(p, _)| p.as_str() == host_platform)
+            .or_else(|| targets.iter().next())
+            .map(|(_, d)| {
+                (
+                    d.sha256.as_str().to_string(),
+                    d.vsix_url.as_str().to_string(),
+                )
+            }),
+        Tier1Lock::PendingRefresh { .. } => None,
+    }
+}
+
+fn default_vscode_extensions_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let dir = home.join(".vscode/extensions");
+    dir.is_dir().then_some(dir)
+}
+
+fn resolve_vscode_app_dir(override_dir: Option<&Path>) -> VspResult<PathBuf> {
+    if let Some(dir) = override_dir {
+        if dir.join("package.json").is_file() {
+            return Ok(dir.to_path_buf());
+        }
+        return Err(VspError::Operational(format!(
+            "vsp dev inventory: --vscode-app {} does not contain package.json",
+            dir.display()
+        )));
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(code_bin) = find_code_binary() {
+        let canon = fs::canonicalize(&code_bin).unwrap_or(code_bin);
+        if let Some(bin_dir) = canon.parent() {
+            if let Some(parent) = bin_dir.parent() {
+                candidates.push(parent.to_path_buf());
+                candidates.push(parent.join("resources/app"));
+            }
+        }
+    }
+    candidates.push(PathBuf::from(
+        "/Applications/Visual Studio Code.app/Contents/Resources/app",
+    ));
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join("Applications/Visual Studio Code.app/Contents/Resources/app"));
+    }
+    candidates.push(PathBuf::from("/usr/share/code/resources/app"));
+    candidates.push(PathBuf::from("/opt/visual-studio-code/resources/app"));
+
+    for cand in candidates {
+        if cand.join("package.json").is_file() {
+            return Ok(cand);
+        }
+    }
+
+    Err(VspError::Operational(
+        "vsp dev inventory: could not locate VS Code app resources directory (pass --vscode-app <DIR>)"
+            .to_string(),
+    ))
+}
+
+struct VsCodeAppInventory {
+    version: SemverVersion,
+    commit: Option<String>,
+    builtin_languages: Vec<String>,
+    default_keybindings: Vec<InventoryKeybindingEntry>,
+    core_settings: BTreeMap<String, InventorySettingEntry>,
+}
+
+fn extract_vscode_app_inventory(app_dir: &Path) -> VspResult<VsCodeAppInventory> {
+    let pkg_path = app_dir.join("package.json");
+    let pkg_raw = fs::read_to_string(&pkg_path).map_err(|err| {
+        VspError::Operational(format!("failed to read {}: {err}", pkg_path.display()))
+    })?;
+    let pkg_json: Value = serde_json::from_str(&pkg_raw).map_err(|err| {
+        VspError::Operational(format!("failed to parse {}: {err}", pkg_path.display()))
+    })?;
+    let raw_version = pkg_json
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            VspError::Operational(format!(
+                "{} is missing string field 'version'",
+                pkg_path.display()
+            ))
+        })?;
+    let version = SemverVersion::parse(raw_version).map_err(|err| {
+        VspError::Operational(format!(
+            "invalid VS Code version '{raw_version}' in {}: {err}",
+            pkg_path.display()
+        ))
+    })?;
+
+    let commit = fs::read_to_string(app_dir.join("product.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("commit").and_then(Value::as_str).map(str::to_string));
+
+    let mut core_settings: BTreeMap<String, InventorySettingEntry> = BTreeMap::new();
+    let mut builtin_langs: BTreeSet<String> = BTreeSet::new();
+    let mut default_keybindings: Vec<InventoryKeybindingEntry> = Vec::new();
+
+    // 1. Parse core workbench (and optional Sessions window) JS bundles.
+    let wb_path = app_dir.join("out/vs/workbench/workbench.desktop.main.js");
+    if wb_path.is_file() {
+        let wb_bytes = fs::read(&wb_path).map_err(|err| {
+            VspError::Operational(format!("failed to read {}: {err}", wb_path.display()))
+        })?;
+        let wb_text = String::from_utf8_lossy(&wb_bytes);
+        extract_workbench_settings(&wb_text, &mut core_settings);
+        extract_workbench_core_keybindings(&wb_text, &mut default_keybindings);
+    }
+    let sessions_path = app_dir.join("out/vs/sessions/sessions.desktop.main.js");
+    if sessions_path.is_file() {
+        let sessions_bytes = fs::read(&sessions_path).map_err(|err| {
+            VspError::Operational(format!("failed to read {}: {err}", sessions_path.display()))
+        })?;
+        let sessions_text = String::from_utf8_lossy(&sessions_bytes);
+        extract_workbench_settings(&sessions_text, &mut core_settings);
+    }
+
+    // 2. Parse built-in extensions (`extensions/*/package.json`) for settings, language IDs,
+    //    and default keybindings.
+    let exts_dir = app_dir.join("extensions");
+    if exts_dir.is_dir() {
+        let mut dirs: Vec<PathBuf> = fs::read_dir(&exts_dir)
+            .map_err(|err| {
+                VspError::Operational(format!("failed to list {}: {err}", exts_dir.display()))
+            })?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let ext_pkg = dir.join("package.json");
+            if !ext_pkg.is_file() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&ext_pkg) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let dir_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("builtin");
+            let source_tag = format!("builtin:{dir_name}");
+            extract_contributes_configuration(&doc, &source_tag, &mut core_settings);
+            if let Some(langs) = doc
+                .get("contributes")
+                .and_then(|c| c.get("languages"))
+                .and_then(Value::as_array)
+            {
+                for lang in langs {
+                    if let Some(id) = lang.get("id").and_then(Value::as_str) {
+                        if !id.is_empty() {
+                            builtin_langs.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(kbs) = doc
+                .get("contributes")
+                .and_then(|c| c.get("keybindings"))
+                .and_then(Value::as_array)
+            {
+                for kb in kbs {
+                    if let Some(cmd) = kb.get("command").and_then(Value::as_str) {
+                        if !cmd.is_empty() {
+                            default_keybindings.push(InventoryKeybindingEntry {
+                                command: cmd.to_string(),
+                                key: kb.get("key").and_then(Value::as_str).map(str::to_string),
+                                mac: kb.get("mac").and_then(Value::as_str).map(str::to_string),
+                                source: source_tag.clone(),
+                                when: kb.get("when").and_then(Value::as_str).map(str::to_string),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    default_keybindings.sort_by(|a, b| {
+        a.command
+            .cmp(&b.command)
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.mac.cmp(&b.mac))
+            .then_with(|| a.when.cmp(&b.when))
+    });
+    default_keybindings.dedup();
+
+    Ok(VsCodeAppInventory {
+        version,
+        commit,
+        builtin_languages: builtin_langs.into_iter().collect(),
+        default_keybindings,
+        core_settings,
+    })
+}
+
+fn scan_local_extension_manifests(ext_root: &Path) -> BTreeMap<String, Vec<(String, Vec<u8>)>> {
+    let mut out: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(ext_root) else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    paths.sort();
+
+    for dir in paths {
+        let pkg_path = dir.join("package.json");
+        let Ok(meta) = fs::metadata(&pkg_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_EXTENSION_MANIFEST_BYTES {
+            continue;
+        }
+        let Ok(raw_bytes) = fs::read(&pkg_path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&raw_bytes) else {
+            continue;
+        };
+        let (Some(pub_name), Some(name), Some(ver)) = (
+            doc.get("publisher").and_then(Value::as_str),
+            doc.get("name").and_then(Value::as_str),
+            doc.get("version").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let id = format!("{pub_name}.{name}").to_ascii_lowercase();
+        out.entry(id)
+            .or_default()
+            .push((ver.to_string(), raw_bytes));
+    }
+    out
+}
+
+fn extract_verified_vsix_package_json(
+    vsix_path: &Path,
+    expected_sha256: &str,
+) -> VspResult<Vec<u8>> {
+    let vsix_bytes = fs::read(vsix_path).map_err(|err| {
+        VspError::Operational(format!("failed to read {}: {err}", vsix_path.display()))
+    })?;
+    let actual = sha256_hex(&vsix_bytes);
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(VspError::SafetyRefusal(format!(
+            "cached VSIX {} sha256 mismatch (expected {expected_sha256}, got {actual})",
+            vsix_path.display()
+        )));
+    }
+    let unzip_bin = find_binary("unzip").ok_or_else(|| {
+        VspError::Operational(
+            "vsp dev inventory: 'unzip' is required to inspect cached VSIX manifests".to_string(),
+        )
+    })?;
+    let output = Command::new(unzip_bin)
+        .args(["-p", "--"])
+        .arg(vsix_path)
+        .arg("extension/package.json")
+        .output()
+        .map_err(|err| {
+            VspError::Operational(format!(
+                "failed to extract extension/package.json from {}: {err}",
+                vsix_path.display()
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(VspError::Operational(format!(
+            "unzip failed for {}: {}",
+            vsix_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    if output.stdout.len() as u64 > MAX_EXTENSION_MANIFEST_BYTES {
+        return Err(VspError::SafetyRefusal(format!(
+            "extension/package.json inside {} exceeds maximum allowed size",
+            vsix_path.display()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn fetch_marketplace_extension_manifest(
+    mp_agent: &ureq::Agent,
+    vsix_agent: &ureq::Agent,
+    api_url: &str,
+    ext_id: &str,
+    target_version: &str,
+    allow_test_urls: bool,
+) -> VspResult<Option<Vec<u8>>> {
+    // Fast path for official VS Marketplace: fetch the exact-version manifest directly via the
+    // official `*.gallery.vsassets.io` asset-by-name endpoint (~15 KB vs multi-MB extensionquery
+    // version history payloads).
+    if api_url.starts_with("https://marketplace.visualstudio.com/") {
+        if let Some((publisher, name)) = ext_id.split_once('.') {
+            let direct_url = format!(
+                "https://{publisher}.gallery.vsassets.io/_apis/public/gallery/publisher/{publisher}/extension/{name}/{target_version}/assetbyname/{ASSET_TYPE_CODE_MANIFEST}"
+            );
+            match fetch_manifest_bytes_from_url(
+                vsix_agent,
+                &direct_url,
+                ext_id,
+                target_version,
+                allow_test_urls,
+            ) {
+                Ok(bytes) => return Ok(Some(bytes)),
+                Err(first_err) => {
+                    let platform_url =
+                        format!("{direct_url}?targetPlatform={}", current_lock_platform());
+                    match fetch_manifest_bytes_from_url(
+                        vsix_agent,
+                        &platform_url,
+                        ext_id,
+                        target_version,
+                        allow_test_urls,
+                    ) {
+                        Ok(bytes) => return Ok(Some(bytes)),
+                        Err(_) => return Err(first_err),
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback (and mock-registry test path): query the gallery extensionquery API with compact
+    // latest-version flags (`IncludeLatestVersionOnly | IncludeFiles` = 0x102).
+    const FLAGS_MANIFEST_LATEST: u32 = 0x102;
+    let req = ExtensionQueryRequest {
+        filters: vec![ExtensionQueryFilter {
+            criteria: vec![ExtensionQueryCriterion::by_extension_id(ext_id)],
+            page_number: 1,
+            page_size: 1,
+        }],
+        asset_types: vec![ASSET_TYPE_CODE_MANIFEST.to_string()],
+        flags: FLAGS_MANIFEST_LATEST,
+    };
+    let resp = post_extension_query(mp_agent, api_url, &req, "dev inventory")?;
+    let versions = resp.first_extension_versions(ext_id)?;
+    let manifest_url = versions.iter().find_map(|v| {
+        if v.trimmed_version() != Some(target_version) {
+            return None;
+        }
+        v.files.iter().find_map(|f| {
+            (f.asset_type == ASSET_TYPE_CODE_MANIFEST)
+                .then_some(f.source.as_deref())
+                .flatten()
+                .map(str::to_string)
+        })
+    });
+    let Some(raw_url) = manifest_url else {
+        return Ok(None);
+    };
+    let bytes = fetch_manifest_bytes_from_url(
+        vsix_agent,
+        &raw_url,
+        ext_id,
+        target_version,
+        allow_test_urls,
+    )?;
+    Ok(Some(bytes))
+}
+
+fn fetch_manifest_bytes_from_url(
+    vsix_agent: &ureq::Agent,
+    raw_url: &str,
+    ext_id: &str,
+    target_version: &str,
+    allow_test_urls: bool,
+) -> VspResult<Vec<u8>> {
+    const MAX_REDIRECTS: usize = 5;
+    let mut current_url = RefreshVsixUrl::parse(raw_url, allow_test_urls)?
+        .as_str()
+        .to_string();
+    let mut hops = 0usize;
+    let mut response = vsix_agent.get(&current_url).call().map_err(|err| {
+        VspError::IncompleteObservation(format!(
+            "failed to download manifest for '{ext_id}@{target_version}': {err}"
+        ))
+    })?;
+    while matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        if hops >= MAX_REDIRECTS {
+            return Err(VspError::IncompleteObservation(format!(
+                "manifest download for '{ext_id}@{target_version}' exceeded {MAX_REDIRECTS} redirects"
+            )));
+        }
+        let Some(loc) = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Err(VspError::IncompleteObservation(format!(
+                "manifest redirect for '{ext_id}@{target_version}' missing Location header"
+            )));
+        };
+        let base = url::Url::parse(&current_url).map_err(|err| {
+            VspError::Operational(format!("invalid redirect base URL '{current_url}': {err}"))
+        })?;
+        let resolved = base.join(loc).map_err(|err| {
+            VspError::SafetyRefusal(format!(
+                "invalid manifest redirect Location '{loc}' for '{ext_id}': {err}"
+            ))
+        })?;
+        current_url = RefreshVsixUrl::parse(resolved.as_str(), allow_test_urls)?
+            .as_str()
+            .to_string();
+        hops += 1;
+        response = vsix_agent.get(&current_url).call().map_err(|err| {
+            VspError::IncompleteObservation(format!(
+                "failed to follow manifest redirect for '{ext_id}@{target_version}': {err}"
+            ))
+        })?;
+    }
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(VspError::IncompleteObservation(format!(
+            "manifest download for '{ext_id}@{target_version}' returned HTTP {status}"
+        )));
+    }
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(MAX_EXTENSION_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            VspError::IncompleteObservation(format!(
+                "failed to read manifest body for '{ext_id}@{target_version}': {err}"
+            ))
+        })?;
+    if bytes.len() as u64 > MAX_EXTENSION_MANIFEST_BYTES {
+        return Err(VspError::SafetyRefusal(format!(
+            "manifest for '{ext_id}@{target_version}' exceeds maximum allowed size"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn parse_extension_manifest_record(
+    expected_id: &str,
+    tier: u8,
+    source_label: &str,
+    raw_bytes: &[u8],
+) -> VspResult<InventoryExtensionRecord> {
+    let doc: Value = serde_json::from_slice(raw_bytes).map_err(|err| {
+        VspError::Operational(format!(
+            "invalid extension package.json for '{expected_id}': {err}"
+        ))
+    })?;
+    let pub_name = doc
+        .get("publisher")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let name = doc.get("name").and_then(Value::as_str).unwrap_or_default();
+    let observed_id = format!("{pub_name}.{name}").to_ascii_lowercase();
+    if observed_id != expected_id.to_ascii_lowercase() {
+        return Err(VspError::Operational(format!(
+            "manifest identity mismatch: expected '{expected_id}', got '{observed_id}'"
+        )));
+    }
+    let version = doc
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            VspError::Operational(format!(
+                "manifest for '{expected_id}' is missing string 'version'"
+            ))
+        })?
+        .to_string();
+
+    let mut settings = BTreeMap::new();
+    let source_tag = format!("extension:{expected_id}");
+    extract_contributes_configuration(&doc, &source_tag, &mut settings);
+
+    let mut kb_cmds: BTreeSet<String> = BTreeSet::new();
+    if let Some(kbs) = doc
+        .get("contributes")
+        .and_then(|c| c.get("keybindings"))
+        .and_then(Value::as_array)
+    {
+        for kb in kbs {
+            if let Some(cmd) = kb.get("command").and_then(Value::as_str) {
+                if !cmd.is_empty() {
+                    kb_cmds.insert(cmd.to_string());
+                }
+            }
+        }
+    }
+
+    let manifest_sha256 = Sha256Hex::try_new(sha256_hex(raw_bytes))?;
+    Ok(InventoryExtensionRecord {
+        keybinding_commands: kb_cmds.into_iter().collect(),
+        manifest_sha256,
+        settings,
+        source: source_label.to_string(),
+        tier,
+        version,
+    })
+}
+
+fn extract_contributes_configuration(
+    doc: &Value,
+    source_tag: &str,
+    out: &mut BTreeMap<String, InventorySettingEntry>,
+) {
+    let Some(config) = doc.get("contributes").and_then(|c| c.get("configuration")) else {
+        return;
+    };
+    let mut sections: Vec<&Value> = Vec::new();
+    match config {
+        Value::Object(_) => sections.push(config),
+        Value::Array(arr) => sections.extend(arr.iter()),
+        _ => return,
+    }
+    for section in sections {
+        let Some(props) = section.get("properties").and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, prop_val) in props {
+            if !is_valid_setting_key(key) {
+                continue;
+            }
+            let entry = extract_json_schema_setting_entry(prop_val, source_tag);
+            out.entry(key.clone()).or_insert(entry);
+        }
+    }
+}
+
+fn extract_json_schema_setting_entry(prop: &Value, source_tag: &str) -> InventorySettingEntry {
+    let ty = match prop.get("type") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(arr)) => {
+            let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            (!parts.is_empty()).then(|| parts.join("|"))
+        }
+        _ => None,
+    };
+    let enum_vals = prop
+        .get("enum")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .cloned();
+    let default = prop.get("default").cloned();
+    let scope = prop
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    InventorySettingEntry {
+        default,
+        r#enum: enum_vals,
+        scope,
+        source: Some(source_tag.to_string()),
+        r#type: ty,
+    }
+}
+
+fn is_setting_key_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b'/'
+}
+
+fn is_valid_setting_key(key: &str) -> bool {
+    if key.len() < 3 || key.len() > 160 || !key.contains('.') {
+        return false;
+    }
+    let bytes = key.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if bytes.last() == Some(&b'.') || bytes.last() == Some(&b'/') {
+        return false;
+    }
+    let mut prev_dot = false;
+    let mut segments = 1usize;
+    for &b in bytes {
+        if b == b'.' {
+            if prev_dot {
+                return false;
+            }
+            prev_dot = true;
+            segments += 1;
+        } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'/' {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    segments >= 2
+}
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_js_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn find_matching_delim(
+    bytes: &[u8],
+    start: usize,
+    open: u8,
+    close: u8,
+    max_len: usize,
+) -> Option<usize> {
+    if bytes.get(start) != Some(&open) {
+        return None;
+    }
+    let limit = bytes.len().min(start.saturating_add(max_len));
+    let mut depth = 0usize;
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    while i < limit {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' || b == b'`' {
+            quote = Some(b);
+        } else if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Matches a short double-quoted setting-key literal `"a.b"` starting at `open_pos` without
+/// skipping unrelated JS tokens, keeping scanning immune to regex and template literals.
+fn scan_setting_key_literal(bytes: &[u8], open_pos: usize) -> Option<usize> {
+    if bytes.get(open_pos) != Some(&b'"') {
+        return None;
+    }
+    let n = bytes.len();
+    let start = open_pos + 1;
+    let limit = n.min(start + 161);
+    let mut j = start;
+    while j < limit {
+        let b = bytes[j];
+        if b == b'"' {
+            return (j > start).then_some(j);
+        }
+        if !is_setting_key_char(b) {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn build_js_setting_const_map(wb: &str) -> BTreeMap<String, Vec<String>> {
+    let bytes = wb.as_bytes();
+    let n = bytes.len();
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'"' {
+            if let Some(j) = scan_setting_key_literal(bytes, i) {
+                let start = i + 1;
+                if let Some(lit) = wb.get(start..j) {
+                    if is_valid_setting_key(lit) {
+                        // Look backward for `IDENT = "` or `PROP: "` (handling `OBJ.PROP = "`).
+                        let mut k = i;
+                        while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+                            k -= 1;
+                        }
+                        if k > 0 && (bytes[k - 1] == b'=' || bytes[k - 1] == b':') {
+                            let sep = bytes[k - 1];
+                            // Exclude `==` / `===` / `!=` comparisons.
+                            if !(sep == b'='
+                                && k >= 2
+                                && (bytes[k - 2] == b'='
+                                    || bytes[k - 2] == b'!'
+                                    || bytes[k - 2] == b'<'
+                                    || bytes[k - 2] == b'>'))
+                            {
+                                k -= 1;
+                                while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+                                    k -= 1;
+                                }
+                                let id_end = k;
+                                while k > 0 && is_js_ident_continue(bytes[k - 1]) {
+                                    k -= 1;
+                                }
+                                if id_end > k && is_js_ident_start(bytes[k]) {
+                                    if let Some(ident) = wb.get(k..id_end) {
+                                        if ident.len() <= 48 {
+                                            map.entry(ident.to_string())
+                                                .or_default()
+                                                .insert(lit.to_string());
+                                            // Also record `OBJ.PROP` if preceded by `.`.
+                                            if k >= 2 && bytes[k - 1] == b'.' {
+                                                let mut m = k - 1;
+                                                while m > 0 && is_js_ident_continue(bytes[m - 1]) {
+                                                    m -= 1;
+                                                }
+                                                if k - 1 > m && is_js_ident_start(bytes[m]) {
+                                                    if let Some(qualified) = wb.get(m..id_end) {
+                                                        if qualified.len() <= 64 {
+                                                            map.entry(qualified.to_string())
+                                                                .or_default()
+                                                                .insert(lit.to_string());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    map.into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect()
+}
+
+fn looks_like_setting_schema_object(body: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "type:",
+        "\"type\":",
+        "enum:",
+        "\"enum\":",
+        "default:",
+        "\"default\":",
+        "description:",
+        "markdownDescription:",
+        "deprecationMessage:",
+        "markdownDeprecationMessage:",
+        "scope:",
+        "restricted:",
+        "anyOf:",
+        "oneOf:",
+    ];
+    MARKERS.iter().any(|m| body.contains(m))
+}
+
+fn map_vscode_scope_number(num: u8) -> Option<&'static str> {
+    match num {
+        1 => Some("application"),
+        2 => Some("machine"),
+        3 => Some("application-machine"),
+        4 => Some("window"),
+        5 => Some("resource"),
+        6 => Some("language-overridable"),
+        7 => Some("machine-overridable"),
+        _ => None,
+    }
+}
+
+fn extract_js_schema_entry(body: &str) -> InventorySettingEntry {
+    let ty = extract_js_field_string(body, "type");
+    let scope = extract_js_field_u8(body, "scope")
+        .and_then(map_vscode_scope_number)
+        .map(str::to_string)
+        .or_else(|| extract_js_field_string(body, "scope"));
+    let enum_vals = extract_js_field_enum(body);
+    let default = extract_js_field_default(body);
+    InventorySettingEntry {
+        default,
+        r#enum: enum_vals,
+        scope,
+        source: Some("core".to_string()),
+        r#type: ty,
+    }
+}
+
+fn find_top_level_js_field<'a>(body: &'a str, field: &str) -> Option<&'a str> {
+    let bytes = body.as_bytes();
+    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
+        return None;
+    }
+    let mut i = 1usize;
+    let limit = bytes.len() - 1;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    let mut at_key = true;
+
+    while i < limit {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 0 && at_key {
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            let (key_slice, after_key) = if b == b'"' {
+                let start = i + 1;
+                let mut j = start;
+                while j < limit && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                (body.get(start..j), j + 1)
+            } else if is_js_ident_start(b) {
+                let mut j = i + 1;
+                while j < limit && is_js_ident_continue(bytes[j]) {
+                    j += 1;
+                }
+                (body.get(i..j), j)
+            } else {
+                (None, i + 1)
+            };
+            if let Some(k) = key_slice {
+                let mut p = after_key;
+                while p < limit && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p < limit && bytes[p] == b':' {
+                    if k == field {
+                        return body.get(p + 1..limit);
+                    }
+                    at_key = false;
+                    i = p + 1;
+                    continue;
+                }
+            }
+            at_key = false;
+        }
+        if b == b'"' || b == b'\'' || b == b'`' {
+            quote = Some(b);
+        } else if b == b'{' || b == b'[' || b == b'(' {
+            depth += 1;
+        } else if b == b'}' || b == b']' || b == b')' {
+            depth = depth.saturating_sub(1);
+        } else if b == b',' && depth == 0 {
+            at_key = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_js_field_string(body: &str, field: &str) -> Option<String> {
+    let rest = find_top_level_js_field(body, field)?.trim_start();
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let end = after_q.find('"')?;
+        let val = &after_q[..end];
+        if !val.contains('\\') {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn extract_js_field_u8(body: &str, field: &str) -> Option<u8> {
+    let rest = find_top_level_js_field(body, field)?.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    // Ensure followed by delimiter, not `.` or identifier char.
+    let next = rest.as_bytes().get(digits.len()).copied();
+    if matches!(
+        next,
+        None | Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
+    ) {
+        digits.parse::<u8>().ok()
+    } else {
+        None
+    }
+}
+
+fn extract_js_field_enum(body: &str) -> Option<Vec<Value>> {
+    let rest = find_top_level_js_field(body, "enum")?.trim_start();
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let end = find_matching_delim(rest.as_bytes(), 0, b'[', b']', 4096)?;
+    let arr_str = rest.get(..=end)?;
+    // Parse strictly as JSON array (handles string/number/bool literal arrays cleanly).
+    let normalized = arr_str.replace("!0", "true").replace("!1", "false");
+    match serde_json::from_str::<Value>(&normalized).ok()? {
+        Value::Array(items) if !items.is_empty() => Some(items),
+        _ => None,
+    }
+}
+
+fn extract_js_field_default(body: &str) -> Option<Value> {
+    let rest = find_top_level_js_field(body, "default")?.trim_start();
+    if let Some(after) = rest.strip_prefix("!0") {
+        if matches!(
+            after.as_bytes().first(),
+            None | Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
+        ) {
+            return Some(Value::Bool(true));
+        }
+    }
+    if let Some(after) = rest.strip_prefix("!1") {
+        if matches!(
+            after.as_bytes().first(),
+            None | Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
+        ) {
+            return Some(Value::Bool(false));
+        }
+    }
+    if let Some(after) = rest.strip_prefix("true") {
+        if matches!(
+            after.as_bytes().first(),
+            None | Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
+        ) {
+            return Some(Value::Bool(true));
+        }
+    }
+    if let Some(after) = rest.strip_prefix("false") {
+        if matches!(
+            after.as_bytes().first(),
+            None | Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
+        ) {
+            return Some(Value::Bool(false));
+        }
+    }
+    if let Some(after) = rest.strip_prefix("null") {
+        if matches!(
+            after.as_bytes().first(),
+            None | Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
+        ) {
+            return Some(Value::Null);
+        }
+    }
+    if rest.starts_with('"') {
+        let bytes = rest.as_bytes();
+        let mut i = 1usize;
+        let mut esc = false;
+        while i < bytes.len() {
+            if esc {
+                esc = false;
+            } else if bytes[i] == b'\\' {
+                esc = true;
+            } else if bytes[i] == b'"' {
+                return serde_json::from_str::<Value>(&rest[..=i]).ok();
+            }
+            i += 1;
+        }
+        return None;
+    }
+    if rest.starts_with('[') {
+        let end = find_matching_delim(rest.as_bytes(), 0, b'[', b']', 2048)?;
+        let normalized = rest[..=end].replace("!0", "true").replace("!1", "false");
+        return serde_json::from_str::<Value>(&normalized).ok();
+    }
+    if rest.starts_with('{') {
+        let end = find_matching_delim(rest.as_bytes(), 0, b'{', b'}', 2048)?;
+        if end == 1 {
+            return Some(Value::Object(serde_json::Map::new()));
+        }
+        return None;
+    }
+    // Numeric literal (int / float).
+    let num_end = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'-' || *b == b'.')
+        .count();
+    if num_end > 0 {
+        let next = rest.as_bytes().get(num_end).copied();
+        if matches!(
+            next,
+            None | Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
+        ) {
+            return serde_json::from_str::<Value>(&rest[..num_end]).ok();
+        }
+    }
+    None
+}
+
+fn merge_inventory_entry(
+    out: &mut BTreeMap<String, InventorySettingEntry>,
+    key: String,
+    candidate: InventorySettingEntry,
+) {
+    match out.get_mut(&key) {
+        None => {
+            out.insert(key, candidate);
+        }
+        Some(existing) => {
+            if existing.r#type.is_none() && candidate.r#type.is_some() {
+                existing.r#type = candidate.r#type;
+            }
+            if existing.r#enum.is_none() && candidate.r#enum.is_some() {
+                existing.r#enum = candidate.r#enum;
+            }
+            if existing.default.is_none() && candidate.default.is_some() {
+                existing.default = candidate.default;
+            }
+            if existing.scope.is_none() && candidate.scope.is_some() {
+                existing.scope = candidate.scope;
+            }
+        }
+    }
+}
+
+/// Extracts baseline VS Code core settings from `out/vs/workbench/workbench.desktop.main.js`.
+///
+/// Handles:
+/// 1. Direct literal setting schema entries (`"key.name": { type/enum/default/scope/... }`)
+/// 2. Computed constant setting schema entries (`[CONST]: { ... }` and `[OBJ.PROP]: { ... }`)
+/// 3. `EditorOption` registrations (`super(NUM, "optName", ...)` / `new X(NUM, "optName", ...)`)
+fn extract_workbench_settings(wb: &str, out: &mut BTreeMap<String, InventorySettingEntry>) {
+    let const_map = build_js_setting_const_map(wb);
+    let bytes = wb.as_bytes();
+    let n = bytes.len();
+
+    // Pass 1: Direct `"dotted.key":{...}` and computed `[EXPR]:{...}` schema objects.
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'"' {
+            if let Some(j) = scan_setting_key_literal(bytes, i) {
+                let start = i + 1;
+                if let Some(key) = wb.get(start..j) {
+                    if is_valid_setting_key(key) {
+                        let mut p = j + 1;
+                        while p < n && bytes[p].is_ascii_whitespace() {
+                            p += 1;
+                        }
+                        if p < n && bytes[p] == b':' {
+                            p += 1;
+                            while p < n && bytes[p].is_ascii_whitespace() {
+                                p += 1;
+                            }
+                            if p < n && bytes[p] == b'{' {
+                                if let Some(end) = find_matching_delim(bytes, p, b'{', b'}', 24_576)
+                                {
+                                    if let Some(body) = wb.get(p..=end) {
+                                        if looks_like_setting_schema_object(body) {
+                                            merge_inventory_entry(
+                                                out,
+                                                key.to_string(),
+                                                extract_js_schema_entry(body),
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if p < n && is_js_ident_start(bytes[p]) {
+                                // Handle indirect schema references inside `properties:{"key":Var}`
+                                // such as `"editor.codeActionsOnSave":HXn`.
+                                let lookback_start = i.saturating_sub(24);
+                                if wb
+                                    .get(lookback_start..i)
+                                    .is_some_and(|pre| pre.contains("properties:{"))
+                                {
+                                    merge_inventory_entry(
+                                        out,
+                                        key.to_string(),
+                                        InventorySettingEntry {
+                                            source: Some("core".to_string()),
+                                            ..InventorySettingEntry::default()
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        } else if bytes[i] == b'[' {
+            // Check computed property key `[IDENT]:{` or `[OBJ.PROP]:{`.
+            let start = i + 1;
+            let mut j = start;
+            while j < n && bytes[j] != b']' && j - start <= 64 {
+                j += 1;
+            }
+            if j < n && bytes[j] == b']' {
+                let mut p = j + 1;
+                while p < n && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p < n && bytes[p] == b':' {
+                    p += 1;
+                    while p < n && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p < n && bytes[p] == b'{' {
+                        if let Some(expr) = wb.get(start..j).map(str::trim) {
+                            let resolved = const_map.get(expr).or_else(|| {
+                                expr.rsplit_once('.')
+                                    .and_then(|(_, prop)| const_map.get(prop))
+                            });
+                            if let Some(keys) = resolved {
+                                if keys.len() <= 3 {
+                                    if let Some(end) =
+                                        find_matching_delim(bytes, p, b'{', b'}', 24_576)
+                                    {
+                                        if let Some(body) = wb.get(p..=end) {
+                                            if looks_like_setting_schema_object(body) {
+                                                let entry = extract_js_schema_entry(body);
+                                                for k in keys {
+                                                    merge_inventory_entry(
+                                                        out,
+                                                        k.clone(),
+                                                        entry.clone(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    // Pass 2: `EditorOption` registrations (`super(NUM,"optName",...)` / `new X(NUM,"optName",...)`).
+    let mut pos = 0usize;
+    while pos < n {
+        let Some(rel_paren) = wb[pos..].find('(') else {
+            break;
+        };
+        let paren = pos + rel_paren;
+        pos = paren + 1;
+
+        // Check preceding token is `super` or `new <Ident>`.
+        let is_editor_ctor = wb[..paren].ends_with("super")
+            || (paren >= 5 && {
+                let mut k = paren;
+                while k > 0 && is_js_ident_continue(bytes[k - 1]) {
+                    k -= 1;
+                }
+                k >= 4
+                    && bytes[k - 1].is_ascii_whitespace()
+                    && wb[..k - 1].trim_end().ends_with("new")
+            });
+        if !is_editor_ctor {
+            continue;
+        }
+
+        // Expect `<digits>,"<optName>"` right inside `(`.
+        let mut p = paren + 1;
+        while p < n && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let d_start = p;
+        while p < n && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == d_start || p - d_start > 3 {
+            continue;
+        }
+        while p < n && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b',') {
+            continue;
+        }
+        p += 1;
+        while p < n && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b'"') {
+            continue;
+        }
+        let s_start = p + 1;
+        let mut s_end = s_start;
+        while s_end < n && bytes[s_end] != b'"' && s_end - s_start <= 80 {
+            s_end += 1;
+        }
+        if bytes.get(s_end) != Some(&b'"') || s_end == s_start {
+            continue;
+        }
+        let Some(opt_name) = wb.get(s_start..s_end) else {
+            continue;
+        };
+        if !opt_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+            || !opt_name.as_bytes()[0].is_ascii_lowercase()
+        {
+            continue;
+        }
+        let full_key = if opt_name.starts_with("editor.") {
+            opt_name.to_string()
+        } else {
+            format!("editor.{opt_name}")
+        };
+        if !is_valid_setting_key(&full_key) {
+            continue;
+        }
+
+        // Check closing call args for an inline schema object `{...}`.
+        let mut entry = InventorySettingEntry {
+            source: Some("core".to_string()),
+            ..InventorySettingEntry::default()
+        };
+        if let Some(call_end) = find_matching_delim(bytes, paren, b'(', b')', 8192) {
+            if let Some(call_args) = wb.get(s_end + 1..call_end) {
+                if let Some(brace_rel) = call_args.find('{') {
+                    let abs_brace = s_end + 1 + brace_rel;
+                    if let Some(b_end) = find_matching_delim(bytes, abs_brace, b'{', b'}', 8192) {
+                        if let Some(body) = wb.get(abs_brace..=b_end) {
+                            if looks_like_setting_schema_object(body) {
+                                entry = extract_js_schema_entry(body);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        merge_inventory_entry(out, full_key, entry);
+    }
+
+    // Pass 3: `properties:{...}` configuration blocks whose entries reference variable schemas
+    // (for example `"workbench.iconTheme":Yeo`, `"workbench.preferredDarkColorTheme":SDa`).
+    let mut prop_pos = 0usize;
+    while let Some(rel) = wb[prop_pos..].find("properties:{") {
+        let brace = prop_pos + rel + "properties:".len();
+        prop_pos = brace + 1;
+        let Some(end) = find_matching_delim(bytes, brace, b'{', b'}', 65_536) else {
+            continue;
+        };
+        let mut cursor = brace + 1;
+        let mut depth = 0usize;
+        let mut at_top_key = true;
+        while cursor < end {
+            let b = bytes[cursor];
+            if depth == 0 && at_top_key {
+                if b.is_ascii_whitespace() {
+                    cursor += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    if let Some(close) = scan_setting_key_literal(bytes, cursor) {
+                        if let Some(key) = wb.get(cursor + 1..close) {
+                            if is_valid_setting_key(key) {
+                                let mut colon = close + 1;
+                                while colon < end && bytes[colon].is_ascii_whitespace() {
+                                    colon += 1;
+                                }
+                                if colon < end && bytes[colon] == b':' {
+                                    let mut val_start = colon + 1;
+                                    while val_start < end && bytes[val_start].is_ascii_whitespace()
+                                    {
+                                        val_start += 1;
+                                    }
+                                    if val_start < end
+                                        && (bytes[val_start] == b'{'
+                                            || is_js_ident_start(bytes[val_start]))
+                                    {
+                                        merge_inventory_entry(
+                                            out,
+                                            key.to_string(),
+                                            InventorySettingEntry {
+                                                source: Some("core".to_string()),
+                                                ..InventorySettingEntry::default()
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        cursor = close + 1;
+                        at_top_key = false;
+                        continue;
+                    }
+                }
+                at_top_key = false;
+            }
+            match b {
+                b'"' => {
+                    cursor += 1;
+                    let mut esc = false;
+                    while cursor < end {
+                        if esc {
+                            esc = false;
+                        } else if bytes[cursor] == b'\\' {
+                            esc = true;
+                        } else if bytes[cursor] == b'"' {
+                            break;
+                        }
+                        cursor += 1;
+                    }
+                }
+                b'{' | b'[' | b'(' => depth += 1,
+                b'}' | b']' | b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => at_top_key = true,
+                _ => {}
+            }
+            cursor += 1;
+        }
+    }
+}
+
+fn extract_workbench_core_keybindings(wb: &str, out: &mut Vec<InventoryKeybindingEntry>) {
+    // Capture presence of well-known core workbench navigation & editor commands that carry
+    // built-in default keybindings (used by Group 8 conflict analysis).
+    const CORE_COMMANDS: &[(&str, &str, &str)] = &[
+        ("editor.action.revealDefinition", "f12", "f12"),
+        ("editor.action.goToImplementation", "ctrl+f12", "cmd+f12"),
+        ("editor.action.goToReferences", "shift+f12", "shift+f12"),
+        (
+            "editor.action.referenceSearch.trigger",
+            "shift+f12",
+            "shift+f12",
+        ),
+        ("workbench.action.showAllSymbols", "ctrl+t", "cmd+t"),
+        ("workbench.action.gotoSymbol", "ctrl+shift+o", "cmd+shift+o"),
+    ];
+    for &(cmd, key, mac) in CORE_COMMANDS {
+        let quoted = format!("\"{cmd}\"");
+        if wb.contains(&quoted) {
+            out.push(InventoryKeybindingEntry {
+                command: cmd.to_string(),
+                key: Some(key.to_string()),
+                mac: Some(mac.to_string()),
+                source: "core".to_string(),
+                when: None,
+            });
+        }
     }
 }
 
@@ -2048,9 +4546,11 @@ pub fn run_dev_hooks_with_options(repo_root: &Path, opts: DevHooksOptions) -> Vs
                 hooks_path: target.to_string(),
                 status: "dry_run".to_string(),
             };
-            print!("{}", to_canonical_json_string(&payload)?);
+            write_stdout(&to_canonical_json_string(&payload)?)?;
         } else if !opts.quiet {
-            println!("vsp dev hooks (dry-run): would set core.hooksPath = {target}");
+            write_stdout_line(&format!(
+                "vsp dev hooks (dry-run): would set core.hooksPath = {target}"
+            ))?;
         }
         return Ok(ExitCode::Ok);
     }
@@ -2089,9 +4589,9 @@ pub fn run_dev_hooks_with_options(repo_root: &Path, opts: DevHooksOptions) -> Vs
                 hooks_path: target.to_string(),
                 status: "installed".to_string(),
             };
-            print!("{}", to_canonical_json_string(&payload)?);
+            write_stdout(&to_canonical_json_string(&payload)?)?;
         } else if !opts.quiet {
-            println!("vsp dev hooks: set core.hooksPath = {target}");
+            write_stdout_line(&format!("vsp dev hooks: set core.hooksPath = {target}"))?;
         }
         return Ok(ExitCode::Ok);
     }
@@ -2103,9 +4603,11 @@ pub fn run_dev_hooks_with_options(repo_root: &Path, opts: DevHooksOptions) -> Vs
                 hooks_path: target.to_string(),
                 status: "already_installed".to_string(),
             };
-            print!("{}", to_canonical_json_string(&payload)?);
+            write_stdout(&to_canonical_json_string(&payload)?)?;
         } else if !opts.quiet {
-            println!("vsp dev hooks: already installed (core.hooksPath = {target})");
+            write_stdout_line(&format!(
+                "vsp dev hooks: already installed (core.hooksPath = {target})"
+            ))?;
         }
         return Ok(ExitCode::Ok);
     }

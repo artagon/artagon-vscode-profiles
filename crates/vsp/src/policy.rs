@@ -23,7 +23,8 @@ use crate::resolver::{
     resolve_modules, resolve_profile_recipe, sha256_hex, ResolveRequest,
 };
 use crate::schema_loader::{
-    embedded_snapshot_files, AutonomyDenyListPolicy, PolicyManifest, EMBEDDED_ROOT_LABEL,
+    embedded_snapshot_files, AutonomyDenyListPolicy, PolicyManifest, SettingsInventoryManifest,
+    EMBEDDED_ROOT_LABEL, SETTINGS_INVENTORY_REL_PATH,
 };
 use crate::types::{redact_url_userinfo, Sha256Hex, VsixDownloadUrl};
 use crate::validation::{ValidationCode, ValidationIssue};
@@ -137,6 +138,246 @@ pub struct ValidationReport {
     pub checked_files: usize,
     /// List of all detected violations (empty when valid).
     pub violations: Vec<PolicyViolation>,
+    /// Advisory warnings that do not fail validation (for example unknown pack setting keys
+    /// while inventory coverage is still incomplete). Omitted from JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<PolicyViolation>,
+}
+
+/// Structured offline audit result for [`audit_settings_inventory`].
+#[derive(Debug, Clone, Default)]
+pub struct SettingsInventoryAudit {
+    /// Hard validation violations (tampered digest, stale baseline/lockfile version, or
+    /// unknown pack keys once pack extension coverage is complete).
+    pub violations: Vec<PolicyViolation>,
+    /// Advisory warnings (unknown pack setting keys while any pack extension lacks coverage).
+    pub warnings: Vec<PolicyViolation>,
+    /// `true` when every extension referenced by any pack is covered in the inventory.
+    pub pack_coverage_complete: bool,
+    /// Number of distinct pack-referenced extensions covered by the inventory.
+    pub covered_pack_extensions: usize,
+    /// Total distinct extensions referenced across all packs.
+    pub total_pack_extensions: usize,
+    /// Undeclared pack setting keys discovered as `(pack_id, setting_key)` pairs.
+    pub unknown_keys: Vec<(String, String)>,
+}
+
+/// Audits a [`SettingsInventoryManifest`] offline against `catalog`'s policy baseline,
+/// lockfile versions, and all pack setting declarations.
+#[must_use]
+pub fn audit_settings_inventory(
+    catalog: &WorkspaceCatalog,
+    inventory: &SettingsInventoryManifest,
+) -> SettingsInventoryAudit {
+    let mut out = SettingsInventoryAudit::default();
+
+    // 1. Self-verifying SHA-256 content digest check (defense-in-depth against tampering).
+    match inventory.verify_digest() {
+        Ok(true) => {}
+        Ok(false) => {
+            out.violations.push(PolicyViolation::with_details(
+                SETTINGS_INVENTORY_REL_PATH,
+                "contentSha256",
+                ValidationCode::PolicyViolation,
+                format!(
+                    "{SETTINGS_INVENTORY_REL_PATH}: contentSha256 digest mismatch; regenerate with `vsp --catalog . dev inventory --write`"
+                ),
+            ));
+        }
+        Err(err) => {
+            out.violations.push(PolicyViolation::with_details(
+                SETTINGS_INVENTORY_REL_PATH,
+                "contentSha256",
+                ValidationCode::PolicyViolation,
+                format!("{SETTINGS_INVENTORY_REL_PATH}: failed to verify digest: {err}"),
+            ));
+        }
+    }
+
+    // 2. Policy baseline parity check.
+    if let Some(policy) = &catalog.policy {
+        if inventory.baseline_version != policy.vscode_version {
+            out.violations.push(PolicyViolation::with_details(
+                SETTINGS_INVENTORY_REL_PATH,
+                "baselineVersion",
+                ValidationCode::CrossFieldConflict,
+                format!(
+                    "settings inventory baselineVersion ({}) does not match policy vscodeVersion ({}); regenerate with `vsp --catalog . dev inventory --write`",
+                    inventory.baseline_version, policy.vscode_version
+                ),
+            ));
+        }
+    }
+
+    // 3. Lockfile currency check: any version drift or missing/removed extension fails closed.
+    if let Some(lockfile) = &catalog.lockfile {
+        for (ext_id, entry) in &lockfile.extensions {
+            if let Some(locked_ver) = entry.version() {
+                if let Some(rec) = inventory.extensions.get(ext_id) {
+                    if rec.version != locked_ver.as_str() {
+                        out.violations.push(PolicyViolation::with_details(
+                            SETTINGS_INVENTORY_REL_PATH,
+                            format!("extensions.{ext_id}.version"),
+                            ValidationCode::CrossFieldConflict,
+                            format!(
+                                "settings inventory is stale for '{ext_id}': built from version {}, lockfile pins {}; regenerate with `vsp --catalog . dev inventory --write`",
+                                rec.version, locked_ver
+                            ),
+                        ));
+                    }
+                } else if let Some(unc) = inventory.uncovered_extensions.get(ext_id) {
+                    if unc.locked_version.as_deref() != Some(locked_ver.as_str()) {
+                        out.violations.push(PolicyViolation::with_details(
+                            SETTINGS_INVENTORY_REL_PATH,
+                            format!("uncoveredExtensions.{ext_id}.lockedVersion"),
+                            ValidationCode::CrossFieldConflict,
+                            format!(
+                                "settings inventory is stale for uncovered extension '{ext_id}': recorded {}, lockfile pins {}; regenerate with `vsp --catalog . dev inventory --write`",
+                                unc.locked_version.as_deref().unwrap_or("<none>"),
+                                locked_ver
+                            ),
+                        ));
+                    }
+                } else {
+                    out.violations.push(PolicyViolation::with_details(
+                        SETTINGS_INVENTORY_REL_PATH,
+                        format!("extensions.{ext_id}"),
+                        ValidationCode::CrossFieldConflict,
+                        format!(
+                            "settings inventory is missing locked extension '{ext_id}@{locked_ver}'; regenerate with `vsp --catalog . dev inventory --write`"
+                        ),
+                    ));
+                }
+            } else if !inventory.extensions.contains_key(ext_id)
+                && !inventory.uncovered_extensions.contains_key(ext_id)
+            {
+                out.violations.push(PolicyViolation::with_details(
+                    SETTINGS_INVENTORY_REL_PATH,
+                    format!("extensions.{ext_id}"),
+                    ValidationCode::CrossFieldConflict,
+                    format!(
+                        "settings inventory is missing lockfile extension '{ext_id}'; regenerate with `vsp --catalog . dev inventory --write`"
+                    ),
+                ));
+            }
+        }
+
+        for ext_id in inventory
+            .extensions
+            .keys()
+            .chain(inventory.uncovered_extensions.keys())
+        {
+            if !lockfile.extensions.contains_key(ext_id) {
+                out.violations.push(PolicyViolation::with_details(
+                    SETTINGS_INVENTORY_REL_PATH,
+                    format!("extensions.{ext_id}"),
+                    ValidationCode::CrossFieldConflict,
+                    format!(
+                        "settings inventory records stale extension '{ext_id}' absent from vsp.lock.json; regenerate with `vsp --catalog . dev inventory --write`"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // 4. Pack setting key validation (warning mode until every pack extension is covered).
+    let mut pack_ext_ids: BTreeSet<String> = BTreeSet::new();
+    for def in catalog.modules.values() {
+        for ext_id in def
+            .manifest
+            .extensions
+            .workspace
+            .iter()
+            .chain(def.manifest.extensions.profile.iter())
+        {
+            pack_ext_ids.insert(ext_id.to_ascii_lowercase());
+        }
+    }
+    out.total_pack_extensions = pack_ext_ids.len();
+    out.covered_pack_extensions = pack_ext_ids
+        .iter()
+        .filter(|id| inventory.extensions.contains_key(*id))
+        .count();
+    out.pack_coverage_complete = inventory.is_pack_coverage_complete(&pack_ext_ids);
+
+    for def in catalog.modules.values() {
+        for (scope_name, rel_opt, map_opt) in [
+            (
+                "workspace",
+                &def.manifest.settings.workspace,
+                &def.workspace_settings,
+            ),
+            (
+                "profile",
+                &def.manifest.settings.profile,
+                &def.profile_settings,
+            ),
+        ] {
+            let (Some(rel), Some(map)) = (rel_opt, map_opt) else {
+                continue;
+            };
+            let src = module_settings_label(catalog, def, scope_name, rel);
+            let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+            for (top_key, val) in map {
+                if top_key.starts_with('[') && top_key.ends_with(']') {
+                    if let Some(inner) = val.as_object() {
+                        for inner_key in inner.keys() {
+                            if seen_keys.insert(inner_key.clone()) {
+                                check_inventory_pack_key(
+                                    inventory,
+                                    &def.manifest.id,
+                                    &src,
+                                    inner_key,
+                                    &format!("{top_key}.{inner_key}"),
+                                    &mut out,
+                                );
+                            }
+                        }
+                    }
+                } else if seen_keys.insert(top_key.clone()) {
+                    check_inventory_pack_key(
+                        inventory,
+                        &def.manifest.id,
+                        &src,
+                        top_key,
+                        top_key,
+                        &mut out,
+                    );
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn check_inventory_pack_key(
+    inventory: &SettingsInventoryManifest,
+    pack_id: &str,
+    src: &str,
+    setting_key: &str,
+    path_label: &str,
+    out: &mut SettingsInventoryAudit,
+) {
+    if inventory.declares_setting(setting_key) {
+        return;
+    }
+    out.unknown_keys
+        .push((pack_id.to_string(), setting_key.to_string()));
+    let issue = PolicyViolation::with_details(
+        src,
+        path_label,
+        ValidationCode::PolicyViolation,
+        format!(
+            "pack '{pack_id}' sets setting '{setting_key}' not declared in {SETTINGS_INVENTORY_REL_PATH} (baseline {})",
+            inventory.baseline_version
+        ),
+    );
+    if out.pack_coverage_complete {
+        out.violations.push(issue);
+    } else {
+        out.warnings.push(issue);
+    }
 }
 
 impl ValidationReport {
@@ -928,6 +1169,7 @@ fn validate_policy_manifest(catalog: &WorkspaceCatalog, violations: &mut Vec<Pol
 #[must_use]
 pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
     let mut violations = Vec::new();
+    let mut warnings = Vec::new();
     let mut checked_files = 0usize;
     let is_embedded = catalog.root == Path::new(EMBEDDED_ROOT_LABEL);
 
@@ -1110,9 +1352,18 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
     //    and forbidden bypass paths.
     validate_profiles_and_artifacts(catalog, &ux_keys, &mut violations);
 
+    // 9. Settings inventory integrity, lockfile/baseline currency, and pack key check
+    //    (warning mode until every pack extension is covered; hard failure on stale/tampered).
+    if let Some(inventory) = &catalog.settings_inventory {
+        let inv_audit = audit_settings_inventory(catalog, inventory);
+        violations.extend(inv_audit.violations);
+        warnings.extend(inv_audit.warnings);
+    }
+
     ValidationReport {
         checked_files,
         violations,
+        warnings,
     }
 }
 

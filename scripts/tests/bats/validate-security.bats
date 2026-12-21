@@ -772,3 +772,203 @@ EOF
   [[ "${status}" -eq 1 ]]
   [[ "${output}" == *"autonomy deny-list"* ]]
 }
+
+@test "validate-security: T1.4 lock detach claims exclusive destination without deleting or nesting colliding dirs" {
+  local_host="$(hostname 2>/dev/null || printf 'unknown')"
+
+  # Obtain a guaranteed confirmed-dead PID.
+  "${BASH}" -c 'exit 0' &
+  dead_pid=$!
+  wait "${dead_pid}"
+
+  # 1. Release detach collision: pre-existing legacy and slot-0 colliding dirs (read-only when non-root)
+  # must survive intact with zero nesting while release_lock succeeds via an exclusively claimed parent.
+  rel_root="${TEST_TMP}/t14-release-collision"
+  mkdir -p "${rel_root}"
+  lock_rel="${rel_root}/vsp.lock"
+  run --separate-stderr "${BASH}" -c '
+    set -euo pipefail
+    source "$1/common.sh"
+    lock_dir="$2"
+    acquire_lock "${lock_dir}" 5
+    legacy="${lock_dir}.release.$$"
+    slot0="${lock_dir}.release.$$.0"
+    mkdir -p "${legacy}" "${slot0}"
+    printf "keep-legacy\n" > "${legacy}/sentinel"
+    printf "keep-slot0\n" > "${slot0}/sentinel"
+    if [[ "$(id -u)" -ne 0 ]]; then
+      chmod 0555 "${legacy}" "${slot0}"
+    fi
+    release_lock "${lock_dir}"
+    if [[ "$(id -u)" -ne 0 ]]; then
+      chmod 0755 "${legacy}" "${slot0}"
+    fi
+    [[ ! -e "${lock_dir}" ]]
+    [[ "$(cat "${legacy}/sentinel")" == "keep-legacy" ]]
+    [[ "$(cat "${slot0}/sentinel")" == "keep-slot0" ]]
+    [[ ! -e "${legacy}/vsp.lock" && ! -e "${slot0}/vsp.lock" ]]
+    [[ ! -e "${lock_dir}.release.$$.1" ]]
+  ' _ "${LIB_DIR}" "${lock_rel}"
+  [[ "${status}" -eq 0 ]]
+
+  # 2. Stale-reap and reclaim-guard detach collisions: pre-existing .reap.* and .reclaim.release.* dirs
+  # survive intact with zero nesting while acquire_lock --break-stale-lock reclaims and releases cleanly.
+  reap_root="${TEST_TMP}/t14-reap-collision"
+  mkdir -p "${reap_root}"
+  lock_reap="${reap_root}/stale.lock"
+  mkdir -p "${lock_reap}"
+  printf '%s\n' "${dead_pid}" > "${lock_reap}/pid"
+  printf '%s\n' "${local_host}" > "${lock_reap}/host"
+  printf '2026-01-01T00:00:00Z\n' > "${lock_reap}/started_at"
+  printf 'dead.1.2\n' > "${lock_reap}/token"
+
+  run --separate-stderr "${BASH}" -c '
+    set -euo pipefail
+    source "$1/common.sh"
+    lock_dir="$2"
+    r_leg="${lock_dir}.reap.$$"
+    r_0="${lock_dir}.reap.$$.0"
+    g_leg="${lock_dir}.reclaim.release.$$"
+    g_0="${lock_dir}.reclaim.release.$$.0"
+    mkdir -p "${r_leg}" "${r_0}" "${g_leg}" "${g_0}"
+    printf "reap-leg\n" > "${r_leg}/sentinel"
+    printf "reap-0\n" > "${r_0}/sentinel"
+    printf "guard-leg\n" > "${g_leg}/sentinel"
+    printf "guard-0\n" > "${g_0}/sentinel"
+    if [[ "$(id -u)" -ne 0 ]]; then
+      chmod 0555 "${r_leg}" "${r_0}" "${g_leg}" "${g_0}"
+    fi
+    acquire_lock "${lock_dir}" 5 --break-stale-lock
+    [[ "$(cat "${lock_dir}/pid")" == "$$" ]]
+    release_lock "${lock_dir}"
+    if [[ "$(id -u)" -ne 0 ]]; then
+      chmod 0755 "${r_leg}" "${r_0}" "${g_leg}" "${g_0}"
+    fi
+    [[ ! -e "${lock_dir}" && ! -e "${lock_dir}.reclaim" ]]
+    [[ "$(cat "${r_leg}/sentinel")" == "reap-leg" ]]
+    [[ "$(cat "${r_0}/sentinel")" == "reap-0" ]]
+    [[ "$(cat "${g_leg}/sentinel")" == "guard-leg" ]]
+    [[ "$(cat "${g_0}/sentinel")" == "guard-0" ]]
+    [[ ! -e "${r_leg}/stale.lock" && ! -e "${r_0}/stale.lock" ]]
+    [[ ! -e "${g_leg}/stale.lock.reclaim" && ! -e "${g_0}/stale.lock.reclaim" ]]
+    [[ ! -e "${lock_dir}.reap.$$.1" && ! -e "${lock_dir}.reclaim.release.$$.1" ]]
+  ' _ "${LIB_DIR}" "${lock_reap}"
+  [[ "${status}" -eq 0 ]]
+
+  # 3. Symlink and dangling-symlink collisions at detach slots are never followed, deleted, or nested into.
+  sym_root="${TEST_TMP}/t14-symlink-collision"
+  mkdir -p "${sym_root}/victim-dir"
+  printf 'victim-intact\n' > "${sym_root}/victim-dir/sentinel"
+  lock_sym="${sym_root}/sym.lock"
+  run --separate-stderr "${BASH}" -c '
+    set -euo pipefail
+    source "$1/common.sh"
+    lock_dir="$2"
+    victim_dir="$3"
+    acquire_lock "${lock_dir}" 5
+    ln -s "${victim_dir}/does-not-exist" "${lock_dir}.release.$$.0"
+    ln -s "${victim_dir}" "${lock_dir}.release.$$.1"
+    release_lock "${lock_dir}"
+    [[ ! -e "${lock_dir}" ]]
+    [[ -L "${lock_dir}.release.$$.0" ]]
+    [[ -L "${lock_dir}.release.$$.1" ]]
+    [[ "$(cat "${victim_dir}/sentinel")" == "victim-intact" ]]
+    [[ ! -e "${victim_dir}/sym.lock" ]]
+    [[ ! -e "${lock_dir}.release.$$.2" ]]
+  ' _ "${LIB_DIR}" "${lock_sym}" "${sym_root}/victim-dir"
+  [[ "${status}" -eq 0 ]]
+
+  # 4. 64-slot saturation falls back cleanly to mktemp -d without touching slots 0..63 or leaking staging dirs.
+  sat_root="${TEST_TMP}/t14-slot-saturation"
+  mkdir -p "${sat_root}"
+  lock_sat="${sat_root}/sat.lock"
+  run --separate-stderr "${BASH}" -c '
+    set -euo pipefail
+    source "$1/common.sh"
+    lock_dir="$2"
+    acquire_lock "${lock_dir}" 5
+    i=0
+    while [[ "${i}" -lt 64 ]]; do
+      mkdir -p "${lock_dir}.release.$$.${i}"
+      printf "slot-%s\n" "${i}" > "${lock_dir}.release.$$.${i}/sentinel"
+      i=$((i + 1))
+    done
+    release_lock "${lock_dir}"
+    [[ ! -e "${lock_dir}" ]]
+    [[ "$(cat "${lock_dir}.release.$$.0/sentinel")" == "slot-0" ]]
+    [[ "$(cat "${lock_dir}.release.$$.63/sentinel")" == "slot-63" ]]
+    [[ ! -e "${lock_dir}.release.$$.0/sat.lock" && ! -e "${lock_dir}.release.$$.63/sat.lock" ]]
+    cnt="$(find "$3" -maxdepth 1 -name "sat.lock.release.*" | wc -l | tr -d " ")"
+    [[ "${cnt}" -eq 64 ]]
+  ' _ "${LIB_DIR}" "${lock_sat}" "${sat_root}"
+  [[ "${status}" -eq 0 ]]
+}
+
+@test "validate-security: T1.4 lock detach handles interrupted mv failures and fails closed when claim fails" {
+  # 1. Post-claim mv failure removes only the newly claimed staging parent, preserving pre-existing dirs and lock.
+  mvfail_root="${TEST_TMP}/t14-mv-fail"
+  mkdir -p "${mvfail_root}"
+  lock_mv="${mvfail_root}/mvfail.lock"
+  bad_mv_bin="${TEST_TMP}/t14-bad-mv-bin"
+  mkdir -p "${bad_mv_bin}"
+  cat > "${bad_mv_bin}/mv" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+  chmod 0755 "${bad_mv_bin}/mv"
+
+  run --separate-stderr "${BASH}" -c '
+    set -euo pipefail
+    source "$1/common.sh"
+    lock_dir="$2"
+    bad_mv="$3"
+    acquire_lock "${lock_dir}" 5
+    mkdir -p "${lock_dir}.release.$$.0"
+    printf "keep-0\n" > "${lock_dir}.release.$$.0/sentinel"
+    PATH="${bad_mv}:${PATH}" release_lock "${lock_dir}"
+    [[ -d "${lock_dir}" && "$(cat "${lock_dir}/pid")" == "$$" ]]
+    [[ "$(cat "${lock_dir}.release.$$.0/sentinel")" == "keep-0" ]]
+    [[ ! -e "${lock_dir}.release.$$.1" ]]
+    # Cleanup with real mv succeeds afterwards.
+    release_lock "${lock_dir}"
+    [[ ! -e "${lock_dir}" ]]
+    [[ "$(cat "${lock_dir}.release.$$.0/sentinel")" == "keep-0" ]]
+  ' _ "${LIB_DIR}" "${lock_mv}" "${bad_mv_bin}"
+  [[ "${status}" -eq 0 ]]
+
+  # 2. If exclusive detach claim fails (mkdir + mktemp fail), release_lock fails closed without deleting anything.
+  fail_claim_bin="${TEST_TMP}/t14-fail-claim-bin"
+  mkdir -p "${fail_claim_bin}"
+  cat > "${fail_claim_bin}/mkdir" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+  cat > "${fail_claim_bin}/mktemp" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+  chmod 0755 "${fail_claim_bin}/mkdir" "${fail_claim_bin}/mktemp"
+
+  claimfail_root="${TEST_TMP}/t14-claim-fail"
+  mkdir -p "${claimfail_root}"
+  lock_cf="${claimfail_root}/cf.lock"
+  run --separate-stderr "${BASH}" -c '
+    set -euo pipefail
+    source "$1/common.sh"
+    lock_dir="$2"
+    fail_bin="$3"
+    acquire_lock "${lock_dir}" 5
+    mkdir -p "${lock_dir}.release.$$"
+    printf "keep-preexisting\n" > "${lock_dir}.release.$$/sentinel"
+    if PATH="${fail_bin}:${PATH}" release_lock "${lock_dir}"; then
+      exit 99
+    fi
+    [[ -d "${lock_dir}" && "$(cat "${lock_dir}/pid")" == "$$" ]]
+    [[ "$(cat "${lock_dir}.release.$$/sentinel")" == "keep-preexisting" ]]
+    [[ ! -e "${lock_dir}.release.$$/cf.lock" ]]
+    release_lock "${lock_dir}"
+    [[ ! -e "${lock_dir}" ]]
+  ' _ "${LIB_DIR}" "${lock_cf}" "${fail_claim_bin}"
+  [[ "${status}" -eq 0 ]]
+  [[ "${stderr}" == *"failed to claim detach directory"* ]]
+}

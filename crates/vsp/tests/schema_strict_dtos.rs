@@ -688,6 +688,7 @@ fn policy_violation_supports_optional_path_code_and_validation_issue_bridge() {
     let mut report = ValidationReport {
         checked_files: 1,
         violations: Vec::new(),
+        warnings: Vec::new(),
     };
     report.push_issue(issue);
     assert_eq!(report.violations.len(), 1);

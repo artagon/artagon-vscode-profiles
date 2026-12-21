@@ -488,13 +488,44 @@ EOF
   [[ "${saw_self}" -eq 1 && "${saw_target}" -eq 0 ]]
 }
 
+# Exclusively claim a fresh staging parent directory on the same filesystem as
+# the target lock directory using atomic `mkdir` + O_CREAT|O_EXCL claim file
+# (`_try_claim_dir`). Moving a lock directory to `"${stage_dir}/lock"` guarantees
+# the leaf destination does not exist (so POSIX `mv` can never nest the lock inside
+# a pre-existing directory) and never runs `rm -rf` on an unowned path.
+_claim_detach_parent() {
+  local base_prefix="${1}"
+  [[ -n "${base_prefix}" && "${base_prefix}" != "/" ]] || return 1
+  local attempt=0
+  local candidate=""
+  while [[ "${attempt}" -lt 64 ]]; do
+    candidate="${base_prefix}.${attempt}"
+    if [[ ! -e "${candidate}" && ! -L "${candidate}" ]] \
+       && _try_claim_dir "${candidate}" ".detach_claim"; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+    attempt=$((attempt + 1))
+  done
+  candidate="$(mktemp -d "${base_prefix}.XXXXXX" 2>/dev/null || true)"
+  if [[ -n "${candidate}" && -d "${candidate}" && ! -L "${candidate}" ]]; then
+    printf '%s\n' "${candidate}"
+    return 0
+  fi
+  return 1
+}
+
 # Atomically detach and remove a lock directory only when owned by $$.
 # Pass allow_uninit=1 ONLY from acquire_lock rollback after _try_claim_dir succeeded
 # and _write_lock_metadata failed before pid was populated.
 _cleanup_owned_lock_dir() {
   local lock_dir="${1}"
   local allow_uninit="${2:-0}"
-  [[ -d "${lock_dir}" ]] || return 0
+  while [[ "${lock_dir}" == */ && "${lock_dir}" != "/" ]]; do
+    lock_dir="${lock_dir%/}"
+  done
+  [[ -n "${lock_dir}" && "${lock_dir}" != "/" ]] || return 1
+  [[ -d "${lock_dir}" && ! -L "${lock_dir}" ]] || return 0
   local cur_pid
   cur_pid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
   if [[ -n "${cur_pid}" ]]; then
@@ -502,20 +533,26 @@ _cleanup_owned_lock_dir() {
   elif [[ "${allow_uninit}" -ne 1 ]]; then
     return 0
   fi
-  local rel_dir="${lock_dir}.release.$$"
-  rm -rf "${rel_dir}" 2>/dev/null || true
+  local rel_stage=""
+  if ! rel_stage="$(_claim_detach_parent "${lock_dir}.release.$$")"; then
+    printf 'warning: lock: failed to claim detach directory for %s\n' "${lock_dir}" >&2
+    return 1
+  fi
+  local rel_dir="${rel_stage}/lock"
   if mv "${lock_dir}" "${rel_dir}" 2>/dev/null; then
     local moved_pid
     moved_pid="$(cat "${rel_dir}/pid" 2>/dev/null || true)"
     if [[ "${moved_pid}" == "$$" ]] || [[ -z "${moved_pid}" && "${allow_uninit}" -eq 1 ]]; then
-      rm -rf "${rel_dir}"
+      rm -rf "${rel_stage}"
     else
       printf 'warning: lock: unexpected owner pid=%s during release cleanup of %s\n' \
         "${moved_pid:-unknown}" "${lock_dir}" >&2
-      if [[ ! -e "${lock_dir}" ]]; then
-        mv "${rel_dir}" "${lock_dir}" 2>/dev/null || true
+      if [[ ! -e "${lock_dir}" && ! -L "${lock_dir}" ]] && mv "${rel_dir}" "${lock_dir}" 2>/dev/null; then
+        rm -rf "${rel_stage}" 2>/dev/null || true
       fi
     fi
+  else
+    rm -rf "${rel_stage}" 2>/dev/null || true
   fi
 }
 
@@ -523,6 +560,10 @@ _cleanup_owned_lock_dir() {
 # Usage: acquire_lock <lock_dir> [timeout_secs] [--break-stale-lock]
 acquire_lock() {
   local lock_dir="${1}"
+  while [[ "${lock_dir}" == */ && "${lock_dir}" != "/" ]]; do
+    lock_dir="${lock_dir%/}"
+  done
+  [[ -n "${lock_dir}" && "${lock_dir}" != "/" ]] || return 1
   local timeout="${2:-10}"
   local break_stale=0
   if [[ "${3:-}" == "--break-stale-lock" || "${ARTAGON_VSCODE_BREAK_STALE_LOCK:-0}" == "1" ]]; then
@@ -538,19 +579,19 @@ acquire_lock() {
   while true; do
     if _try_claim_dir "${lock_dir}" "pid"; then
       if ! _write_lock_metadata "${lock_dir}"; then
-        _cleanup_owned_lock_dir "${lock_dir}" 1
+        _cleanup_owned_lock_dir "${lock_dir}" 1 || true
         return 1
       fi
       return 0
     fi
 
-    if [[ "${break_stale}" -eq 1 && -s "${lock_dir}/pid" && -s "${lock_dir}/host" ]]; then
+    if [[ "${break_stale}" -eq 1 && ! -L "${lock_dir}" && -s "${lock_dir}/pid" && -s "${lock_dir}/host" ]]; then
       # Serialize stale-lock reclamation atomically under a secondary reclaim guard
       # so two concurrent reclaimers can never race and move a newly acquired owner's lock.
       if _try_claim_dir "${reclaim_guard}" "owner"; then
         local acquired_after_reap=0
         local owner_pid owner_host owner_ts owner_tok my_host
-        if [[ -s "${lock_dir}/pid" && -s "${lock_dir}/host" ]]; then
+        if [[ ! -L "${lock_dir}" && -s "${lock_dir}/pid" && -s "${lock_dir}/host" ]]; then
           owner_pid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
           owner_host="$(cat "${lock_dir}/host" 2>/dev/null || true)"
           owner_ts="$(cat "${lock_dir}/started_at" 2>/dev/null || true)"
@@ -572,47 +613,56 @@ acquire_lock() {
                && "${recheck_host}" == "${owner_host}" \
                && "${recheck_ts}" == "${owner_ts}" \
                && "${recheck_tok}" == "${owner_tok}" ]]; then
-              local reap_dir="${lock_dir}.reap.$$"
-              rm -rf "${reap_dir}" 2>/dev/null || true
-              if mv "${lock_dir}" "${reap_dir}" 2>/dev/null; then
-                local reaped_pid reaped_host reaped_ts reaped_tok
-                reaped_pid="$(cat "${reap_dir}/pid" 2>/dev/null || true)"
-                reaped_host="$(cat "${reap_dir}/host" 2>/dev/null || true)"
-                reaped_ts="$(cat "${reap_dir}/started_at" 2>/dev/null || true)"
-                reaped_tok="$(cat "${reap_dir}/token" 2>/dev/null || true)"
-                if [[ "${reaped_pid}" == "${owner_pid}" \
-                   && "${reaped_host}" == "${owner_host}" \
-                   && "${reaped_ts}" == "${owner_ts}" \
-                   && "${reaped_tok}" == "${owner_tok}" ]]; then
-                  # Re-claim lock_dir BEFORE deleting reap_dir to minimize the empty-slot window.
-                  if _try_claim_dir "${lock_dir}" "pid"; then
-                    if _write_lock_metadata "${lock_dir}"; then
-                      acquired_after_reap=1
-                    else
-                      _cleanup_owned_lock_dir "${lock_dir}" 1
+              local reap_stage=""
+              if reap_stage="$(_claim_detach_parent "${lock_dir}.reap.$$")"; then
+                local reap_dir="${reap_stage}/lock"
+                if mv "${lock_dir}" "${reap_dir}" 2>/dev/null; then
+                  local reaped_pid reaped_host reaped_ts reaped_tok
+                  reaped_pid="$(cat "${reap_dir}/pid" 2>/dev/null || true)"
+                  reaped_host="$(cat "${reap_dir}/host" 2>/dev/null || true)"
+                  reaped_ts="$(cat "${reap_dir}/started_at" 2>/dev/null || true)"
+                  reaped_tok="$(cat "${reap_dir}/token" 2>/dev/null || true)"
+                  if [[ "${reaped_pid}" == "${owner_pid}" \
+                     && "${reaped_host}" == "${owner_host}" \
+                     && "${reaped_ts}" == "${owner_ts}" \
+                     && "${reaped_tok}" == "${owner_tok}" ]]; then
+                    # Re-claim lock_dir BEFORE deleting reap_stage to minimize the empty-slot window.
+                    if _try_claim_dir "${lock_dir}" "pid"; then
+                      if _write_lock_metadata "${lock_dir}"; then
+                        acquired_after_reap=1
+                      else
+                        _cleanup_owned_lock_dir "${lock_dir}" 1 || true
+                      fi
+                    fi
+                    echo "lock: removing confirmed-dead stale lock (pid=${owner_pid}): ${lock_dir}" >&2
+                    rm -rf "${reap_stage}"
+                  else
+                    # External actor replaced lock_dir between recheck and mv; never nest reap_dir
+                    # inside an existing replacement lock_dir.
+                    printf 'warning: lock: unexpected owner during stale reclaim (expected pid=%s, moved pid=%s): %s\n' \
+                      "${owner_pid}" "${reaped_pid:-unknown}" "${lock_dir}" >&2
+                    if [[ ! -e "${lock_dir}" && ! -L "${lock_dir}" ]] && mv "${reap_dir}" "${lock_dir}" 2>/dev/null; then
+                      rm -rf "${reap_stage}" 2>/dev/null || true
                     fi
                   fi
-                  echo "lock: removing confirmed-dead stale lock (pid=${owner_pid}): ${lock_dir}" >&2
-                  rm -rf "${reap_dir}"
                 else
-                  # External actor replaced lock_dir between recheck and mv; never nest reap_dir
-                  # inside an existing replacement lock_dir.
-                  printf 'warning: lock: unexpected owner during stale reclaim (expected pid=%s, moved pid=%s): %s\n' \
-                    "${owner_pid}" "${reaped_pid:-unknown}" "${lock_dir}" >&2
-                  if [[ ! -e "${lock_dir}" ]]; then
-                    mv "${reap_dir}" "${lock_dir}" 2>/dev/null || true
-                  fi
+                  rm -rf "${reap_stage}" 2>/dev/null || true
                 fi
+              else
+                printf 'warning: lock: failed to claim reap detach directory for %s\n' "${lock_dir}" >&2
               fi
             fi
           fi
         fi
         # Atomically detach reclaim_guard with `owner` still intact before removing it,
         # so a delayed non-exclusive mkdir loser can never claim a half-torn-down guard.
-        local guard_rel="${reclaim_guard}.release.$$"
-        rm -rf "${guard_rel}" 2>/dev/null || true
-        if mv "${reclaim_guard}" "${guard_rel}" 2>/dev/null; then
-          rm -rf "${guard_rel}" 2>/dev/null || true
+        local guard_stage=""
+        if guard_stage="$(_claim_detach_parent "${reclaim_guard}.release.$$")"; then
+          mv "${reclaim_guard}" "${guard_stage}/lock" 2>/dev/null || true
+          rm -rf "${guard_stage}" 2>/dev/null || true
+        else
+          printf 'warning: lock: failed to claim detach directory for reclaim guard %s\n' \
+            "${reclaim_guard}" >&2
         fi
         if [[ "${acquired_after_reap}" -eq 1 ]]; then
           return 0
@@ -640,7 +690,11 @@ acquire_lock() {
 # Atomically detach and remove lock directory only when owned by this PID.
 release_lock() {
   local lock_dir="${1}"
-  [[ -d "${lock_dir}" ]] || return 0
+  while [[ "${lock_dir}" == */ && "${lock_dir}" != "/" ]]; do
+    lock_dir="${lock_dir%/}"
+  done
+  [[ -n "${lock_dir}" && "${lock_dir}" != "/" ]] || return 1
+  [[ -d "${lock_dir}" && ! -L "${lock_dir}" ]] || return 0
   local owner_pid
   owner_pid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
   if [[ "${owner_pid}" == "$$" ]]; then

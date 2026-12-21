@@ -22,7 +22,7 @@ use garde::Validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use serde_with::{serde_as, DefaultOnNull};
+use serde_with::{serde_as, skip_serializing_none, DefaultOnNull};
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::jsonc::{parse_jsonc_bytes, parse_strict_json_bytes_typed};
@@ -33,7 +33,7 @@ use crate::model::{
     PublishersManifest, RawDetectSpecDto, ScopedOverrides, SettingScopeSpec, SettingScopesManifest,
     TypedJsonValue, UxPreset, WorkspaceCatalog,
 };
-use crate::resolver::recursive_object_multiply;
+use crate::resolver::{recursive_object_multiply, sha256_hex, to_canonical_json_string};
 use crate::settings::RuntimeSettings;
 use crate::types::{
     ExtensionId, HostPlatform, MarketplaceVsixUrl, PackId, PublisherId, Rfc3339Timestamp,
@@ -59,6 +59,344 @@ const REQUIRED_SNAPSHOT_FILES: &[&str] = &[
     "presets.jsonc",
     "vsp.lock.json",
 ];
+
+/// Repository-relative path to the checked-in VS Code + locked extension settings inventory.
+pub const SETTINGS_INVENTORY_REL_PATH: &str = "catalog/settings-inventory.json";
+
+/// Supported schema format version for `catalog/settings-inventory.json`.
+pub const SETTINGS_INVENTORY_SCHEMA_VERSION: u32 = 1;
+
+fn deserialize_optional_json_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// Compact schema metadata for a single VS Code core or extension setting key captured into
+/// `catalog/settings-inventory.json`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct InventorySettingEntry {
+    /// Declared default JSON value, when statically extractable from the manifest or bundle.
+    #[serde(default, deserialize_with = "deserialize_optional_json_value")]
+    pub default: Option<Value>,
+    /// Declared allowed literal enum values, when specified by the schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#enum: Option<Vec<Value>>,
+    /// Declared VS Code configuration scope (`application`, `machine`, `application-machine`,
+    /// `window`, `resource`, `language-overridable`, or `machine-overridable`).
+    pub scope: Option<String>,
+    /// Provenance label (`"core"`, `"builtin:<ext>"`, or `"extension:<id>"`).
+    pub source: Option<String>,
+    /// Declared JSON Schema type (`"boolean"`, `"string"`, `"number"`, `"integer"`, `"array"`,
+    /// `"object"`, or comma-joined multi-type).
+    pub r#type: Option<String>,
+}
+
+/// Strict wire DTO for a covered extension manifest entry in `catalog/settings-inventory.json`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawInventoryExtensionDto {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    keybinding_commands: Vec<String>,
+    manifest_sha256: String,
+    settings: BTreeMap<String, InventorySettingEntry>,
+    source: String,
+    tier: u8,
+    version: String,
+}
+
+/// Covered extension manifest entry inside [`SettingsInventoryManifest::extensions`].
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct InventoryExtensionRecord {
+    /// Command identifiers bound in `contributes.keybindings` for Group 8 conflict analysis.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keybinding_commands: Vec<String>,
+    /// Lowercase 64-hex SHA-256 digest of the raw `package.json` manifest bytes.
+    pub manifest_sha256: Sha256Hex,
+    /// Setting keys declared by `contributes.configuration` in the manifest.
+    pub settings: BTreeMap<String, InventorySettingEntry>,
+    /// Acquisition provenance (`"vsix-cache"`, `"installed-extension"`, or `"marketplace-manifest"`).
+    pub source: String,
+    /// Lock tier recorded in `vsp.lock.json` (`1`, `2`, or `3`).
+    pub tier: u8,
+    /// Exact extension version from `package.json` (must match `vsp.lock.json` for Tiers 1–2).
+    pub version: String,
+}
+
+/// Explicit coverage gap record for a locked extension whose manifest was not captured into
+/// `catalog/settings-inventory.json`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct UncoveredExtensionRecord {
+    /// Exact locked version from `vsp.lock.json`, when pinned (Tiers 1–2).
+    pub locked_version: Option<String>,
+    /// Machine-readable reason the manifest could not be captured locally.
+    pub reason: String,
+    /// Lock tier recorded in `vsp.lock.json` (`1`, `2`, or `3`).
+    pub tier: u8,
+}
+
+/// Baseline default keybinding record captured from the VS Code app bundle for Group 8
+/// keybinding conflict analysis.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct InventoryKeybindingEntry {
+    /// Command identifier (for example `"editor.action.revealDefinition"`).
+    pub command: String,
+    /// Default keybinding chord, when declared.
+    pub key: Option<String>,
+    /// macOS keybinding chord, when declared.
+    pub mac: Option<String>,
+    /// Provenance label (`"core"` or `"builtin:<ext>"`).
+    pub source: String,
+    /// Optional VS Code `when` context expression.
+    pub when: Option<String>,
+}
+
+/// Strict wire DTO parsed from `catalog/settings-inventory.json` prior to validating domain
+/// newtypes (`SemverVersion`, `Sha256Hex`) and recomputing `contentSha256`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawSettingsInventoryDto {
+    version: u32,
+    baseline_version: String,
+    #[serde(default)]
+    baseline_commit: Option<String>,
+    platform: String,
+    source: String,
+    content_sha256: String,
+    #[serde(default)]
+    builtin_languages: Vec<String>,
+    #[serde(default)]
+    default_keybindings: Vec<InventoryKeybindingEntry>,
+    core_settings: BTreeMap<String, InventorySettingEntry>,
+    extensions: BTreeMap<String, RawInventoryExtensionDto>,
+    #[serde(default)]
+    uncovered_extensions: BTreeMap<String, UncoveredExtensionRecord>,
+}
+
+/// Checked-in primary-source settings inventory (`catalog/settings-inventory.json`) built
+/// from the baseline VS Code app bundle and locked extension manifests.
+///
+/// Self-verifies offline via [`Self::content_sha256`] in both embedded and `--catalog` loaders
+/// so tampered inventory payloads fail closed immediately.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SettingsInventoryManifest {
+    /// Inventory schema format version (always [`SETTINGS_INVENTORY_SCHEMA_VERSION`] = `1`).
+    pub version: u32,
+    /// Target VS Code baseline semantic version this inventory was built from (e.g. `"1.151.0"`).
+    pub baseline_version: SemverVersion,
+    /// Optional VS Code commit SHA recorded from the app bundle `product.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_commit: Option<String>,
+    /// Host platform on which the inventory was captured (for example `"darwin-arm64"`).
+    pub platform: String,
+    /// Provenance summary of the primary sources used to construct this inventory.
+    pub source: String,
+    /// Lowercase 64-hex SHA-256 digest of the canonical payload (all fields except `contentSha256`).
+    pub content_sha256: Sha256Hex,
+    /// Sorted built-in language identifiers declared by the baseline VS Code app bundle.
+    #[serde(default)]
+    pub builtin_languages: Vec<String>,
+    /// Baseline default keybindings captured from VS Code core and built-in extensions.
+    #[serde(default)]
+    pub default_keybindings: Vec<InventoryKeybindingEntry>,
+    /// Setting keys declared by VS Code core workbench and built-in extensions.
+    pub core_settings: BTreeMap<String, InventorySettingEntry>,
+    /// Covered extension manifests keyed by lowercase extension ID (`publisher.name`).
+    pub extensions: BTreeMap<String, InventoryExtensionRecord>,
+    /// Locked/catalog extensions not captured into [`Self::extensions`] (explicit disclosure).
+    #[serde(default)]
+    pub uncovered_extensions: BTreeMap<String, UncoveredExtensionRecord>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsInventoryDigestPayload<'a> {
+    version: u32,
+    baseline_version: &'a SemverVersion,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baseline_commit: Option<&'a str>,
+    platform: &'a str,
+    source: &'a str,
+    builtin_languages: &'a [String],
+    default_keybindings: &'a [InventoryKeybindingEntry],
+    core_settings: &'a BTreeMap<String, InventorySettingEntry>,
+    extensions: &'a BTreeMap<String, InventoryExtensionRecord>,
+    uncovered_extensions: &'a BTreeMap<String, UncoveredExtensionRecord>,
+}
+
+impl SettingsInventoryManifest {
+    /// Computes the canonical lowercase 64-hex SHA-256 integrity digest over all fields except
+    /// [`Self::content_sha256`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::Operational`] if canonical JSON serialization fails.
+    pub fn compute_content_sha256(&self) -> VspResult<Sha256Hex> {
+        let payload = SettingsInventoryDigestPayload {
+            version: self.version,
+            baseline_version: &self.baseline_version,
+            baseline_commit: self.baseline_commit.as_deref(),
+            platform: &self.platform,
+            source: &self.source,
+            builtin_languages: &self.builtin_languages,
+            default_keybindings: &self.default_keybindings,
+            core_settings: &self.core_settings,
+            extensions: &self.extensions,
+            uncovered_extensions: &self.uncovered_extensions,
+        };
+        let json = to_canonical_json_string(&payload)?;
+        let digest = sha256_hex(json.as_bytes());
+        Sha256Hex::try_new(digest).map_err(Into::into)
+    }
+
+    /// Recomputes and updates [`Self::content_sha256`] in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::Operational`] if canonical JSON serialization fails.
+    pub fn seal_content_sha256(&mut self) -> VspResult<()> {
+        self.content_sha256 = self.compute_content_sha256()?;
+        Ok(())
+    }
+
+    /// Returns `true` when [`Self::content_sha256`] matches the recomputed canonical payload digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VspError::Operational`] if canonical JSON serialization fails.
+    pub fn verify_digest(&self) -> VspResult<bool> {
+        Ok(self.compute_content_sha256()? == self.content_sha256)
+    }
+
+    /// Returns `true` if `key` is declared by either baseline VS Code ([`Self::core_settings`])
+    /// or any covered extension manifest in [`Self::extensions`].
+    #[must_use]
+    pub fn declares_setting(&self, key: &str) -> bool {
+        self.core_settings.contains_key(key)
+            || self
+                .extensions
+                .values()
+                .any(|ext| ext.settings.contains_key(key))
+    }
+
+    /// Looks up the [`InventorySettingEntry`] for `key` across baseline VS Code and covered
+    /// extension manifests.
+    #[must_use]
+    pub fn lookup_setting(&self, key: &str) -> Option<&InventorySettingEntry> {
+        if let Some(entry) = self.core_settings.get(key) {
+            return Some(entry);
+        }
+        self.extensions
+            .values()
+            .find_map(|ext| ext.settings.get(key))
+    }
+
+    /// Returns `true` when every lowercase extension ID in `pack_extension_ids` has a covered
+    /// manifest in [`Self::extensions`].
+    #[must_use]
+    pub fn is_pack_coverage_complete(&self, pack_extension_ids: &BTreeSet<String>) -> bool {
+        pack_extension_ids
+            .iter()
+            .all(|id| self.extensions.contains_key(id))
+    }
+}
+
+/// Strictly parses and verifies a `catalog/settings-inventory.json` payload offline.
+///
+/// Rejects malformed JSON, unknown fields, unsupported schema versions, empty platform/source
+/// bindings, and tampered `contentSha256` digests.
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] (exit `1`) if JSON parsing fails or `contentSha256`
+/// does not match the recomputed payload digest, or [`VspError::UsageOrConfig`] (exit `4`)
+/// on schema version or metadata validation errors.
+pub fn parse_settings_inventory_bytes(
+    bytes: &[u8],
+    source_label: &str,
+) -> VspResult<SettingsInventoryManifest> {
+    let raw: RawSettingsInventoryDto =
+        parse_strict_json_bytes_typed(bytes, source_label, ErrorClass::Config)?;
+    if raw.version != SETTINGS_INVENTORY_SCHEMA_VERSION {
+        return Err(VspError::UsageOrConfig(format!(
+            "{source_label}: unsupported settings inventory schema version {} (expected {SETTINGS_INVENTORY_SCHEMA_VERSION})",
+            raw.version
+        )));
+    }
+    if raw.platform.trim().is_empty() {
+        return Err(VspError::UsageOrConfig(format!(
+            "{source_label}: platform must not be empty"
+        )));
+    }
+    if raw.source.trim().is_empty() {
+        return Err(VspError::UsageOrConfig(format!(
+            "{source_label}: source must not be empty"
+        )));
+    }
+    let baseline_version = SemverVersion::parse(&raw.baseline_version).map_err(|err| {
+        VspError::UsageOrConfig(format!(
+            "{source_label}: invalid baselineVersion '{}': {err}",
+            raw.baseline_version
+        ))
+    })?;
+    let content_sha256 = Sha256Hex::try_new(raw.content_sha256).map_err(|err| {
+        VspError::Operational(format!("{source_label}: invalid contentSha256: {err}"))
+    })?;
+
+    let mut extensions = BTreeMap::new();
+    for (ext_id, ext_dto) in raw.extensions {
+        let manifest_sha256 = Sha256Hex::try_new(ext_dto.manifest_sha256).map_err(|err| {
+            VspError::Operational(format!(
+                "{source_label}: invalid manifestSha256 for '{ext_id}': {err}"
+            ))
+        })?;
+        extensions.insert(
+            ext_id,
+            InventoryExtensionRecord {
+                keybinding_commands: ext_dto.keybinding_commands,
+                manifest_sha256,
+                settings: ext_dto.settings,
+                source: ext_dto.source,
+                tier: ext_dto.tier,
+                version: ext_dto.version,
+            },
+        );
+    }
+
+    let manifest = SettingsInventoryManifest {
+        version: raw.version,
+        baseline_version,
+        baseline_commit: raw.baseline_commit,
+        platform: raw.platform,
+        source: raw.source,
+        content_sha256,
+        builtin_languages: raw.builtin_languages,
+        default_keybindings: raw.default_keybindings,
+        core_settings: raw.core_settings,
+        extensions,
+        uncovered_extensions: raw.uncovered_extensions,
+    };
+
+    let expected = manifest.compute_content_sha256()?;
+    if expected != manifest.content_sha256 {
+        return Err(VspError::Operational(format!(
+            "{source_label}: contentSha256 integrity check failed (recorded={}, computed={expected}); file appears tampered or hand-edited — regenerate with `vsp --catalog . dev inventory --write`",
+            manifest.content_sha256
+        )));
+    }
+    Ok(manifest)
+}
 
 /// Declarative settings and extension keys retired when switching to a mutually exclusive pack.
 #[serde_as]
@@ -1526,6 +1864,27 @@ fn read_external_v2_snapshot(root: &Path) -> VspResult<(PathBuf, BTreeMap<String
         files.insert(rel.to_string(), bytes);
     }
 
+    let inv_abs = canon_root.join(SETTINGS_INVENTORY_REL_PATH);
+    if let Ok(meta) = fs::symlink_metadata(&inv_abs) {
+        if meta.file_type().is_symlink() {
+            return Err(VspError::SafetyRefusal(format!(
+                "refusing symlink at '{SETTINGS_INVENTORY_REL_PATH}' in {}",
+                canon_root.display()
+            )));
+        }
+        let canon = verify_inside_root(&canon_root, &inv_abs)?;
+        if !canon.is_file() {
+            return Err(VspError::UsageOrConfig(format!(
+                "expected regular file at '{SETTINGS_INVENTORY_REL_PATH}' in {}",
+                canon_root.display()
+            )));
+        }
+        let bytes = fs::read(&canon).map_err(|err| {
+            VspError::Operational(format!("failed to read {}: {err}", canon.display()))
+        })?;
+        files.insert(SETTINGS_INVENTORY_REL_PATH.to_string(), bytes);
+    }
+
     let packs_dir = canon_root.join("packs");
     if !packs_dir.exists() {
         return Err(VspError::UsageOrConfig(format!(
@@ -1909,6 +2268,14 @@ fn load_catalog_from_slices(
     let profiles = resolve_presets_map(&raw_presets, &modules)?;
     validate_legacy_aliases(&raw_presets.legacy_aliases, &profiles)?;
 
+    let settings_inventory = match files.get(SETTINGS_INVENTORY_REL_PATH).copied() {
+        Some(inv_bytes) => Some(parse_settings_inventory_bytes(
+            inv_bytes,
+            SETTINGS_INVENTORY_REL_PATH,
+        )?),
+        None => None,
+    };
+
     let catalog = WorkspaceCatalog {
         root: root_label,
         defaults: DefaultsManifest {
@@ -1935,6 +2302,7 @@ fn load_catalog_from_slices(
         retire_on_switch,
         lockfile: Some(lockfile),
         group_order: raw_exts.group_order,
+        settings_inventory,
     };
 
     Ok(LoadedCatalogParts {

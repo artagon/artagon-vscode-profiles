@@ -5,7 +5,7 @@
 //!
 //! # Architecture
 //!
-//! - [`exit_codes`]: Canonical exit codes (`0..=7`) and structured [`VspError`](exit_codes::VspError).
+//! - [`exit_codes`]: Canonical exit codes (`0..=7`), structured [`VspError`](exit_codes::VspError), and shared `BrokenPipe`-safe stdout writers.
 //! - [`types`]: Validated domain newtypes (`nutype` + thin wrappers), [`SecretString`](types::SecretString) + URL userinfo redaction, RFC 3339 timestamps, and Draft 2020-12 JSON Schema support.
 //! - [`validation`]: Path-indexed multi-error validation diagnostics bridging `serde_path_to_error` and `garde::Report` with `Safety(5) > Config(4) > Operational(1)` precedence.
 //! - [`settings`]: Typed `envconfig`-backed [`RuntimeSettings`](settings::RuntimeSettings) consolidating all 21 runtime environment variables.
@@ -14,7 +14,7 @@
 //! - [`model`]: Typed catalog, module, profile recipe, extension, and bundle structs.
 //! - [`legacy_loader`]: Offline reader for `catalog/`, `modules/`, and `profiles/` using strict JSONC parsing.
 //! - [`schema_loader`]: Consolidated v2.2 schema loader supporting embedded build snapshots and explicit catalog directories.
-//! - [`resolver`]: Topological DAG module resolver, deterministic settings/extensions/tasks compiler, and `dev dist`.
+//! - [`resolver`]: Topological DAG module resolver, deterministic settings/extensions/tasks compiler, `dev dist`, and golden snapshot/diff compiler.
 //! - [`policy`]: Nested-safe autonomy deny-list, Marketplace VSIX URL/pin checks, scope checks, collision detection, and UX symmetry.
 //! - [`detect`]: Strictly read-only data-driven workspace toolchain detector.
 //! - [`vscode`]: VS Code store resolver, `storage.json` reader, and `code --list-extensions` observer.
@@ -26,7 +26,7 @@
 //! - [`sync`]: Unified mutating `vsp sync` engine for profiles, workspaces, Default user settings, bundle imports, and emergency sweeps.
 //! - [`open`]: Single-window `--user-data-dir`-aware `vsp open` (alias `use`) launcher with `--sync` convergence.
 //! - [`doctor`]: Read-only environment, catalog, Default-profile security, provenance, user-config, and live VS Code auditor.
-//! - [`dev_ops`]: Maintainer workflows (`dev pins`, `dev compat`, `dev docs`, `dev hooks`).
+//! - [`dev_ops`]: Maintainer workflows (`dev pins`, `dev compat`, `dev docs`, `dev golden`, `dev inventory`, `dev hooks`).
 //! - [`user_config`]: Personal `${XDG_CONFIG_HOME:-~/.config}/vsp/config.jsonc` loader (defaults, custom profiles, exact-ID extra extensions) and `vsp init` starter writer.
 //! - [`self_ops`]: `vsp self {path, install, uninstall, update}` symbolic-link installer and offline upgrade guidance.
 //! - [`compat_vspcli`]: Legacy `vspcli` command-line translation with legacy exit codes.

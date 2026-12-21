@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -18,15 +20,19 @@ use crate::policy::validate_repository;
 use crate::provenance::{load_profile_provenance, ProfileProvenance};
 use crate::schema_loader::{LockEntry, LockEntryStatus, Tier1Lock, Tier2Lock};
 use crate::settings::RuntimeSettings;
-use crate::types::ProfileName;
+use crate::types::{CleanSemver, ProfileName};
 use crate::user_config::{ExtensionTrustTier, UserConfig, UserOverlay, USER_UNLOCKED_LABEL};
 use crate::vscode::{
     find_code_binary, list_installed_extensions, list_storage_profiles,
-    resolve_vscode_store_with_settings, InstalledExtension,
+    resolve_vscode_store_with_settings, run_code_command, InstalledExtension,
 };
 use crate::vsix::{load_lockfile_strict, MAX_VSIX_WORKERS};
 
 const OPTIONAL_RTK_NOT_ENABLED_MSG: &str = "optional rtk-terminal wrappers not enabled";
+
+/// Maximum allowed minor-version delta between the installed VS Code host binary and the
+/// declared policy baseline before `vsp doctor` emits a version-skew warning.
+pub const MAX_ALLOWED_VSCODE_MINOR_DRIFT: u64 = 4;
 
 /// Severity of an individual [`DoctorCheck`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -56,6 +62,8 @@ pub enum DoctorCategory {
     DefaultProfile,
     /// Live extension enumeration across Default and named profiles (`"extensions"`).
     Extensions,
+    /// Host operating system and VS Code baseline compatibility check (`"host"`).
+    Host,
     /// Unified `vsp.lock.json` integrity and pending pin summary (`"lockfile"`).
     Lockfile,
     /// Pin override (`ARTAGON_VSCODE_PINS_FILE`) or installed pin version drift (`"pins"`).
@@ -83,6 +91,7 @@ impl DoctorCategory {
             Self::Code => "code",
             Self::DefaultProfile => "default-profile",
             Self::Extensions => "extensions",
+            Self::Host => "host",
             Self::Lockfile => "lockfile",
             Self::Pins => "pins",
             Self::Provenance => "provenance",
@@ -278,6 +287,326 @@ pub fn run_doctor(
     run_doctor_with_options(catalog, vscode_data_dir, strict, None)
 }
 
+/// Observed host operating system metadata evaluated by [`evaluate_host_os_support`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostOsInfo {
+    /// Normalized OS family (`"macos"`, `"linux"`, or `"windows"`).
+    pub os: String,
+    /// OS release version string (for example `"15.3"` on macOS or `"ubuntu-24.04"` on Linux).
+    pub release: String,
+    /// CPU architecture (for example `"aarch64"`, `"arm64"`, `"x86_64"`, or `"armv7l"`).
+    pub arch: String,
+}
+
+impl HostOsInfo {
+    /// Parses a colon-delimited test override specification `"<os>:<release>:<arch>"`.
+    #[must_use]
+    pub fn parse_spec(raw: &str) -> Option<Self> {
+        let mut parts = raw.trim().splitn(3, ':');
+        let os = parts.next()?.trim().to_ascii_lowercase();
+        let release = parts.next()?.trim().to_string();
+        let arch = parts.next()?.trim().to_ascii_lowercase();
+        if os.is_empty() || release.is_empty() || arch.is_empty() {
+            return None;
+        }
+        Some(Self { os, release, arch })
+    }
+}
+
+/// Evaluates whether an installed VS Code host version has drifted more than
+/// [`MAX_ALLOWED_VSCODE_MINOR_DRIFT`] (4) minor versions ahead of or behind `baseline_version`.
+///
+/// Returns `None` if either version string cannot be parsed as `MAJOR.MINOR.PATCH`.
+#[must_use]
+pub fn evaluate_vscode_version_skew(
+    host_version: &str,
+    baseline_version: &str,
+) -> Option<(CheckSeverity, String)> {
+    let host = CleanSemver::parse(host_version).ok()?;
+    let base = CleanSemver::parse(baseline_version).ok()?;
+    let host_str = host.to_string();
+    let base_str = base.to_string();
+    let (h_maj, h_min) = parse_major_minor(&host_str)?;
+    let (b_maj, b_min) = parse_major_minor(&base_str)?;
+
+    if h_maj > b_maj {
+        return Some((
+            CheckSeverity::Warn,
+            format!(
+                "installed VS Code {host} is ahead of policy baseline {base} (> {MAX_ALLOWED_VSCODE_MINOR_DRIFT} minor versions); review policy baseline"
+            ),
+        ));
+    }
+    if h_maj < b_maj {
+        return Some((
+            CheckSeverity::Warn,
+            format!(
+                "installed VS Code {host} is behind policy baseline {base} (> {MAX_ALLOWED_VSCODE_MINOR_DRIFT} minor versions); upgrade VS Code"
+            ),
+        ));
+    }
+    if h_min > b_min.saturating_add(MAX_ALLOWED_VSCODE_MINOR_DRIFT) {
+        let delta = h_min - b_min;
+        return Some((
+            CheckSeverity::Warn,
+            format!(
+                "installed VS Code {host} is {delta} minor version(s) ahead of policy baseline {base} (> {MAX_ALLOWED_VSCODE_MINOR_DRIFT} minors); review policy baseline"
+            ),
+        ));
+    }
+    if b_min > h_min.saturating_add(MAX_ALLOWED_VSCODE_MINOR_DRIFT) {
+        let delta = b_min - h_min;
+        return Some((
+            CheckSeverity::Warn,
+            format!(
+                "installed VS Code {host} is {delta} minor version(s) behind policy baseline {base} (> {MAX_ALLOWED_VSCODE_MINOR_DRIFT} minors); upgrade VS Code"
+            ),
+        ));
+    }
+    Some((
+        CheckSeverity::Pass,
+        format!(
+            "installed VS Code {host} is within {MAX_ALLOWED_VSCODE_MINOR_DRIFT} minor versions of policy baseline {base}"
+        ),
+    ))
+}
+
+/// Evaluates whether the host operating system release in `host` is supported by the VS Code
+/// `baseline_version` (for example `1.151.0`).
+///
+/// When unsupported, emits [`CheckSeverity::Warn`] naming both the host OS release and the
+/// last VS Code version that supported it.
+#[must_use]
+pub fn evaluate_host_os_support(
+    host: &HostOsInfo,
+    baseline_version: &str,
+) -> (CheckSeverity, String) {
+    match host.os.as_str() {
+        "macos" | "darwin" => {
+            if let Some(major) = parse_leading_u64(&host.release) {
+                let last_supported = match major {
+                    0..=10 => Some("1.97"),
+                    11 => Some("1.106"),
+                    12 => Some("1.116"),
+                    13 | 14 => Some("1.150"),
+                    _ => None,
+                };
+                if let Some(last_ver) = last_supported {
+                    return (
+                        CheckSeverity::Warn,
+                        format!(
+                            "host OS macOS {} ({}) is no longer supported by VS Code baseline {baseline_version} (last supported VS Code release: {last_ver})",
+                            host.release, host.arch
+                        ),
+                    );
+                }
+            }
+            (
+                CheckSeverity::Pass,
+                format!(
+                    "host OS macOS {} ({}) is supported by VS Code baseline {baseline_version}",
+                    host.release, host.arch
+                ),
+            )
+        }
+        "linux" => {
+            let is_arm32 =
+                host.arch.starts_with("arm") && host.arch != "arm64" && host.arch != "aarch64";
+            if is_arm32 {
+                return (
+                    CheckSeverity::Warn,
+                    format!(
+                        "host OS Linux {} ({}) is no longer supported by VS Code baseline {baseline_version} (last supported VS Code release: 1.150)",
+                        host.release, host.arch
+                    ),
+                );
+            }
+            if is_unsupported_linux_release(&host.release) {
+                return (
+                    CheckSeverity::Warn,
+                    format!(
+                        "host OS Linux {} ({}) is no longer supported by VS Code baseline {baseline_version} (last supported VS Code release: 1.85)",
+                        host.release, host.arch
+                    ),
+                );
+            }
+            (
+                CheckSeverity::Pass,
+                format!(
+                    "host OS Linux {} ({}) is supported by VS Code baseline {baseline_version}",
+                    host.release, host.arch
+                ),
+            )
+        }
+        "windows" | "win32" => {
+            if let Some(major) = parse_leading_u64(&host.release) {
+                if major < 10 {
+                    return (
+                        CheckSeverity::Warn,
+                        format!(
+                            "host OS Windows {} ({}) is no longer supported by VS Code baseline {baseline_version} (last supported VS Code release: 1.85)",
+                            host.release, host.arch
+                        ),
+                    );
+                }
+            }
+            (
+                CheckSeverity::Pass,
+                format!(
+                    "host OS Windows {} ({}) is supported by VS Code baseline {baseline_version}",
+                    host.release, host.arch
+                ),
+            )
+        }
+        _ => (
+            CheckSeverity::Pass,
+            format!(
+                "host OS {} {} ({}) observed against VS Code baseline {baseline_version}",
+                host.os, host.release, host.arch
+            ),
+        ),
+    }
+}
+
+fn parse_major_minor(clean_semver: &str) -> Option<(u64, u64)> {
+    let mut parts = clean_semver.split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next()?.parse::<u64>().ok()?;
+    Some((maj, min))
+}
+
+fn parse_leading_u64(raw: &str) -> Option<u64> {
+    let digits: String = raw
+        .trim()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+fn is_unsupported_linux_release(release: &str) -> bool {
+    let lower = release.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("glibc-") {
+        if let Some((maj, min)) = parse_major_minor(rest) {
+            return (maj, min) < (2, 28);
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("ubuntu-") {
+        if let Some(maj) = parse_leading_u64(rest) {
+            return maj < 20;
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("debian-") {
+        if let Some(maj) = parse_leading_u64(rest) {
+            return maj < 10;
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("centos-") {
+        if let Some(maj) = parse_leading_u64(rest) {
+            return maj < 8;
+        }
+    }
+    false
+}
+
+/// Detects host OS release and architecture, honoring an optional `VSP_TEST_HOST_OS`
+/// (`"<os>:<release>:<arch>"`) override for deterministic offline testing.
+#[must_use]
+pub fn detect_host_os_info() -> Option<HostOsInfo> {
+    if let Ok(raw) = std::env::var("VSP_TEST_HOST_OS") {
+        if !raw.trim().is_empty() {
+            return HostOsInfo::parse_spec(&raw);
+        }
+    }
+    let arch = std::env::consts::ARCH.to_string();
+    if cfg!(target_os = "macos") {
+        let out = Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let release = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if release.is_empty() {
+            return None;
+        }
+        return Some(HostOsInfo {
+            os: "macos".to_string(),
+            release,
+            arch,
+        });
+    }
+    if cfg!(target_os = "linux") {
+        let release = fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|raw| parse_linux_os_release(&raw))
+            .unwrap_or_else(|| "unknown".to_string());
+        return Some(HostOsInfo {
+            os: "linux".to_string(),
+            release,
+            arch,
+        });
+    }
+    if cfg!(target_os = "windows") {
+        return Some(HostOsInfo {
+            os: "windows".to_string(),
+            release: "10".to_string(),
+            arch,
+        });
+    }
+    None
+}
+
+fn parse_linux_os_release(raw: &str) -> Option<String> {
+    let mut id = None;
+    let mut version_id = None;
+    for line in raw.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("ID=") {
+            id = Some(v.trim_matches('"').to_ascii_lowercase());
+        } else if let Some(v) = line.strip_prefix("VERSION_ID=") {
+            version_id = Some(v.trim_matches('"').to_string());
+        }
+    }
+    match (id, version_id) {
+        (Some(distro), Some(ver)) if !distro.is_empty() && !ver.is_empty() => {
+            Some(format!("{distro}-{ver}"))
+        }
+        (Some(distro), None) if !distro.is_empty() => Some(distro),
+        _ => None,
+    }
+}
+
+fn probe_code_version(code_bin: &Path) -> Option<String> {
+    let mut cmd = Command::new(code_bin);
+    cmd.arg("--version");
+    let out = run_code_command(&mut cmd, "code --version").ok()?;
+    if !out.success {
+        return None;
+    }
+    let first_line = out.stdout.lines().find(|l| !l.trim().is_empty())?.trim();
+    CleanSemver::parse(first_line).ok().map(|v| v.to_string())
+}
+
+fn catalog_baseline_vscode_version(catalog: &WorkspaceCatalog) -> Option<&str> {
+    catalog
+        .policy
+        .as_ref()
+        .map(|p| p.vscode_version.as_str())
+        .or_else(|| {
+            catalog
+                .setting_scopes
+                .as_ref()
+                .map(|s| s.vscode_version.as_str())
+        })
+}
+
 /// Runs the full read-only `vsp doctor` audit with optional pre-loaded personal [`UserConfig`].
 #[must_use]
 pub fn run_doctor_with_options(
@@ -285,6 +614,26 @@ pub fn run_doctor_with_options(
     vscode_data_dir: Option<&Path>,
     strict: bool,
     user_config: Option<&UserConfig>,
+) -> DoctorReport {
+    let detected_host = detect_host_os_info();
+    run_doctor_with_host(
+        catalog,
+        vscode_data_dir,
+        strict,
+        user_config,
+        detected_host.as_ref(),
+    )
+}
+
+/// Runs the full read-only `vsp doctor` audit with an explicit [`HostOsInfo`] override
+/// (enabling deterministic offline host-support tests without mutating environment variables).
+#[must_use]
+pub fn run_doctor_with_host(
+    catalog: &WorkspaceCatalog,
+    vscode_data_dir: Option<&Path>,
+    strict: bool,
+    user_config: Option<&UserConfig>,
+    host_os: Option<&HostOsInfo>,
 ) -> DoctorReport {
     let settings = RuntimeSettings::from_env();
     let mut report = DoctorReport {
@@ -319,6 +668,13 @@ pub fn run_doctor_with_options(
                 validation.violations.len()
             ),
         );
+    }
+
+    // 1b. Host OS support check against declared VS Code policy baseline.
+    let baseline_vscode = catalog_baseline_vscode_version(catalog);
+    if let (Some(host), Some(baseline)) = (host_os, baseline_vscode) {
+        let (sev, msg) = evaluate_host_os_support(host, baseline);
+        report.record(sev, DoctorCategory::Host, msg);
     }
 
     // 2. Unified fail-closed `vsp.lock.json` audit + ARTAGON_VSCODE_PINS_FILE override warning.
@@ -467,6 +823,14 @@ pub fn run_doctor_with_options(
                 DoctorCategory::Code,
                 format!("tool available: {}", code_bin.display()),
             );
+
+            if let (Some(host_ver), Some(baseline)) =
+                (probe_code_version(&code_bin), baseline_vscode)
+            {
+                if let Some((sev, msg)) = evaluate_vscode_version_skew(&host_ver, baseline) {
+                    report.record(sev, DoctorCategory::Code, msg);
+                }
+            }
 
             if let Some(err_msg) = storage_enum_err {
                 report.incomplete_observation = true;
