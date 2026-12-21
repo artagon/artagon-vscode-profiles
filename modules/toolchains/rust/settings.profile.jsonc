@@ -1,5 +1,5 @@
-// Rust profile-scoped extension host affinity, semantic token styling, and symbol
-// navigation views (implementation peek, symbols in Quick Open, collapsed Outline).
+// Rust profile-scoped extension host affinity, semantic token styling, symbol
+// navigation views, personal rust-analyzer display refinements, and module tab labels.
 {
   "extensions.experimental.affinity": {
     "rust-lang.rust-analyzer": 1
@@ -17,5 +17,27 @@
   "editor.gotoLocation.multipleImplementations": "peek",
   "search.quickOpen.includeSymbols": true,
   "outline.collapseItems": "alwaysCollapse",
-  "breadcrumbs.symbolSortOrder": "type"
+  "breadcrumbs.symbolSortOrder": "type",
+
+  "rust-analyzer.hover.maxSubstitutionLength": 40,
+  "rust-analyzer.hover.show.fields": 10,
+  "rust-analyzer.hover.show.enumVariants": 10,
+  "rust-analyzer.hover.show.traitAssocItems": 10,
+  "rust-analyzer.hover.memoryLayout.niches": true,
+
+  "rust-analyzer.inlayHints.rangeExclusiveHints.enable": true,
+  "rust-analyzer.inlayHints.parameterHints.missingArguments.enable": true,
+  "rust-analyzer.inlayHints.typeHints.hideClosureParameter": true,
+  "rust-analyzer.semanticHighlighting.punctuation.separate.macro.bang": true,
+
+  "rust-analyzer.completion.hideDeprecated": true,
+  "rust-analyzer.references.excludeTests": true,
+
+  "workbench.editor.customLabels.patterns": {
+    "**/mod.rs": "${dirname}/mod.rs",
+    "**/*/src/lib.rs": "${dirname(1)}/lib.rs",
+    "**/lib.rs": "${dirname}/lib.rs",
+    "**/*/src/main.rs": "${dirname(1)}/main.rs",
+    "**/main.rs": "${dirname}/main.rs"
+  }
 }

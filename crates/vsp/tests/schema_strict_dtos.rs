@@ -621,7 +621,7 @@ fn typed_models_enforce_setting_scope_typed_json_value_and_scoped_overrides() {
     // 1. DefaultProfileExpectation value/type mismatch rejected at schema load (exit 4).
     let mut snap = clone_embedded_map();
     let mut pol = strip_jsonc_to_value(&snap["catalog/policy.jsonc"]);
-    pol["defaultProfileExpectations"]["extensions.autoUpdate"]["expected"] = json!("not-a-bool");
+    pol["defaultProfileExpectations"]["extensions.autoUpdate"]["expected"] = json!(false);
     snap.insert(
         "catalog/policy.jsonc".to_string(),
         serde_json::to_vec(&pol).expect("ser"),
@@ -651,7 +651,7 @@ fn typed_models_enforce_setting_scope_typed_json_value_and_scoped_overrides() {
     );
     assert_eq!(
         policy.default_profile_expectations["extensions.autoUpdate"].expected,
-        TypedJsonValue::Boolean(false)
+        TypedJsonValue::String("off".to_string())
     );
     assert_eq!(
         catalog.profiles["ai"]

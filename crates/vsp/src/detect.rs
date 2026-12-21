@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::model::{DetectMatchMode, DetectRule, DetectSearchDir, WorkspaceCatalog};
+use crate::policy::{audit_workspace_autonomy_settings, PolicyViolation};
 use crate::types::SafeRelPath;
 
 /// Directories pruned during `glob` file searches.
@@ -57,6 +58,9 @@ pub struct DetectionResult {
     /// Modules that matched rules but were superseded by another matched module.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub superseded: Vec<SupersededMatch>,
+    /// Autonomy policy findings discovered read-only in `<workspace>/.vscode/settings.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub autonomy_findings: Vec<PolicyViolation>,
 }
 
 /// Evaluates all catalog detection rules against `target_path` without modifying any files.
@@ -190,11 +194,16 @@ pub fn detect_workspace(
         final_toolchains.push(mod_id);
     }
 
+    let ws_audit = audit_workspace_autonomy_settings(catalog, &ws_root);
+    let mut autonomy_findings = ws_audit.violations;
+    autonomy_findings.extend(ws_audit.warnings);
+
     Ok(DetectionResult {
         toolchains: final_toolchains,
         signals,
         is_override: false,
         superseded,
+        autonomy_findings,
     })
 }
 

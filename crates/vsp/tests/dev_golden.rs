@@ -270,19 +270,19 @@ fn dev_golden_mutating_pack_key_reports_exact_preset_and_key_path_and_roundtrips
     let orig_fixture = fs::read(&fixture_path).expect("orig fixture");
 
     // Mutate packs/rust.jsonc:
-    //  1) flip top-level setting key `rust-analyzer.inlayHints.closureCaptureHints.enable` false -> true
+    //  1) flip top-level setting key `rust-analyzer.inlayHints.closureCaptureHints.enable` true -> false
     //  2) add nested language-block key `[rust].editor.insertSpaces = true`
     //  3) add an extension `example.synthetic-rust-tool`
     let rust_pack_path = repo.path().join("packs/rust.jsonc");
     let orig_rust_pack = fs::read_to_string(&rust_pack_path).expect("read rust pack");
     assert!(
-        orig_rust_pack.contains("\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false"),
+        orig_rust_pack.contains("\"rust-analyzer.inlayHints.closureCaptureHints.enable\": true"),
         "expected closureCaptureHints key in packs/rust.jsonc"
     );
     let mutated = orig_rust_pack
         .replace(
-            "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false",
             "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": true",
+            "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false",
         )
         .replace(
             "\"[rust]\": {",
@@ -310,7 +310,7 @@ fn dev_golden_mutating_pack_key_reports_exact_preset_and_key_path_and_roundtrips
         "profile_extensions:",
         "canonical_bundle:",
         "+ [rust].editor.insertSpaces: true",
-        "~ rust-analyzer.inlayHints.closureCaptureHints.enable: false -> true",
+        "~ rust-analyzer.inlayHints.closureCaptureHints.enable: true -> false",
         "+ example.synthetic-rust-tool",
         "exports_sha256sums_15_sha256",
         "dist_sha256sums_sha256",
@@ -387,8 +387,8 @@ fn dev_golden_mutating_pack_key_reports_exact_preset_and_key_path_and_roundtrips
     assert_eq!(
         setting_diffs[1],
         json!({
-            "after": true,
-            "before": false,
+            "after": false,
+            "before": true,
             "key": "rust-analyzer.inlayHints.closureCaptureHints.enable",
             "kind": "changed"
         })
@@ -481,8 +481,8 @@ fn dev_golden_embedded_fallback_tampered_baseline_and_formatting_drift() {
     fs::write(
         &rust_pack,
         raw.replace(
-            "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false",
             "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": true",
+            "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false",
         ),
     )
     .expect("mutate rust pack");
@@ -543,8 +543,8 @@ fn dev_golden_embedded_fallback_tampered_baseline_and_formatting_drift() {
     fs::write(
         &tr_rust,
         tr_raw.replace(
-            "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false",
             "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": true",
+            "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false",
         ),
     )
     .expect("mutate tr rust");
@@ -606,8 +606,8 @@ fn dev_golden_interrupted_and_unsafe_writes_leave_fixture_intact() {
     fs::write(
         &rust_pack,
         raw.replace(
-            "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false",
             "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": true",
+            "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false",
         ),
     )
     .expect("mutate rust pack");
@@ -663,8 +663,8 @@ fn dev_golden_interrupted_and_unsafe_writes_leave_fixture_intact() {
         fs::write(
             &ro_rust,
             ro_raw.replace(
-                "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false",
                 "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": true",
+                "\"rust-analyzer.inlayHints.closureCaptureHints.enable\": false",
             ),
         )
         .expect("mutate rust");

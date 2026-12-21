@@ -16,15 +16,18 @@ use serde_json::Value;
 use crate::exit_codes::{ExitCode, VspError};
 use crate::jsonc::parse_jsonc_value;
 use crate::model::{ExtensionStatus, JsonValueType, TypedJsonValue, WorkspaceCatalog};
-use crate::policy::validate_repository;
+use crate::policy::{
+    audit_workspace_autonomy_settings, is_legacy_autoupdate_false, validate_repository,
+};
 use crate::provenance::{load_profile_provenance, ProfileProvenance};
 use crate::schema_loader::{LockEntry, LockEntryStatus, Tier1Lock, Tier2Lock};
 use crate::settings::RuntimeSettings;
 use crate::types::{CleanSemver, ProfileName};
 use crate::user_config::{ExtensionTrustTier, UserConfig, UserOverlay, USER_UNLOCKED_LABEL};
 use crate::vscode::{
-    find_code_binary, list_installed_extensions, list_storage_profiles,
-    resolve_vscode_store_with_settings, run_code_command, InstalledExtension,
+    find_code_binary, find_storage_profile_location, list_installed_extensions,
+    list_storage_profiles, resolve_vscode_store_with_settings, run_code_command,
+    InstalledExtension,
 };
 use crate::vsix::{load_lockfile_strict, MAX_VSIX_WORKERS};
 
@@ -607,6 +610,153 @@ fn catalog_baseline_vscode_version(catalog: &WorkspaceCatalog) -> Option<&str> {
         })
 }
 
+/// Host agent-sandbox availability state used by `vsp doctor` to verify whether a profile
+/// enabling `chat.agent.sandbox.enabled: "on"` can be enforced on the current host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxHostCapability {
+    /// `true` when the host can provide VS Code's built-in agent sandbox.
+    pub available: bool,
+    /// Short description of the detected backend or why the sandbox is unavailable.
+    pub detail: String,
+}
+
+/// Detects whether the current host provides VS Code's agent sandbox (`sandbox-exec` on macOS,
+/// `bwrap` on Linux; unavailable on Windows), honoring optional `VSP_TEST_SANDBOX_AVAILABLE=0|1`
+/// for deterministic offline testing.
+#[must_use]
+pub fn detect_sandbox_capability(host_os: Option<&HostOsInfo>) -> SandboxHostCapability {
+    if let Ok(raw) = std::env::var("VSP_TEST_SANDBOX_AVAILABLE") {
+        let trimmed = raw.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return SandboxHostCapability {
+                available: true,
+                detail: "test override enabled".to_string(),
+            };
+        }
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return SandboxHostCapability {
+                available: false,
+                detail: "test override disabled".to_string(),
+            };
+        }
+    }
+    let os_name = host_os
+        .map(|h| h.os.to_ascii_lowercase())
+        .unwrap_or_else(|| std::env::consts::OS.to_ascii_lowercase());
+    match os_name.as_str() {
+        "macos" | "darwin" => {
+            if Path::new("/usr/bin/sandbox-exec").is_file() {
+                SandboxHostCapability {
+                    available: true,
+                    detail: "macOS sandbox-exec available".to_string(),
+                }
+            } else {
+                SandboxHostCapability {
+                    available: false,
+                    detail: "macOS /usr/bin/sandbox-exec not found".to_string(),
+                }
+            }
+        }
+        "linux" => {
+            if which::which("bwrap").is_ok() {
+                SandboxHostCapability {
+                    available: true,
+                    detail: "Linux bubblewrap (bwrap) available".to_string(),
+                }
+            } else {
+                SandboxHostCapability {
+                    available: false,
+                    detail: "Linux bubblewrap (bwrap) not found on PATH".to_string(),
+                }
+            }
+        }
+        other => SandboxHostCapability {
+            available: false,
+            detail: format!("VS Code agent sandbox is unsupported on {other}"),
+        },
+    }
+}
+
+/// Audits a workspace's `.vscode/settings.json` strictly read-only against the autonomy
+/// deny-list and records any findings into `report` under [`DoctorCategory::Security`].
+///
+/// Never modifies the workspace settings file.
+pub fn audit_workspace_autonomy(
+    catalog: &WorkspaceCatalog,
+    workspace_root: &Path,
+    report: &mut DoctorReport,
+) {
+    let audit = audit_workspace_autonomy_settings(catalog, workspace_root);
+    for v in audit.violations {
+        report.record(
+            CheckSeverity::Warn,
+            DoctorCategory::Security,
+            format!(
+                "workspace autonomy finding ({}): {} (workspace settings override profile defaults; file untouched)",
+                v.source, v.message
+            ),
+        );
+    }
+    for w in audit.warnings {
+        report.record(
+            CheckSeverity::Warn,
+            DoctorCategory::Security,
+            format!(
+                "workspace autonomy advisory ({}): {} (file untouched)",
+                w.source, w.message
+            ),
+        );
+    }
+}
+
+/// Evaluates whether any profile setting `chat.agent.sandbox.enabled: "on"` can be satisfied
+/// by `capability`, recording a [`CheckSeverity::Warn`] under [`DoctorCategory::Host`] when
+/// the configured sandbox is not available on this host.
+pub fn evaluate_profile_sandbox_support(
+    profile_name: &str,
+    settings_path: &Path,
+    capability: &SandboxHostCapability,
+    report: &mut DoctorReport,
+) {
+    if !settings_path.is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(settings_path) else {
+        return;
+    };
+    let Ok(Value::Object(obj)) = parse_jsonc_value(&raw, &settings_path.display().to_string())
+    else {
+        return;
+    };
+    let sandbox_on = obj
+        .get("chat.agent.sandbox.enabled")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("on"));
+    if !sandbox_on {
+        return;
+    }
+    if capability.available {
+        report.record(
+            CheckSeverity::Pass,
+            DoctorCategory::Host,
+            format!(
+                "profile '{profile_name}' configures chat.agent.sandbox.enabled=on ({})",
+                capability.detail
+            ),
+        );
+    } else {
+        report.record(
+            CheckSeverity::Warn,
+            DoctorCategory::Host,
+            format!(
+                "profile '{profile_name}' sets chat.agent.sandbox.enabled=\"on\", but the configured sandbox is not available on this host ({})",
+                capability.detail
+            ),
+        );
+    }
+}
+
 /// Runs the full read-only `vsp doctor` audit with optional pre-loaded personal [`UserConfig`].
 #[must_use]
 pub fn run_doctor_with_options(
@@ -634,6 +784,31 @@ pub fn run_doctor_with_host(
     strict: bool,
     user_config: Option<&UserConfig>,
     host_os: Option<&HostOsInfo>,
+) -> DoctorReport {
+    let sandbox_cap = detect_sandbox_capability(host_os);
+    run_doctor_with_host_and_sandbox(
+        catalog,
+        vscode_data_dir,
+        strict,
+        user_config,
+        host_os,
+        Some(&sandbox_cap),
+        None,
+    )
+}
+
+/// Runs the full read-only `vsp doctor` audit with explicit [`HostOsInfo`],
+/// [`SandboxHostCapability`], and optional workspace root overrides for deterministic offline
+/// testing without mutating process-global state.
+#[must_use]
+pub fn run_doctor_with_host_and_sandbox(
+    catalog: &WorkspaceCatalog,
+    vscode_data_dir: Option<&Path>,
+    strict: bool,
+    user_config: Option<&UserConfig>,
+    host_os: Option<&HostOsInfo>,
+    sandbox_capability: Option<&SandboxHostCapability>,
+    workspace_root: Option<&Path>,
 ) -> DoctorReport {
     let settings = RuntimeSettings::from_env();
     let mut report = DoctorReport {
@@ -753,6 +928,14 @@ pub fn run_doctor_with_host(
         audit_default_profile_settings(catalog, &user_settings, &mut report);
     }
 
+    // 3b. Read-only workspace `.vscode/settings.json` autonomy audit (explicit workspace root
+    //     or current working directory when `.vscode/settings.json` is present).
+    if let Some(ws_root) = workspace_root {
+        audit_workspace_autonomy(catalog, ws_root, &mut report);
+    } else if let Ok(cwd) = std::env::current_dir() {
+        audit_workspace_autonomy(catalog, &cwd, &mut report);
+    }
+
     // Collect and validate profile names + provenance upfront so both the conditional RTK wrapper
     // check and the parallelized live extension scan share one consistent typed view.
     let mut raw_profile_names = vec!["default".to_string()];
@@ -782,6 +965,21 @@ pub fn run_doctor_with_host(
             .collect(),
         None => vec![None; scan_profiles.len()],
     };
+
+    // 3c. Configured agent-sandbox host availability audit across Default + registered profiles.
+    if let (Some(ref st), Some(cap)) = (&store, sandbox_capability) {
+        for prof in &scan_profiles {
+            let settings_path = if prof.as_str() == "default" {
+                st.user_dir.join("settings.json")
+            } else if let Ok(Some(loc)) = find_storage_profile_location(&st.user_dir, prof.as_str())
+            {
+                st.user_dir.join("profiles").join(loc).join("settings.json")
+            } else {
+                continue;
+            };
+            evaluate_profile_sandbox_support(prof.as_str(), &settings_path, cap, &mut report);
+        }
+    }
 
     // 4. Conditional XDG RTK wrappers presence (supports both v2.2 `vsp/rtk` and legacy
     //    `artagon-vscode/rtk`). Only WARN when `defaults.rtkTerminal == true` or any synced
@@ -1260,8 +1458,8 @@ fn audit_default_profile_settings(
         },
         ExpectationSpec {
             key: "extensions.autoUpdate".to_string(),
-            expected: TypedJsonValue::Boolean(false),
-            reason: "application-scope requires boolean false to prevent auto-updates advancing install-time VSIX pins".to_string(),
+            expected: TypedJsonValue::String("off".to_string()),
+            reason: "application-scope requires \"off\" (legacy boolean false accepted with migration warning in v3.1.0) to prevent auto-updates advancing install-time VSIX pins".to_string(),
         },
     ];
 
@@ -1305,6 +1503,15 @@ fn audit_default_profile_settings(
                     CheckSeverity::Pass,
                     DoctorCategory::DefaultProfile,
                     format!("Default profile {} == {expected_disp}", spec.key),
+                );
+            }
+            Some(actual) if is_legacy_autoupdate_false(&spec.key, actual) => {
+                // One-minor v3.1.0 migration grace: Default-profile check passes even under
+                // `--strict` while explicitly warning the user to migrate `false` -> `"off"`.
+                report.record(
+                    CheckSeverity::Pass,
+                    DoctorCategory::DefaultProfile,
+                    "Default profile extensions.autoUpdate == false (migration warning: legacy boolean false is accepted during v3.1.0; set \"off\" before v3.2.0)",
                 );
             }
             Some(actual) => {

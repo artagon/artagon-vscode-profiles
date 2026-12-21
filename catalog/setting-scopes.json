@@ -31,10 +31,17 @@
     "scratchpads.useSubfolders",
     "ruff.nativeServer",
     "chat.tools.terminal.shellIntegrationTimeout",
-    "chatgpt.runCodexInWindowsSubsystemForLinux"
+    "chatgpt.runCodexInWindowsSubsystemForLinux",
+    "chat.permissions.default",
+    "chat.agent.sandbox.fileSystem.mac",
+    "chat.agent.sandbox.fileSystem.linux",
+    "chat.agent.sandbox.retryWithAllowNetworkRequests",
+    "vscode.temporaryDefaultToLocalHarness",
+    "rust-analyzer.check.invocationLocation",
+    "rust-analyzer.cargo.buildScripts.invocationLocation"
   ],
   "autonomyDenyPatterns": [
-    "^chat\\.tools\\..*autoApprove$"
+    "^chat\\.tools\\..*autoApprov"
   ],
   "autonomyDenyPresence": [
     "claudeCode.claudeProcessWrapper",
@@ -444,6 +451,14 @@
       "type": "boolean",
       "scope": "profile"
     },
+    "workbench.editor.customLabels.enabled": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "workbench.editor.customLabels.patterns": {
+      "type": "object",
+      "scope": "profile"
+    },
     "workbench.localHistory.enabled": {
       "type": "boolean",
       "scope": "profile"
@@ -772,6 +787,92 @@
       "type": "string",
       "enum": ["default", "disabled"],
       "scope": "workspace"
+    },
+    "chat.defaultConfiguration": {
+      "type": "object",
+      "scope": "profile"
+    },
+    "chat.tools.edits.autoApprove": {
+      "type": "object",
+      "scope": "application",
+      "allowInCompiledProfile": true,
+      "effectiveTarget": "default-profile"
+    },
+    "chat.tools.terminal.blockDetectedFileWrites": {
+      "type": "string",
+      "enum": ["never", "outsideWorkspace", "all"],
+      "scope": "profile"
+    },
+    "chat.agent.sandbox.enabled": {
+      "type": "string",
+      "enum": ["off", "on"],
+      "scope": "profile"
+    },
+    "chat.agent.sandbox.allowUnsandboxedCommands": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "chat.agent.sandbox.fileSystem.allowDevToolAccess": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "chat.agent.sandbox.credentials.authenticategit": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "chat.agent.sandbox.credentials.authenticategh": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "chat.agent.sandbox.network.allowNetwork": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "chat.agent.sandbox.network.allowedDomains": {
+      "type": "array",
+      "scope": "application",
+      "allowInCompiledProfile": true,
+      "effectiveTarget": "default-profile"
+    },
+    "chat.agent.sandbox.network.allowLocalNetwork": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "chat.mcp.discovery.enabled": {
+      "type": "object",
+      "allowBoolean": true,
+      "scope": "profile"
+    },
+    "chat.agentHost.mcpSkills.enabled": {
+      "type": "boolean",
+      "scope": "application",
+      "allowInCompiledProfile": true,
+      "effectiveTarget": "default-profile"
+    },
+    "chat.agentHost.browserUse.enabled": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "chat.automations.runInBackground": {
+      "type": "boolean",
+      "scope": "machine"
+    },
+    "workbench.browser.enableChatTools": {
+      "type": "boolean",
+      "scope": "profile"
+    },
+    "task.allowAutomaticTasks": {
+      "type": "string",
+      "enum": ["on", "off"],
+      "scope": "application",
+      "allowInCompiledProfile": false,
+      "effectiveTarget": "default-profile"
+    },
+    "extensions.verifySignature": {
+      "type": "boolean",
+      "scope": "application",
+      "allowInCompiledProfile": false,
+      "effectiveTarget": "default-profile"
     }
   }
 }

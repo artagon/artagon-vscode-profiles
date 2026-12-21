@@ -7,17 +7,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::jsonc::{parse_jsonc_settings_object, read_strict_json, read_strict_json_value};
+use crate::jsonc::{
+    parse_jsonc_settings_object, parse_jsonc_value, read_strict_json, read_strict_json_value,
+};
 use crate::model::{
     is_json_integer_value, CodeProfileBundle, ExtensionLifecycle, ExtensionStatus, JsonValueType,
     ModuleDefinition, ModuleKind, PinsLoadState, SettingScope, TypedJsonValue, UxPreset,
     WorkspaceCatalog, COMPILER_UNION_KEYS,
 };
+use crate::provenance::check_path_contained;
 use crate::resolver::{
     compile_canonical_profile_settings, compile_canonical_profile_settings_from_resolved,
     resolve_modules, resolve_profile_recipe, sha256_hex, ResolveRequest,
@@ -53,6 +56,17 @@ pub const EXEC_OVERRIDE_KEY_PREFIXES: &[&str] = &[
     "terminal.integrated.env",
     "terminal.integrated.automationProfile",
     "terminal.integrated.defaultProfile",
+];
+
+/// Built-in boolean keys that are unconditionally denied when evaluated to `true` (typed or
+/// string `"true"`), even when loading an external `--catalog` whose `policy.jsonc` omits
+/// autonomy rules.
+pub const FLOOR_DENY_TRUE_KEYS: &[&str] = &[
+    "claudeCode.allowDangerouslySkipPermissions",
+    "geminicodeassist.agentYoloMode",
+    "chat.agent.sandbox.allowUnsandboxedCommands",
+    "chat.agentHost.browserUse.enabled",
+    "chat.agentHost.devContainer.credentialForwarding.enabled",
 ];
 
 /// `claudeCode.initialPermissionMode` values that remove the per-action confirmation.
@@ -160,6 +174,9 @@ pub struct SettingsInventoryAudit {
     pub total_pack_extensions: usize,
     /// Undeclared pack setting keys discovered as `(pack_id, setting_key)` pairs.
     pub unknown_keys: Vec<(String, String)>,
+    /// Default-valued pack setting keys not covered by `pinnedByIntent` as
+    /// `(pack_id, setting_key)` pairs.
+    pub redundant_keys: Vec<(String, String)>,
 }
 
 /// Audits a [`SettingsInventoryManifest`] offline against `catalog`'s policy baseline,
@@ -301,6 +318,9 @@ pub fn audit_settings_inventory(
     out.pack_coverage_complete = inventory.is_pack_coverage_complete(&pack_ext_ids);
 
     for def in catalog.modules.values() {
+        let pinned_for_pack = catalog.pinned_by_intent_for_pack(&def.manifest.id);
+        let enforce_no_redundant =
+            def.manifest.id == "rust" || pinned_for_pack.is_some_and(|m| !m.is_empty());
         for (scope_name, rel_opt, map_opt) in [
             (
                 "workspace",
@@ -343,12 +363,57 @@ pub fn audit_settings_inventory(
                         top_key,
                         &mut out,
                     );
+                    if enforce_no_redundant {
+                        check_inventory_redundant_pack_key(
+                            inventory,
+                            &def.manifest.id,
+                            &src,
+                            top_key,
+                            val,
+                            pinned_for_pack,
+                            &mut out,
+                        );
+                    }
                 }
             }
         }
     }
 
     out
+}
+
+fn check_inventory_redundant_pack_key(
+    inventory: &SettingsInventoryManifest,
+    pack_id: &str,
+    src: &str,
+    setting_key: &str,
+    val: &Value,
+    pinned_for_pack: Option<&BTreeMap<String, String>>,
+    out: &mut SettingsInventoryAudit,
+) {
+    let Some(entry) = inventory.lookup_setting(setting_key) else {
+        return;
+    };
+    if entry.default.as_ref() != Some(val) {
+        return;
+    }
+    let is_pinned = pinned_for_pack
+        .and_then(|m| m.get(setting_key))
+        .is_some_and(|reason| !reason.trim().is_empty());
+    if is_pinned {
+        return;
+    }
+    out.redundant_keys
+        .push((pack_id.to_string(), setting_key.to_string()));
+    out.violations.push(PolicyViolation::with_details(
+        src,
+        setting_key,
+        ValidationCode::PolicyViolation,
+        format!(
+            "pack '{pack_id}' sets redundant default-valued setting '{setting_key}' (matches locked default {val} from {}); remove it or declare a reason in pinnedByIntent",
+            entry.source.as_deref().unwrap_or("inventory")
+        ),
+    ));
 }
 
 fn check_inventory_pack_key(
@@ -536,6 +601,82 @@ pub fn flatten_setting_paths(map: &Map<String, Value>) -> Vec<FlatSetting<'_>> {
     out
 }
 
+/// Returns `true` ONLY when `leaf_key` is the exact canonical key
+/// `"chat.tools.edits.autoApprove"` (exact case, non-nested) and `value` is a JSON object
+/// whose every entry value is strictly the JSON boolean `false` (rejecting `true`, string
+/// `"false"`, numbers, arrays, and nested objects).
+#[must_use]
+pub fn is_safe_edits_autoapprove_exception(leaf_key: &str, value: &Value) -> bool {
+    leaf_key == "chat.tools.edits.autoApprove"
+        && matches!(
+            value,
+            Value::Object(map) if map.values().all(|v| matches!(v, Value::Bool(false)))
+        )
+}
+
+/// Validates a declarative regex-subset pattern from `catalog/policy.jsonc`
+/// (`autonomyDenyList.patterns`), failing closed on unsupported regex metacharacters
+/// (`|`, `[...]`, `(...)`, `{...}`), dangling backslashes, interior unescaped `^`/`$`,
+/// empty patterns, or malformed quantifiers.
+///
+/// Supported syntax: optional leading `^` (matching start-of-key or dot segment boundary
+/// `(^|\.)`), optional trailing `$`, `.`, `*`, `+`, `?`, and backslash-escaped literals,
+/// always matched ASCII case-insensitively.
+///
+/// # Errors
+///
+/// Returns a human-readable error message when `pattern` uses unsupported or malformed syntax.
+pub fn validate_autonomy_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.is_empty() {
+        return Err("pattern must not be empty".to_string());
+    }
+    let mut chars = pattern.chars().peekable();
+    if chars.peek() == Some(&'^') {
+        chars.next();
+    }
+    let mut saw_atom = false;
+    let mut last_was_atom = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if chars.next().is_none() {
+                    return Err("trailing unescaped backslash '\\'".to_string());
+                }
+                saw_atom = true;
+                last_was_atom = true;
+            }
+            '|' | '[' | ']' | '(' | ')' | '{' | '}' => {
+                return Err(format!(
+                    "unsupported regex metacharacter '{ch}' (escape with '\\{ch}' to match literally)"
+                ));
+            }
+            '^' => {
+                return Err("unescaped '^' is only supported at pattern start".to_string());
+            }
+            '$' => {
+                if chars.peek().is_some() {
+                    return Err("unescaped '$' is only supported at pattern end".to_string());
+                }
+                last_was_atom = false;
+            }
+            '*' | '+' | '?' => {
+                if !last_was_atom {
+                    return Err(format!("quantifier '{ch}' must follow an atom"));
+                }
+                last_was_atom = false;
+            }
+            _ => {
+                saw_atom = true;
+                last_was_atom = true;
+            }
+        }
+    }
+    if !saw_atom {
+        return Err("pattern must match at least one character".to_string());
+    }
+    Ok(())
+}
+
 /// Checks whether a key or dotted path matches `(^|\.)chat\.tools\..*autoapprov` case-insensitively.
 #[must_use]
 pub fn matches_chat_tools_autoapprove(text: &str) -> bool {
@@ -594,7 +735,9 @@ impl CompiledAutonomyPattern {
         if pattern.is_empty() {
             return Self::Empty;
         }
-        if pattern.eq_ignore_ascii_case(r"^chat\.tools\..*autoApprove$") {
+        if pattern.eq_ignore_ascii_case(r"^chat\.tools\..*autoApprove$")
+            || pattern.eq_ignore_ascii_case(r"^chat\.tools\..*autoApprov")
+        {
             return Self::ChatToolsAutoApprove;
         }
         let pat_lc = pattern.to_ascii_lowercase();
@@ -748,7 +891,10 @@ impl<'a> CompiledAutonomyPolicy<'a> {
         let extra_patterns = raw
             .patterns
             .iter()
-            .filter(|pat| !pat.eq_ignore_ascii_case(r"^chat\.tools\..*autoApprove$"))
+            .filter(|pat| {
+                !pat.eq_ignore_ascii_case(r"^chat\.tools\..*autoApprove$")
+                    && !pat.eq_ignore_ascii_case(r"^chat\.tools\..*autoApprov")
+            })
             .map(|pat| CompiledAutonomyPattern::compile(pat))
             .collect();
         let extra_substrings_lc = raw
@@ -778,6 +924,39 @@ pub fn matches_autonomy_pattern(pattern: &str, text: &str) -> bool {
     CompiledAutonomyPattern::compile(pattern).matches(text)
 }
 
+/// Structured result of an autonomy deny-list inspection separating hard policy violations
+/// from advisory warnings (such as `warnValues` migration rules and audit-only `auditKeys`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AutonomyAuditResult {
+    /// Hard autonomy and execution-override policy violations (fail closed).
+    pub violations: Vec<PolicyViolation>,
+    /// Advisory warnings and audit-only notices (do not fail non-strict validation).
+    pub warnings: Vec<PolicyViolation>,
+}
+
+/// Structured read-only audit of a workspace's `.vscode/settings.json` against the autonomy
+/// deny-list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WorkspaceAutonomyAudit {
+    /// Path to `.vscode/settings.json` when present and inspected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_path: Option<PathBuf>,
+    /// Hard autonomy policy violations found in the workspace settings file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<PolicyViolation>,
+    /// Advisory autonomy warnings and audit-only notices found in the workspace settings file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<PolicyViolation>,
+}
+
+impl WorkspaceAutonomyAudit {
+    /// Returns `true` when zero hard violations and zero advisory warnings were found.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.violations.is_empty() && self.warnings.is_empty()
+    }
+}
+
 /// Recursively inspects a parsed JSON document against the built-in autonomy and
 /// execution-override safety floor.
 ///
@@ -804,11 +983,76 @@ pub fn check_autonomy_denylist_with_policy(
     label: &str,
     policy: Option<&AutonomyDenyListPolicy>,
 ) -> Vec<PolicyViolation> {
-    let mut violations = Vec::new();
+    check_autonomy_denylist_detailed_with_policy(value, label, policy).violations
+}
+
+/// Recursively inspects a parsed JSON document against the built-in floor and declarative
+/// [`AutonomyDenyListPolicy`], returning both hard violations and advisory warnings/audit
+/// notices (`warnValues`, `auditKeys`).
+#[must_use]
+pub fn check_autonomy_denylist_detailed_with_policy(
+    value: &Value,
+    label: &str,
+    policy: Option<&AutonomyDenyListPolicy>,
+) -> AutonomyAuditResult {
+    let mut out = AutonomyAuditResult::default();
     let mut path = Vec::new();
     let compiled = policy.map(CompiledAutonomyPolicy::compile);
-    inspect_autonomy_node(value, &mut path, label, compiled.as_ref(), &mut violations);
-    violations
+    inspect_autonomy_node(
+        value,
+        &mut path,
+        label,
+        compiled.as_ref(),
+        &mut out.violations,
+        &mut out.warnings,
+    );
+    out
+}
+
+/// Inspects a workspace's `.vscode/settings.json` strictly read-only against the autonomy
+/// deny-list (built-in floor + declarative catalog rules + advisory warnings/audit keys).
+///
+/// Never creates, modifies, or follows symlinks escaping `workspace_root`.
+#[must_use]
+pub fn audit_workspace_autonomy_settings(
+    catalog: &WorkspaceCatalog,
+    workspace_root: &Path,
+) -> WorkspaceAutonomyAudit {
+    let ws_settings = workspace_root.join(".vscode/settings.json");
+    if fs::symlink_metadata(&ws_settings).is_err() {
+        return WorkspaceAutonomyAudit::default();
+    }
+    let Ok(contained) = check_path_contained(workspace_root, &ws_settings) else {
+        return WorkspaceAutonomyAudit {
+            settings_path: Some(ws_settings.clone()),
+            violations: vec![PolicyViolation::with_code(
+                ws_settings.display().to_string(),
+                ValidationCode::UnsafePath,
+                format!(
+                    "refusing to inspect workspace settings escaping workspace root: {}",
+                    ws_settings.display()
+                ),
+            )],
+            warnings: Vec::new(),
+        };
+    };
+    if !contained.is_file() {
+        return WorkspaceAutonomyAudit::default();
+    }
+    let Ok(raw) = fs::read_to_string(&contained) else {
+        return WorkspaceAutonomyAudit::default();
+    };
+    let label = ws_settings.display().to_string();
+    let Ok(parsed) = parse_jsonc_value(&raw, &label) else {
+        return WorkspaceAutonomyAudit::default();
+    };
+    let autonomy_policy = catalog.policy.as_ref().map(|p| &p.autonomy_deny_list);
+    let detailed = check_autonomy_denylist_detailed_with_policy(&parsed, &label, autonomy_policy);
+    WorkspaceAutonomyAudit {
+        settings_path: Some(ws_settings),
+        violations: detailed.violations,
+        warnings: detailed.warnings,
+    }
 }
 
 /// Inspects a JSON object map directly against the autonomy deny-list without cloning into
@@ -819,23 +1063,55 @@ fn check_autonomy_map_with_policy(
     label: &str,
     policy: Option<&AutonomyDenyListPolicy>,
     violations: &mut Vec<PolicyViolation>,
+    warnings: &mut Vec<PolicyViolation>,
 ) {
     let mut path: Vec<String> = prefix.iter().map(|s| (*s).to_string()).collect();
     let compiled = policy.map(CompiledAutonomyPolicy::compile);
-    inspect_autonomy_map(map, &mut path, label, compiled.as_ref(), violations);
+    inspect_autonomy_map(
+        map,
+        &mut path,
+        label,
+        compiled.as_ref(),
+        violations,
+        warnings,
+    );
+}
+
+/// Returns `true` when `value` is the legacy boolean `false` value accepted for
+/// `extensions.autoUpdate` during the `v3.1.0` one-minor migration grace period.
+#[must_use]
+pub const fn is_legacy_autoupdate_false(key: &str, value: &Value) -> bool {
+    matches!(value, Value::Bool(false))
+        && key.len() == "extensions.autoUpdate".len()
+        && key.as_bytes()[0] == b'e'
+        && matches!(key.as_bytes(), b"extensions.autoUpdate")
 }
 
 /// Checks a Default-profile `settings.json` map against the union of the built-in security
 /// floor (`telemetry.telemetryLevel == "off"`,
-/// `security.workspace.trust.untrustedFiles == "prompt"`, `extensions.autoUpdate == false`)
-/// and any declarative `defaultProfileExpectations` declared in `catalog/policy.jsonc`.
+/// `security.workspace.trust.untrustedFiles == "prompt"`, `extensions.autoUpdate == "off"`,
+/// with legacy boolean `false` accepted under a migration warning for `v3.1.0`) and any
+/// declarative `defaultProfileExpectations` declared in `catalog/policy.jsonc`.
 #[must_use]
 pub fn check_default_profile_expectations(
     settings: &Map<String, Value>,
     policy: Option<&PolicyManifest>,
     label: &str,
 ) -> Vec<PolicyViolation> {
+    check_default_profile_expectations_with_warnings(settings, policy, label).0
+}
+
+/// Same as [`check_default_profile_expectations`], returning `(violations, warnings)` so
+/// callers can surface migration warnings (for example legacy `extensions.autoUpdate: false`
+/// during the `v3.1.0` grace period) separately from hard non-compliance violations.
+#[must_use]
+pub fn check_default_profile_expectations_with_warnings(
+    settings: &Map<String, Value>,
+    policy: Option<&PolicyManifest>,
+    label: &str,
+) -> (Vec<PolicyViolation>, Vec<PolicyViolation>) {
     let mut violations = Vec::new();
+    let mut warnings = Vec::new();
     let mut checked_keys: BTreeSet<String> = BTreeSet::new();
 
     // Built-in security floor (cannot be weakened by external policy).
@@ -848,24 +1124,37 @@ pub fn check_default_profile_expectations(
             "security.workspace.trust.untrustedFiles",
             TypedJsonValue::String("prompt".to_string()),
         ),
-        ("extensions.autoUpdate", TypedJsonValue::Boolean(false)),
+        (
+            "extensions.autoUpdate",
+            TypedJsonValue::String("off".to_string()),
+        ),
     ];
 
     for (key, expected) in &floor {
         checked_keys.insert((*key).to_string());
         let actual = settings.get(*key);
-        if !actual.is_some_and(|v| expected.matches_json(v)) {
-            violations.push(PolicyViolation::with_details(
+        if actual.is_some_and(|v| expected.matches_json(v)) {
+            continue;
+        }
+        if actual.is_some_and(|v| is_legacy_autoupdate_false(key, v)) {
+            warnings.push(PolicyViolation::with_details(
                 label,
                 *key,
                 ValidationCode::PolicyViolation,
-                format!(
-                    "default profile expectation failed for '{key}': expected {} {expected}, found {}",
-                    expected.value_type(),
-                    actual.map_or_else(|| "missing".to_string(), Value::to_string)
-                ),
+                "default profile uses legacy boolean extensions.autoUpdate=false (accepted for v3.1.0 migration grace; migrate to \"off\" before v3.2.0)",
             ));
+            continue;
         }
+        violations.push(PolicyViolation::with_details(
+            label,
+            *key,
+            ValidationCode::PolicyViolation,
+            format!(
+                "default profile expectation failed for '{key}': expected {} {expected}, found {}",
+                expected.value_type(),
+                actual.map_or_else(|| "missing".to_string(), Value::to_string)
+            ),
+        ));
     }
 
     if let Some(pol) = policy {
@@ -878,31 +1167,60 @@ pub fn check_default_profile_expectations(
             if already_checked_same {
                 continue;
             }
-            if !actual.is_some_and(|v| exp.expected.matches_json(v)) {
-                violations.push(PolicyViolation::with_details(
-                    label,
-                    key.as_str(),
-                    ValidationCode::PolicyViolation,
-                    format!(
-                        "default profile expectation failed for '{key}': expected {} {}, found {}",
-                        exp.value_type(),
-                        exp.expected,
-                        actual.map_or_else(|| "missing".to_string(), Value::to_string)
-                    ),
-                ));
+            if actual.is_some_and(|v| exp.expected.matches_json(v)) {
+                continue;
             }
+            if actual.is_some_and(|v| is_legacy_autoupdate_false(key, v))
+                && exp.expected == TypedJsonValue::String("off".to_string())
+            {
+                continue;
+            }
+            violations.push(PolicyViolation::with_details(
+                label,
+                key.as_str(),
+                ValidationCode::PolicyViolation,
+                format!(
+                    "default profile expectation failed for '{key}': expected {} {}, found {}",
+                    exp.value_type(),
+                    exp.expected,
+                    actual.map_or_else(|| "missing".to_string(), Value::to_string)
+                ),
+            ));
         }
     }
 
-    violations
+    (violations, warnings)
 }
 
+fn is_non_empty_json_value(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::String(s) => !s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn parse_positive_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64().filter(|&v| v.is_finite() && v > 0.0),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|&v| v.is_finite() && v > 0.0),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn inspect_autonomy_map(
     map: &Map<String, Value>,
     path: &mut Vec<String>,
     label: &str,
     policy: Option<&CompiledAutonomyPolicy<'_>>,
     violations: &mut Vec<PolicyViolation>,
+    warnings: &mut Vec<PolicyViolation>,
 ) {
     for (key, val) in map {
         path.push(key.clone());
@@ -915,23 +1233,35 @@ fn inspect_autonomy_map(
         };
         let norm_b = normalize_bool(val);
 
-        let matches_pattern = matches_chat_tools_autoapprove(key)
-            || (path.len() > 1 && matches_chat_tools_autoapprove(joined))
-            || policy.is_some_and(|p| {
-                p.extra_patterns
-                    .iter()
-                    .any(|pat| pat.matches(key) || (path.len() > 1 && pat.matches(joined)))
-            });
+        let safe_edits_exception = is_safe_edits_autoapprove_exception(key, val);
+
+        let matches_pattern = !safe_edits_exception
+            && (matches_chat_tools_autoapprove(key)
+                || (path.len() > 1 && matches_chat_tools_autoapprove(joined))
+                || policy.is_some_and(|p| {
+                    p.extra_patterns
+                        .iter()
+                        .any(|pat| pat.matches(key) || (path.len() > 1 && pat.matches(joined)))
+                }));
 
         let matches_deny_true = norm_b == Some(true)
-            && (matches_key_or_path(key, joined, "claudeCode.allowDangerouslySkipPermissions")
-                || matches_key_or_path(key, joined, "geminicodeassist.agentYoloMode")
+            && (FLOOR_DENY_TRUE_KEYS
+                .iter()
+                .any(|target| matches_key_or_path(key, joined, target))
                 || policy.is_some_and(|p| {
                     p.raw
                         .deny_true_keys
                         .iter()
                         .any(|target| matches_key_or_path(key, joined, target))
                 }));
+
+        let matches_deny_false = norm_b == Some(false)
+            && policy.is_some_and(|p| {
+                p.raw
+                    .deny_false_keys
+                    .iter()
+                    .any(|target| matches_key_or_path(key, joined, target))
+            });
 
         let denied_mode: Option<String> = val.as_str().and_then(|s| {
             if matches_key_or_path(key, joined, "claudeCode.initialPermissionMode") {
@@ -950,6 +1280,58 @@ fn inspect_autonomy_map(
                             .find(|denied| s.eq_ignore_ascii_case(denied))
                         {
                             return Some(found.clone());
+                        }
+                    }
+                }
+            }
+            None
+        });
+
+        let require_value_violation: Option<String> = policy.and_then(|p| {
+            for (target_key, allowed_vals) in &p.raw.require_values {
+                if matches_key_or_path(key, joined, target_key) {
+                    let allowed = val
+                        .as_str()
+                        .is_some_and(|s| allowed_vals.iter().any(|ok| s.eq_ignore_ascii_case(ok)));
+                    if !allowed {
+                        return Some(format!(
+                            "forbidden autonomy setting: {joined}={} (allowed: {:?})",
+                            val, allowed_vals
+                        ));
+                    }
+                }
+            }
+            None
+        });
+
+        let matches_non_empty = is_non_empty_json_value(val)
+            && policy.is_some_and(|p| {
+                p.raw
+                    .deny_non_empty_keys
+                    .iter()
+                    .any(|target| matches_key_or_path(key, joined, target))
+            });
+
+        let positive_num = parse_positive_number(val).filter(|_| {
+            policy.is_some_and(|p| {
+                p.raw
+                    .deny_positive_number_keys
+                    .iter()
+                    .any(|target| matches_key_or_path(key, joined, target))
+            })
+        });
+
+        let denied_object_field: Option<String> = val.as_str().and_then(|s| {
+            let p = policy?;
+            for (obj_key, field_map) in &p.raw.deny_object_fields {
+                for (field_name, disallowed_vals) in field_map {
+                    let full_target = format!("{obj_key}.{field_name}");
+                    if matches_key_or_path(key, joined, &full_target) {
+                        if let Some(found) = disallowed_vals
+                            .iter()
+                            .find(|denied| s.eq_ignore_ascii_case(denied))
+                        {
+                            return Some(format!("{joined}={found}"));
                         }
                     }
                 }
@@ -991,12 +1373,47 @@ fn inspect_autonomy_map(
                 ValidationCode::AutonomyPolicy,
                 format!("forbidden autonomy setting: {joined}=true"),
             ));
+        } else if matches_deny_false {
+            violations.push(PolicyViolation::with_details(
+                label,
+                joined,
+                ValidationCode::AutonomyPolicy,
+                format!("forbidden autonomy setting: {joined}=false"),
+            ));
         } else if let Some(mode) = denied_mode {
             violations.push(PolicyViolation::with_details(
                 label,
                 joined,
                 ValidationCode::AutonomyPolicy,
                 format!("forbidden autonomy setting: {joined}={mode}"),
+            ));
+        } else if let Some(msg) = require_value_violation {
+            violations.push(PolicyViolation::with_details(
+                label,
+                joined,
+                ValidationCode::AutonomyPolicy,
+                msg,
+            ));
+        } else if matches_non_empty {
+            violations.push(PolicyViolation::with_details(
+                label,
+                joined,
+                ValidationCode::AutonomyPolicy,
+                format!("forbidden non-empty autonomy setting: {joined}"),
+            ));
+        } else if let Some(num) = positive_num {
+            violations.push(PolicyViolation::with_details(
+                label,
+                joined,
+                ValidationCode::AutonomyPolicy,
+                format!("forbidden positive autonomy delay/count: {joined}={num}"),
+            ));
+        } else if let Some(field_hit) = denied_object_field {
+            violations.push(PolicyViolation::with_details(
+                label,
+                joined,
+                ValidationCode::AutonomyPolicy,
+                format!("forbidden autonomy object field: {field_hit}"),
             ));
         } else if matches_prefix || matches_presence {
             violations.push(PolicyViolation::with_details(
@@ -1007,7 +1424,41 @@ fn inspect_autonomy_map(
             ));
         }
 
-        inspect_autonomy_node(val, path, label, policy, violations);
+        // Advisory warnings (`warnValues`) and audit-only notices (`auditKeys`).
+        if let Some(p) = policy {
+            if let Some(s) = val.as_str() {
+                for (target_key, warn_vals) in &p.raw.warn_values {
+                    if matches_key_or_path(key, joined, target_key) {
+                        if let Some(found) = warn_vals.iter().find(|w| s.eq_ignore_ascii_case(w)) {
+                            warnings.push(PolicyViolation::with_details(
+                                label,
+                                joined,
+                                ValidationCode::AutonomyPolicy,
+                                format!(
+                                    "advisory autonomy warning (v3.1.0 grace; will fail in v3.2.0): {joined}={found}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            if p.raw
+                .audit_keys
+                .iter()
+                .any(|target| matches_key_or_path(key, joined, target))
+            {
+                warnings.push(PolicyViolation::with_details(
+                    label,
+                    joined,
+                    ValidationCode::AutonomyPolicy,
+                    format!("audit-only agent setting present: {joined}"),
+                ));
+            }
+        }
+
+        if !safe_edits_exception {
+            inspect_autonomy_node(val, path, label, policy, violations, warnings);
+        }
         path.pop();
     }
 }
@@ -1018,12 +1469,13 @@ fn inspect_autonomy_node(
     label: &str,
     policy: Option<&CompiledAutonomyPolicy<'_>>,
     violations: &mut Vec<PolicyViolation>,
+    warnings: &mut Vec<PolicyViolation>,
 ) {
     match value {
-        Value::Object(map) => inspect_autonomy_map(map, path, label, policy, violations),
+        Value::Object(map) => inspect_autonomy_map(map, path, label, policy, violations, warnings),
         Value::Array(items) => {
             for item in items {
-                inspect_autonomy_node(item, path, label, policy, violations);
+                inspect_autonomy_node(item, path, label, policy, violations, warnings);
             }
         }
         Value::String(s) => {
@@ -1125,7 +1577,10 @@ fn validate_policy_manifest(catalog: &WorkspaceCatalog, violations: &mut Vec<Pol
             "security.workspace.trust.untrustedFiles",
             TypedJsonValue::String("prompt".to_string()),
         ),
-        ("extensions.autoUpdate", TypedJsonValue::Boolean(false)),
+        (
+            "extensions.autoUpdate",
+            TypedJsonValue::String("off".to_string()),
+        ),
     ] {
         match policy.default_profile_expectations.get(key) {
             None => violations.push(PolicyViolation::with_details(
@@ -1146,6 +1601,186 @@ fn validate_policy_manifest(catalog: &WorkspaceCatalog, violations: &mut Vec<Pol
                 ),
             ),
             Some(_) => {}
+        }
+    }
+    for (idx, pat) in policy.autonomy_deny_list.patterns.iter().enumerate() {
+        if let Err(reason) = validate_autonomy_pattern(pat) {
+            violations.push(PolicyViolation::with_details(
+                src,
+                format!("autonomyDenyList.patterns[{idx}]"),
+                ValidationCode::InvalidFormat,
+                format!("autonomyDenyList.patterns[{idx}] ('{pat}') is invalid: {reason}"),
+            ));
+        }
+    }
+}
+
+/// Evaluates a settings map against `policy.deprecated_keys` at ISO date `today_iso`
+/// (`YYYY-MM-DD`), returning `(violations, warnings)`:
+/// - on or before `removeAfter` -> advisory warning naming source, key, and removal date;
+/// - after `removeAfter` -> hard policy violation naming source, key, and removal date.
+#[must_use]
+pub fn check_deprecated_keys_at_date(
+    map: &Map<String, Value>,
+    policy: Option<&PolicyManifest>,
+    source: &str,
+    today_iso: &str,
+) -> (Vec<PolicyViolation>, Vec<PolicyViolation>) {
+    let mut violations = Vec::new();
+    let mut warnings = Vec::new();
+    let Some(pol) = policy else {
+        return (violations, warnings);
+    };
+    if pol.deprecated_keys.is_empty() {
+        return (violations, warnings);
+    }
+    for flat in flatten_setting_paths(map) {
+        if let Some(spec) = pol.deprecated_keys.get(&flat.key) {
+            let reason_suffix = if spec.reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", spec.reason)
+            };
+            if today_iso > spec.remove_after.as_str() {
+                violations.push(PolicyViolation::with_details(
+                    source,
+                    flat.key.as_str(),
+                    ValidationCode::PolicyViolation,
+                    format!(
+                        "deprecated key '{}' expired after {}{reason_suffix}",
+                        flat.key, spec.remove_after
+                    ),
+                ));
+            } else {
+                warnings.push(PolicyViolation::with_details(
+                    source,
+                    flat.key.as_str(),
+                    ValidationCode::PolicyViolation,
+                    format!(
+                        "deprecated key '{}' will stop taking effect after {}{reason_suffix}",
+                        flat.key, spec.remove_after
+                    ),
+                ));
+            }
+        }
+    }
+    (violations, warnings)
+}
+
+/// Checks shipped pack/preset settings for value-level lints and cost-bearing/experimental
+/// agent keys that shipped presets must never enable (while user overrides may still set
+/// cost/experimental keys).
+fn check_shipped_pack_value_and_policy_lints(
+    catalog: &WorkspaceCatalog,
+    source: &str,
+    map: &Map<String, Value>,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    let deprecated_map = catalog.policy.as_ref().map(|p| &p.deprecated_keys);
+    for flat in flatten_setting_paths(map) {
+        let key = flat.key.as_str();
+        let value = flat.value;
+
+        // Deprecated keys are ALWAYS forbidden in shipped packs and presets regardless of date.
+        if let Some(spec) = deprecated_map.and_then(|m| m.get(key)) {
+            let reason_suffix = if spec.reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", spec.reason)
+            };
+            violations.push(PolicyViolation::with_details(
+                source,
+                key,
+                ValidationCode::PolicyViolation,
+                format!(
+                    "shipped pack/preset must not set deprecated key '{key}' (removeAfter: {}){reason_suffix}",
+                    spec.remove_after
+                ),
+            ));
+        }
+
+        // Value-level lint: extensions.autoUpdate rejects boolean true/false and retired strings.
+        if key == "extensions.autoUpdate" {
+            let rejected = match value {
+                Value::Bool(b) => Some(b.to_string()),
+                Value::String(s)
+                    if s.eq_ignore_ascii_case("onlyEnabledExtensions")
+                        || s.eq_ignore_ascii_case("delayed") =>
+                {
+                    Some(format!("\"{s}\""))
+                }
+                _ => None,
+            };
+            if let Some(bad_val) = rejected {
+                violations.push(PolicyViolation::with_details(
+                    source,
+                    key,
+                    ValidationCode::ValueConstraint,
+                    format!(
+                        "extensions.autoUpdate value {bad_val} is rejected by baseline policy (VS Code 1.125+ accepts only \"on\" or \"off\")"
+                    ),
+                ));
+            }
+        }
+
+        // Value-level lint: diffEditor/mergeEditor.diffAlgorithm = "advanced" opts out of WASM diff.
+        if (key == "diffEditor.diffAlgorithm" || key == "mergeEditor.diffAlgorithm")
+            && value
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("advanced"))
+        {
+            violations.push(PolicyViolation::with_details(
+                source,
+                key,
+                ValidationCode::ValueConstraint,
+                format!(
+                    "key {key} set to \"advanced\" opts out of the default VS Code 1.151 WASM diff algorithm; leave unset"
+                ),
+            ));
+        }
+
+        // Shipped-pack-only restrictions: cost-bearing / experimental agent features.
+        if (key.eq_ignore_ascii_case("chat.copilot.securityReview.secretDetection.enabled")
+            || key.eq_ignore_ascii_case("chat.copilot.modelRouter.enabled"))
+            && normalize_bool(value) == Some(true)
+        {
+            violations.push(PolicyViolation::with_details(
+                source,
+                key,
+                ValidationCode::PolicyViolation,
+                format!(
+                    "shipped pack/preset must not enable cost-bearing/experimental key '{key}' (allowed in personal user config overrides only)"
+                ),
+            ));
+        }
+        if key.eq_ignore_ascii_case("chat.defaultModel")
+            && value.as_str().is_some_and(|s| {
+                let lc = s.trim().to_ascii_lowercase();
+                lc == "model-router" || lc.starts_with("model-router:")
+            })
+        {
+            violations.push(PolicyViolation::with_details(
+                source,
+                key,
+                ValidationCode::PolicyViolation,
+                format!(
+                    "shipped pack/preset must not set '{key}' to a model-router value (allowed in personal user config overrides only)"
+                ),
+            ));
+        }
+        if key.eq_ignore_ascii_case("sessions.keepAwakeWhileWorking")
+            && value
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("always"))
+        {
+            violations.push(PolicyViolation::with_details(
+                source,
+                key,
+                ValidationCode::PolicyViolation,
+                format!(
+                    "shipped pack/preset must not set '{key}' to \"always\" (allowed in personal user config overrides only)"
+                ),
+            ));
         }
     }
 }
@@ -1324,7 +1959,15 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
         if let Some(rel) = &def.manifest.settings.workspace {
             if let Some(ws_map) = &def.workspace_settings {
                 let src = module_settings_label(catalog, def, "workspace", rel);
-                validate_settings_fragment(catalog, &src, ws_map, true, &ux_keys, &mut violations);
+                validate_settings_fragment(
+                    catalog,
+                    &src,
+                    ws_map,
+                    true,
+                    &ux_keys,
+                    &mut violations,
+                    &mut warnings,
+                );
             }
         }
         if let Some(rel) = &def.manifest.settings.profile {
@@ -1337,6 +1980,7 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
                     false,
                     &ux_keys,
                     &mut violations,
+                    &mut warnings,
                 );
             }
         }
@@ -1350,7 +1994,7 @@ pub fn validate_repository(catalog: &WorkspaceCatalog) -> ValidationReport {
 
     // 8. Profile recipes, tracked _merged/*.json, exports/*.code-profile, SHA256SUMS,
     //    and forbidden bypass paths.
-    validate_profiles_and_artifacts(catalog, &ux_keys, &mut violations);
+    validate_profiles_and_artifacts(catalog, &ux_keys, &mut violations, &mut warnings);
 
     // 9. Settings inventory integrity, lockfile/baseline currency, and pack key check
     //    (warning mode until every pack extension is covered; hard failure on stale/tampered).
@@ -1636,9 +2280,11 @@ fn validate_settings_fragment(
     is_workspace: bool,
     ux_keys: &[String],
     violations: &mut Vec<PolicyViolation>,
+    warnings: &mut Vec<PolicyViolation>,
 ) {
     let autonomy_policy = catalog.policy.as_ref().map(|p| &p.autonomy_deny_list);
-    check_autonomy_map_with_policy(map, &[], source, autonomy_policy, violations);
+    check_autonomy_map_with_policy(map, &[], source, autonomy_policy, violations, warnings);
+    check_shipped_pack_value_and_policy_lints(catalog, source, map, violations);
 
     if is_workspace {
         if map.contains_key("editor.defaultFormatter") {
@@ -2072,6 +2718,7 @@ fn validate_profiles_and_artifacts(
     catalog: &WorkspaceCatalog,
     ux_keys: &[String],
     violations: &mut Vec<PolicyViolation>,
+    warnings: &mut Vec<PolicyViolation>,
 ) {
     let is_embedded = catalog.root == Path::new(EMBEDDED_ROOT_LABEL);
     let policy = catalog.policy.as_ref();
@@ -2081,21 +2728,27 @@ fn validate_profiles_and_artifacts(
         let src = format!("preset:{name}");
         // Inspect typed ScopedOverrides directly (zero `serde_json::to_value(recipe)` round-trip).
         if !recipe.overrides.workspace.is_empty() {
-            check_autonomy_map_with_policy(
+            let ws_src = format!("{src} (overrides.workspace)");
+            validate_settings_fragment(
+                catalog,
+                &ws_src,
                 &recipe.overrides.workspace,
-                &["overrides", "workspace"],
-                &src,
-                autonomy_policy,
+                true,
+                ux_keys,
                 violations,
+                warnings,
             );
         }
         if !recipe.overrides.profile.is_empty() {
-            check_autonomy_map_with_policy(
+            let prof_src = format!("{src} (overrides.profile)");
+            validate_settings_fragment(
+                catalog,
+                &prof_src,
                 &recipe.overrides.profile,
-                &["overrides", "profile"],
-                &src,
-                autonomy_policy,
+                false,
+                ux_keys,
                 violations,
+                warnings,
             );
         }
 
@@ -2128,7 +2781,15 @@ fn validate_profiles_and_artifacts(
 
         match compiled_res {
             Ok(compiled) => {
-                check_autonomy_map_with_policy(&compiled, &[], &src, autonomy_policy, violations);
+                let mut compiled_warnings = Vec::new();
+                check_autonomy_map_with_policy(
+                    &compiled,
+                    &[],
+                    &src,
+                    autonomy_policy,
+                    violations,
+                    &mut compiled_warnings,
+                );
                 check_baseline_invariants_map(&compiled, &src, true, ux_keys, policy, violations);
             }
             Err(err) => {
@@ -2169,7 +2830,15 @@ fn validate_profiles_and_artifacts(
             for path in files {
                 let src = path.display().to_string();
                 if let Ok(Value::Object(map)) = read_strict_json_value(&path, false) {
-                    check_autonomy_map_with_policy(&map, &[], &src, autonomy_policy, violations);
+                    let mut artifact_warnings = Vec::new();
+                    check_autonomy_map_with_policy(
+                        &map,
+                        &[],
+                        &src,
+                        autonomy_policy,
+                        violations,
+                        &mut artifact_warnings,
+                    );
                     check_baseline_invariants_map(&map, &src, false, ux_keys, policy, violations);
                 }
             }
@@ -2194,12 +2863,14 @@ fn validate_profiles_and_artifacts(
                     let src = path.display().to_string();
                     // Typed CodeProfileBundle deserialization (zero raw `.get("settings")` Value walk).
                     if let Ok(bundle) = read_strict_json::<CodeProfileBundle>(&path) {
+                        let mut bundle_warnings = Vec::new();
                         check_autonomy_map_with_policy(
                             &bundle.settings,
                             &[],
                             &src,
                             autonomy_policy,
                             violations,
+                            &mut bundle_warnings,
                         );
                         check_baseline_invariants_map(
                             &bundle.settings,
@@ -2541,6 +3212,7 @@ mod tests {
         // Workspace fragment: nested and `[language]` forms of a UX key and of the
         // application-scoped telemetry key are reported.
         let mut violations = Vec::new();
+        let mut warnings = Vec::new();
         let fragment = json!({
             head: {tail: 1},
             "[rust]": {ux_key.clone(): 1, "telemetry.telemetryLevel": "all"},
@@ -2553,6 +3225,7 @@ mod tests {
             true,
             &ux_keys,
             &mut violations,
+            &mut warnings,
         );
         let ux_hits = violations
             .iter()

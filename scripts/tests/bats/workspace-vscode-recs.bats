@@ -16,7 +16,7 @@ load test_helper
   [[ "$(jq -S -c '.recommendations | sort' "${ws}/.vscode/extensions.json")" == "${expected_recs}" ]]
 
   # jscearcy.rust-doc-viewer is in unwantedRecommendations; github.copilot (profile-only ai-agents) is NOT leaked!
-  expected_unwanted='["barbosshack.crates-io","dustypomerleau.rust-syntax","foxundermoon.shell-format","jetmartin.bats","jscearcy.rust-doc-viewer","mikestead.dotenv","panicbit.cargo","serayuzgur.crates","shd101wyy.markdown-preview-enhanced"]'
+  expected_unwanted='["barbosshack.crates-io","dustypomerleau.rust-syntax","foxundermoon.shell-format","jetmartin.bats","jscearcy.rust-doc-viewer","mikestead.dotenv","panicbit.cargo","serayuzgur.crates","shd101wyy.markdown-preview-enhanced","swellaby.vscode-rust-test-adapter"]'
   [[ "$(jq -S -c '.unwantedRecommendations | sort' "${ws}/.vscode/extensions.json")" == "${expected_unwanted}" ]]
 
   # Zero AI extensions and zero personal UX keys in workspace files.

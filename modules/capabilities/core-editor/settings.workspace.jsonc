@@ -79,5 +79,8 @@
   "[properties]": {
     "editor.tabSize": 2,
     "editor.insertSpaces": true
+  },
+  "[diff]": {
+    "files.trimTrailingWhitespace": false
   }
 }
