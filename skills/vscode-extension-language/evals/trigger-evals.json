@@ -1,18 +1,86 @@
-[
-  {"query": "How do I wire vscode-languageclient in activate() and deactivate()?", "should_trigger": true},
-  {"query": "How do I read document symbols from rust-analyzer via executeDocumentSymbolProvider?", "should_trigger": true},
-  {"query": "How do I run cargo metadata --no-deps safely in a VS Code extension?", "should_trigger": true},
-  {"query": "How do I resolve Rust #[path] modules using executeDefinitionProvider?", "should_trigger": true},
-  {"query": "How do I implement a DocumentSemanticTokensProvider for custom highlighting?", "should_trigger": true},
-  {"query": "How do I publish diagnostics with vscode.languages.createDiagnosticCollection?", "should_trigger": true},
-  {"query": "How do I implement a CodeActionProvider with providedCodeActionKinds?", "should_trigger": true},
-  {"query": "How do I add a TextMate grammar and InlayHintsProvider for a language?", "should_trigger": true},
-  {"query": "How do I set a strict Content-Security-Policy on a WebviewPanel?", "should_trigger": false},
-  {"query": "How do I declare configuration scopes in package.json?", "should_trigger": false},
-  {"query": "How do I package a VSIX and check it for .env secrets?", "should_trigger": false},
-  {"query": "How do I register a Chat Participant with vscode.chat.createChatParticipant?", "should_trigger": false},
-  {"query": "How do I add a setting to packs/rust.jsonc in artagon-vscode-profiles?", "should_trigger": false},
-  {"query": "Where does VS Code store user keybindings.json on Windows?", "should_trigger": false},
-  {"query": "Write a .instructions.md file for Rust error handling.", "should_trigger": false},
-  {"query": "Create a .prompt.md file for explaining compiler errors.", "should_trigger": false}
-]
+{
+  "contract_version": "artagon/skill-evals/v2",
+  "skill_name": "vscode-extension-language",
+  "queries": [
+    {
+      "query": "How do I wire vscode-languageclient in activate() and deactivate()?",
+      "should_trigger": true,
+      "split": "train"
+    },
+    {
+      "query": "How do I read document symbols from rust-analyzer via executeDocumentSymbolProvider?",
+      "should_trigger": true,
+      "split": "val"
+    },
+    {
+      "query": "How do I run cargo metadata --no-deps safely in a VS Code extension?",
+      "should_trigger": true,
+      "split": "test"
+    },
+    {
+      "query": "How do I resolve Rust #[path] modules using executeDefinitionProvider?",
+      "should_trigger": true,
+      "split": "train"
+    },
+    {
+      "query": "How do I implement a DocumentSemanticTokensProvider for custom highlighting?",
+      "should_trigger": true,
+      "split": "val"
+    },
+    {
+      "query": "How do I publish diagnostics with vscode.languages.createDiagnosticCollection?",
+      "should_trigger": true,
+      "split": "test"
+    },
+    {
+      "query": "How do I implement a CodeActionProvider with providedCodeActionKinds?",
+      "should_trigger": true,
+      "split": "train"
+    },
+    {
+      "query": "How do I add a TextMate grammar and InlayHintsProvider for a language?",
+      "should_trigger": true,
+      "split": "val"
+    },
+    {
+      "query": "How do I set a strict Content-Security-Policy on a WebviewPanel?",
+      "should_trigger": false,
+      "split": "test"
+    },
+    {
+      "query": "How do I declare configuration scopes in package.json?",
+      "should_trigger": false,
+      "split": "train"
+    },
+    {
+      "query": "How do I package a VSIX and check it for .env secrets?",
+      "should_trigger": false,
+      "split": "val"
+    },
+    {
+      "query": "How do I register a Chat Participant with vscode.chat.createChatParticipant?",
+      "should_trigger": false,
+      "split": "test"
+    },
+    {
+      "query": "How do I add a setting to packs/rust.jsonc in artagon-vscode-profiles?",
+      "should_trigger": false,
+      "split": "train"
+    },
+    {
+      "query": "Where does VS Code store user keybindings.json on Windows?",
+      "should_trigger": false,
+      "split": "val"
+    },
+    {
+      "query": "Write a .instructions.md file for Rust error handling.",
+      "should_trigger": false,
+      "split": "test"
+    },
+    {
+      "query": "Create a .prompt.md file for explaining compiler errors.",
+      "should_trigger": false,
+      "split": "train"
+    }
+  ]
+}

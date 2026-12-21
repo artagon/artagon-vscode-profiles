@@ -1,18 +1,86 @@
-[
-  {"query": "How do I register a Language Model Tool with vscode.lm.registerTool?", "should_trigger": true},
-  {"query": "How do I implement prepareInvocation for user confirmation on an LM tool?", "should_trigger": true},
-  {"query": "How do I declare contributes.languageModelTools with inputSchema in package.json?", "should_trigger": true},
-  {"query": "How do I implement vscode.lm.registerMcpServerDefinitionProvider?", "should_trigger": true},
-  {"query": "How do I declare contributes.mcpServerDefinitionProviders in package.json?", "should_trigger": true},
-  {"query": "How do I create a Chat Participant with vscode.chat.createChatParticipant?", "should_trigger": true},
-  {"query": "How do I call host LLMs using vscode.lm.selectChatModels?", "should_trigger": true},
-  {"query": "How do I bundle Agent Skills inside an extension via contributes.chatSkills?", "should_trigger": true},
-  {"query": "How do I declare Workspace Trust in capabilities.untrustedWorkspaces?", "should_trigger": false},
-  {"query": "How do I build a WebviewPanel with a strict CSP nonce?", "should_trigger": false},
-  {"query": "How do I consume rust-analyzer symbols with executeDocumentSymbolProvider?", "should_trigger": false},
-  {"query": "How do I run @vscode/test-cli under xvfb-run?", "should_trigger": false},
-  {"query": "Where does VS Code store workspace mcp.json?", "should_trigger": false},
-  {"query": "Write a .prompt.md file for Copilot Chat.", "should_trigger": false},
-  {"query": "Create a .agent.md custom agent definition.", "should_trigger": false},
-  {"query": "Author a standalone SKILL.md and apm.yml manifest.", "should_trigger": false}
-]
+{
+  "contract_version": "artagon/skill-evals/v2",
+  "skill_name": "vscode-extension-ai-mcp",
+  "queries": [
+    {
+      "query": "How do I register a Language Model Tool with vscode.lm.registerTool?",
+      "should_trigger": true,
+      "split": "train"
+    },
+    {
+      "query": "How do I implement prepareInvocation for user confirmation on an LM tool?",
+      "should_trigger": true,
+      "split": "val"
+    },
+    {
+      "query": "How do I declare contributes.languageModelTools with inputSchema in package.json?",
+      "should_trigger": true,
+      "split": "test"
+    },
+    {
+      "query": "How do I implement vscode.lm.registerMcpServerDefinitionProvider?",
+      "should_trigger": true,
+      "split": "train"
+    },
+    {
+      "query": "How do I declare contributes.mcpServerDefinitionProviders in package.json?",
+      "should_trigger": true,
+      "split": "val"
+    },
+    {
+      "query": "How do I create a Chat Participant with vscode.chat.createChatParticipant?",
+      "should_trigger": true,
+      "split": "test"
+    },
+    {
+      "query": "How do I call host LLMs using vscode.lm.selectChatModels?",
+      "should_trigger": true,
+      "split": "train"
+    },
+    {
+      "query": "How do I bundle Agent Skills inside an extension via contributes.chatSkills?",
+      "should_trigger": true,
+      "split": "val"
+    },
+    {
+      "query": "How do I declare Workspace Trust in capabilities.untrustedWorkspaces?",
+      "should_trigger": false,
+      "split": "test"
+    },
+    {
+      "query": "How do I build a WebviewPanel with a strict CSP nonce?",
+      "should_trigger": false,
+      "split": "train"
+    },
+    {
+      "query": "How do I consume rust-analyzer symbols with executeDocumentSymbolProvider?",
+      "should_trigger": false,
+      "split": "val"
+    },
+    {
+      "query": "How do I run @vscode/test-cli under xvfb-run?",
+      "should_trigger": false,
+      "split": "test"
+    },
+    {
+      "query": "Where does VS Code store workspace mcp.json?",
+      "should_trigger": false,
+      "split": "train"
+    },
+    {
+      "query": "Write a .prompt.md file for Copilot Chat.",
+      "should_trigger": false,
+      "split": "val"
+    },
+    {
+      "query": "Create a .agent.md custom agent definition.",
+      "should_trigger": false,
+      "split": "test"
+    },
+    {
+      "query": "Author a standalone SKILL.md and apm.yml manifest.",
+      "should_trigger": false,
+      "split": "train"
+    }
+  ]
+}
