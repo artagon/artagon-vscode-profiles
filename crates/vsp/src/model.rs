@@ -630,6 +630,41 @@ pub enum ExtensionLifecycle {
     Retired,
 }
 
+/// Built-in VS Code feature that supersedes a third-party extension in `catalog/extensions.jsonc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BuiltinSupersession {
+    /// Name or description of the built-in VS Code feature that makes the extension redundant.
+    pub feature: String,
+    /// VS Code baseline version that introduced the built-in replacement (for example `"1.150.0"`).
+    pub since_version: String,
+}
+
+/// Maintainer vetting metadata recorded for an extension admitted to shipped packs.
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExtensionVettingRecord {
+    /// Verified publisher identifier (`publisher`).
+    pub publisher: String,
+    /// SPDX or upstream license identifier reported by the registry/manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Maintenance posture (`"active"`, `"maintained"`, `"low-activity"`, `"archived"`).
+    pub maintenance_status: String,
+    /// Registries on which the extension was observed (`"marketplace"`, `"open-vsx"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde_as(as = "DefaultOnNull")]
+    pub registries: Vec<String>,
+    /// Known incident or security advisory references, when applicable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde_as(as = "DefaultOnNull")]
+    pub known_incidents: Vec<String>,
+    /// Optional RFC 3339 or ISO date when the vetting record was last reviewed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<String>,
+}
+
 /// Individual extension entry in `catalog/extensions.json` or `catalog/extensions.jsonc`.
 #[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize, Validate, JsonSchema)]
@@ -650,23 +685,45 @@ pub struct ExtensionRecord {
     #[garde(skip)]
     pub universal: bool,
     /// Active replacement ID when `status == superseded`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub replaced_by: Option<String>,
     /// Child extensions installed as part of an extension pack.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[serde_as(as = "DefaultOnNull")]
     #[garde(skip)]
     pub pack_members: Vec<String>,
     /// Theme labels contributed by theme extensions.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[serde_as(as = "DefaultOnNull")]
     #[garde(skip)]
     pub theme_labels: Vec<String>,
     /// Optional human-readable maintainer notes.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub notes: Option<String>,
+    /// Exact versions known to be compromised (version-scoped Step 0 removal; empty means
+    /// all versions when `status == compromised`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde_as(as = "DefaultOnNull")]
+    #[garde(skip)]
+    pub compromised_versions: Vec<String>,
+    /// Primary security advisory URL or identifier confirming a compromise/impersonation record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub advisory: Option<String>,
+    /// Official extension identifier imitated by a confirmed impersonator record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub impersonates: Option<String>,
+    /// Built-in VS Code feature that supersedes this extension (planned as unwanted when installed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub superseded_by_builtin: Option<BuiltinSupersession>,
+    /// Vetting metadata supporting pack admission reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub vetting: Option<ExtensionVettingRecord>,
 }
 
 impl ExtensionRecord {
@@ -687,6 +744,47 @@ impl ExtensionRecord {
             ExtensionStatus::Compromised => ExtensionLifecycle::Compromised,
             ExtensionStatus::Retired => ExtensionLifecycle::Retired,
         }
+    }
+
+    /// Returns `true` when this catalog record requires Step 0 uninstall for an installed
+    /// extension at `installed_version`.
+    ///
+    /// - `status == removed`: always `true` (unconditional removal).
+    /// - `status == compromised` with empty [`Self::compromised_versions`]: always `true`
+    ///   (identifier compromised outright).
+    /// - Non-empty [`Self::compromised_versions`] (whether `status == compromised` or
+    ///   `status == active` for a single compromised historical release): `true` only when
+    ///   `installed_version` matches one of the listed compromised versions.
+    #[must_use]
+    pub fn requires_step0_removal(&self, installed_version: Option<&str>) -> bool {
+        if self.status == ExtensionStatus::Removed {
+            return true;
+        }
+        if !self.compromised_versions.is_empty() {
+            return installed_version
+                .is_some_and(|ver| self.compromised_versions.iter().any(|cv| cv == ver));
+        }
+        self.status == ExtensionStatus::Compromised
+    }
+
+    /// Returns `true` when this record declares a compromise (outright or version-scoped) and
+    /// carries a non-empty primary [`Self::advisory`] reference, or when no compromise is declared.
+    #[must_use]
+    pub fn has_valid_compromise_advisory(&self) -> bool {
+        let is_compromise =
+            self.status == ExtensionStatus::Compromised || !self.compromised_versions.is_empty();
+        if !is_compromise {
+            return true;
+        }
+        self.advisory
+            .as_deref()
+            .is_some_and(|adv| !adv.trim().is_empty())
+    }
+
+    /// Returns `true` when this extension is superseded by a built-in VS Code feature.
+    #[must_use]
+    pub const fn is_superseded_by_builtin(&self) -> bool {
+        self.superseded_by_builtin.is_some()
     }
 }
 
@@ -1863,6 +1961,11 @@ mod tests {
             pack_members: Vec::new(),
             theme_labels: Vec::new(),
             notes: None,
+            compromised_versions: Vec::new(),
+            advisory: None,
+            impersonates: None,
+            superseded_by_builtin: None,
+            vetting: None,
         };
         let extensions = ExtensionCatalog {
             version: 1,

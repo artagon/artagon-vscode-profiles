@@ -2530,11 +2530,8 @@ fn execute_step0_remediation(
         .iter()
         .filter_map(|ext| {
             let rec = catalog.extension_record(&ext.id)?;
-            matches!(
-                rec.status,
-                ExtensionStatus::Compromised | ExtensionStatus::Removed
-            )
-            .then(|| ext.id.clone())
+            rec.requires_step0_removal(ext.version.as_deref())
+                .then(|| ext.id.clone())
         })
         .collect();
 
@@ -2608,13 +2605,17 @@ fn execute_step3_prune(
             Some(rec) => match rec.status {
                 ExtensionStatus::Compromised | ExtensionStatus::Removed => {}
                 ExtensionStatus::Superseded => {
-                    let rep_installed = rec
-                        .replaced_by
-                        .as_deref()
-                        .map(normalize_ext_id_key)
-                        .is_some_and(|rep| installed_now_lc.contains(&rep));
-                    if rep_installed {
-                        candidates.push((lc, "superseded"));
+                    if rec.is_superseded_by_builtin() {
+                        candidates.push((lc, "superseded-by-builtin"));
+                    } else {
+                        let rep_installed = rec
+                            .replaced_by
+                            .as_deref()
+                            .map(normalize_ext_id_key)
+                            .is_some_and(|rep| installed_now_lc.contains(&rep));
+                        if rep_installed {
+                            candidates.push((lc, "superseded"));
+                        }
                     }
                 }
                 ExtensionStatus::Retired => {

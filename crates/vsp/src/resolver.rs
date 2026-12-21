@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 
 use crate::exit_codes::{VspError, VspResult};
 use crate::model::{
-    is_valid_module_id, AiMode, BundleExtensions, CodeProfileBundle, ModuleKind, ProfileRecipe,
-    UxPreset, VsCodeExtensionEntry, VsCodeExtensionIdentifier, WorkspaceCatalog,
+    is_valid_module_id, AiMode, BundleExtensions, CodeProfileBundle, ExtensionStatus, ModuleKind,
+    ProfileRecipe, UxPreset, VsCodeExtensionEntry, VsCodeExtensionIdentifier, WorkspaceCatalog,
     WorkspaceExtensionsFile, COMPILER_UNION_KEYS,
 };
 use crate::provenance::write_file_atomic;
@@ -1049,9 +1049,119 @@ pub fn export_profiles_with_options(
     })
 }
 
+/// Filename of the deterministic `extensions.allowed` policy fragment written by `vsp dev dist`.
+pub const EXTENSIONS_ALLOWED_FILENAME: &str = "extensions-allowed.json";
+
+/// Core first-party VS Code publishers allowed at publisher granularity in `extensions-allowed.json`.
+///
+/// Active extensions from all other publishers are emitted with exact locked version arrays
+/// (`["<version>"]`) derived from `vsp.lock.json` (or `true` when unlocked Tier 3).
+pub const CORE_ALLOWED_PUBLISHERS: &[&str] = &[
+    "github",
+    "microsoft",
+    "ms-azuretools",
+    "ms-dotnettools",
+    "ms-python",
+    "ms-toolsai",
+    "ms-vscode",
+    "vscode",
+];
+
+/// Compiles a deterministic VS Code `extensions.allowed` JSON settings fragment from the
+/// catalog's publisher allow-list, blocked publishers, and `vsp.lock.json`.
+///
+/// Follows the VS Code `1.151` `extensions.allowed` schema:
+/// - `"*": false` (default-deny unlisted extensions)
+/// - Blocked publishers and compromised/removed extensions mapped to `false`
+/// - Core first-party active publishers ([`CORE_ALLOWED_PUBLISHERS`]) mapped to `true`
+/// - Non-core active extensions mapped to `["<locked_version>"]` when pinned in `vsp.lock.json`,
+///   or `true` when unlocked (Tier 3).
+///
+/// This fragment is emitted solely by `vsp dev dist` for opt-in administrator review and is
+/// never written into user or workspace `settings.json`.
+#[must_use]
+pub fn compile_extensions_allowed_fragment(catalog: &WorkspaceCatalog) -> Value {
+    let mut allowed = Map::new();
+    allowed.insert("*".to_string(), Value::Bool(false));
+
+    let mut blocked_pubs: BTreeSet<String> = catalog
+        .blocked_publishers
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    for rec in catalog.extensions.extensions.values() {
+        if rec.status == ExtensionStatus::Compromised && rec.compromised_versions.is_empty() {
+            blocked_pubs.insert(rec.publisher.to_ascii_lowercase());
+        }
+    }
+    for pub_id in &blocked_pubs {
+        allowed.insert(pub_id.clone(), Value::Bool(false));
+    }
+
+    let mut core_active_pubs: BTreeSet<String> = BTreeSet::new();
+    for rec in catalog.extensions.extensions.values() {
+        if rec.status == ExtensionStatus::Active {
+            let pub_lc = rec.publisher.to_ascii_lowercase();
+            if CORE_ALLOWED_PUBLISHERS.contains(&pub_lc.as_str()) && !blocked_pubs.contains(&pub_lc)
+            {
+                core_active_pubs.insert(pub_lc);
+            }
+        }
+    }
+    for pub_id in &core_active_pubs {
+        allowed.insert(pub_id.clone(), Value::Bool(true));
+    }
+
+    for (raw_id, rec) in &catalog.extensions.extensions {
+        let id_lc = raw_id.to_ascii_lowercase();
+        let pub_lc = rec.publisher.to_ascii_lowercase();
+        if rec.status == ExtensionStatus::Removed
+            || (rec.status == ExtensionStatus::Compromised && rec.compromised_versions.is_empty())
+            || blocked_pubs.contains(&pub_lc)
+        {
+            allowed.insert(id_lc, Value::Bool(false));
+            continue;
+        }
+        if rec.status != ExtensionStatus::Active {
+            continue;
+        }
+        let is_core = core_active_pubs.contains(&pub_lc);
+        if is_core && rec.compromised_versions.is_empty() {
+            continue;
+        }
+        let locked_version = catalog
+            .lockfile
+            .as_ref()
+            .and_then(|lf| lf.extensions.get(&id_lc))
+            .and_then(|entry| entry.version())
+            .map(|v| v.as_str().to_string());
+        if let Some(ver) = locked_version {
+            allowed.insert(id_lc, Value::Array(vec![Value::String(ver)]));
+        } else {
+            allowed.insert(id_lc, Value::Bool(true));
+        }
+    }
+
+    let mut root = Map::new();
+    root.insert("extensions.allowed".to_string(), Value::Object(allowed));
+    Value::Object(root)
+}
+
+/// Serializes [`compile_extensions_allowed_fragment`] as canonical deterministic UTF-8 JSON bytes
+/// with a trailing newline.
+///
+/// # Errors
+///
+/// Returns [`VspError::Operational`] if canonical JSON serialization fails.
+pub fn compile_extensions_allowed_bytes(catalog: &WorkspaceCatalog) -> VspResult<Vec<u8>> {
+    let doc = compile_extensions_allowed_fragment(catalog);
+    Ok(to_canonical_json_string(&doc)?.into_bytes())
+}
+
 /// Builds or previews (when `dry_run == true`) the full deterministic release distribution
 /// in `out_dir`: all canonical `.code-profile` bundles + materialized legacy `.code-profile`
-/// alias files + `LC_ALL=C` sorted `SHA256SUMS`.
+/// alias files + `LC_ALL=C` sorted `SHA256SUMS` + deterministic `extensions-allowed.json`
+/// policy fragment (kept separate from `SHA256SUMS` and the 37 `.code-profile` bundles).
 ///
 /// When `dry_run` is `true`, performs ZERO directory creations and ZERO file writes.
 ///
@@ -1063,7 +1173,18 @@ pub fn build_dist_with_options(
     out_dir: &Path,
     dry_run: bool,
 ) -> VspResult<DistReport> {
-    export_profiles_with_options(catalog, &[], out_dir, true, &BTreeMap::new(), dry_run)
+    let report =
+        export_profiles_with_options(catalog, &[], out_dir, true, &BTreeMap::new(), dry_run)?;
+    if !dry_run {
+        let allowed_bytes = compile_extensions_allowed_bytes(catalog)?;
+        write_file_atomic(
+            &out_dir.join(EXTENSIONS_ALLOWED_FILENAME),
+            &allowed_bytes,
+            0o644,
+            false,
+        )?;
+    }
+    Ok(report)
 }
 
 /// Builds the full deterministic release distribution in `out_dir`:

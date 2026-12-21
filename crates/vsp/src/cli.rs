@@ -17,10 +17,11 @@ use serde_with::skip_serializing_none;
 
 use crate::detect::detect_workspace;
 use crate::dev_ops::{
-    run_dev_compat, run_dev_docs_with_action, run_dev_golden_with_action,
-    run_dev_hooks_with_options, run_dev_inventory_with_action, run_dev_pins_with_action,
-    CompatOptions, DevDocsOptions, DevGoldenOptions, DevHooksOptions, DevInventoryOptions,
-    DevPinsOptions, DocsAction, GoldenAction, InventoryAction, PinsAction,
+    run_dev_audit_with_options, run_dev_compat, run_dev_docs_with_action,
+    run_dev_golden_with_action, run_dev_hooks_with_options, run_dev_inventory_with_action,
+    run_dev_pins_with_action_and_admission, CompatOptions, DevAuditOptions, DevDocsOptions,
+    DevGoldenOptions, DevHooksOptions, DevInventoryOptions, DevPinsOptions, DocsAction,
+    GoldenAction, InventoryAction, PinsAction,
 };
 use crate::doctor::{
     audit_user_config, audit_user_config_error, run_doctor_with_options, CheckSeverity,
@@ -1314,6 +1315,10 @@ pub enum DevCommand {
         /// Fail `--check` on any `pending_refresh` or unpinned Tier 2 entry (release gate).
         #[arg(long = "strict", alias = "release-gate")]
         strict: bool,
+
+        /// Explicitly accept reviewed `extensionDependencies` or `extensionPack` additions during `--refresh`.
+        #[arg(long = "accept-manifest-changes")]
+        accept_manifest_changes: bool,
     },
 
     /// Audit VS Code Marketplace engine compatibility across profiles or an extensions file.
@@ -1385,6 +1390,40 @@ pub enum DevCommand {
         /// Fetch missing locked Tier 1/2 extension manifests from Marketplace during `--write`.
         #[arg(long = "fetch-manifests")]
         fetch_manifests: bool,
+    },
+
+    /// Audit catalog extensions against Visual Studio Marketplace, Open VSX, and locked manifests.
+    Audit {
+        /// Optional path to write the canonical JSON audit report atomically.
+        #[arg(long = "out", value_name = "PATH")]
+        out: Option<PathBuf>,
+
+        /// Path to newline-separated or JSON array extensions file to audit instead of the full catalog.
+        #[arg(long = "extensions-file", value_name = "PATH")]
+        extensions_file: Option<PathBuf>,
+
+        /// Override Visual Studio Marketplace `extensionquery` API URL.
+        #[arg(long = "marketplace-url", value_name = "URL")]
+        marketplace_url: Option<String>,
+
+        /// Override Open VSX Registry API base URL.
+        #[arg(long = "openvsx-url", value_name = "URL")]
+        openvsx_url: Option<String>,
+
+        /// Run strictly offline (marks registry metadata unobserved and exits `7`).
+        #[arg(long)]
+        offline: bool,
+
+        /// Override path to local VS Code extensions directory for manifest/activation checks.
+        #[arg(long = "extensions-dir", value_name = "DIR")]
+        extensions_dir: Option<PathBuf>,
+
+        /// Override path to local VSIX cache directory for locked VSIX manifest checks.
+        #[arg(long = "vsix-cache", value_name = "DIR")]
+        vsix_cache: Option<PathBuf>,
+
+        /// Specific profile names whose extensions should be audited.
+        profiles: Vec<String>,
     },
 
     /// Configure repository git hooks (`core.hooksPath = scripts/git-hooks`).
@@ -3484,7 +3523,13 @@ fn run_dev(
             check,
             refresh,
             strict,
+            accept_manifest_changes,
         } => {
+            if accept_manifest_changes && !refresh {
+                return Err(VspError::UsageOrConfig(
+                    "vsp dev pins: --accept-manifest-changes requires --refresh".to_string(),
+                ));
+            }
             let action = PinsAction::try_from(DevPinsOptions {
                 check,
                 refresh,
@@ -3495,7 +3540,13 @@ fn run_dev(
             })?;
             let catalog = load_catalog(catalog_override, ctx)?;
             verbose_log(ctx, format_args!("target: dev pins action={action:?}"));
-            run_dev_pins_with_action(&catalog, action, ctx.json, ctx.quiet)
+            run_dev_pins_with_action_and_admission(
+                &catalog,
+                action,
+                accept_manifest_changes,
+                ctx.json,
+                ctx.quiet,
+            )
         }
         DevCommand::Compat {
             all,
@@ -3567,6 +3618,37 @@ fn run_dev(
             let catalog = load_catalog(catalog_override, ctx)?;
             verbose_log(ctx, format_args!("target: dev inventory action={action:?}"));
             run_dev_inventory_with_action(&catalog, &action, ctx.json, ctx.quiet)
+        }
+        DevCommand::Audit {
+            out,
+            extensions_file,
+            marketplace_url,
+            openvsx_url,
+            offline,
+            extensions_dir,
+            vsix_cache,
+            profiles,
+        } => {
+            let catalog = load_catalog(catalog_override, ctx)?;
+            verbose_log(
+                ctx,
+                format_args!("target: dev audit offline={offline} profiles={profiles:?}"),
+            );
+            run_dev_audit_with_options(
+                &catalog,
+                &DevAuditOptions {
+                    out,
+                    extensions_file,
+                    profiles,
+                    marketplace_url,
+                    openvsx_url,
+                    offline,
+                    extensions_dir,
+                    vsix_cache,
+                    json: ctx.json,
+                    quiet: ctx.quiet,
+                },
+            )
         }
         DevCommand::Hooks => {
             let root = resolve_repo_dir(catalog_override)?;

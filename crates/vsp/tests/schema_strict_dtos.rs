@@ -531,6 +531,11 @@ fn unknown_extension_status_rejected_at_raw_dto_parse_and_lifecycle_pairs_replac
         pack_members: Vec::new(),
         theme_labels: Vec::new(),
         notes: None,
+        compromised_versions: Vec::new(),
+        advisory: None,
+        impersonates: None,
+        superseded_by_builtin: None,
+        vetting: None,
     };
     assert_eq!(
         superseded.lifecycle(),
