@@ -464,6 +464,53 @@ struct PreparedKeybindingsSync {
     conflicts: Vec<KeybindingConflict>,
 }
 
+/// Pre-write keybinding preflight executed BEFORE any disk, `storage.json`, XDG wrapper, or
+/// extension mutation.
+///
+/// Validates symlink containment and JSONC array syntax when an existing `keybindings.json`
+/// path is known, and fails closed with exit `1` under `--strict` whenever any keybinding
+/// conflict is detected.
+#[allow(clippy::too_many_arguments)]
+fn preflight_keybindings_sync(
+    catalog: &WorkspaceCatalog,
+    enabled_ext_ids: &[String],
+    user_dir: &Path,
+    kb_path: Option<&Path>,
+    desired: &[KeybindingEntry],
+    prev_managed: &[KeybindingIdentity],
+    strict: bool,
+) -> VspResult<()> {
+    let existing_entries = match kb_path {
+        Some(path) => {
+            check_path_contained(user_dir, path)?;
+            let existing_text = read_optional_file_text(path)?;
+            parse_existing_keybindings_array(&existing_text, &path.display().to_string())?
+        }
+        None => Vec::new(),
+    };
+    if strict {
+        let conflicts = detect_keybinding_conflicts(
+            catalog,
+            enabled_ext_ids,
+            &existing_entries,
+            prev_managed,
+            desired,
+        );
+        if !conflicts.is_empty() {
+            let details = conflicts
+                .iter()
+                .map(|c| c.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(VspError::Operational(format!(
+                "--strict: {} keybinding conflict(s) detected: {details}",
+                conflicts.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_keybindings_sync(
     catalog: &WorkspaceCatalog,
@@ -1014,35 +1061,9 @@ fn run_user_default_sync(
         req.allow_unsafe_settings,
     )?;
 
-    if !req.no_rtk && resolved_modules.iter().any(|m| m == "rtk-terminal") {
-        let rtk_dir = install_rtk_xdg_wrappers(&catalog.root)?;
-        let rtk_settings = build_rtk_terminal_settings(&rtk_dir);
-        for (k, v) in rtk_settings {
-            desired_settings.insert(k, v);
-        }
-    }
-
-    let existing_text = read_optional_file_text(&settings_path)?;
-    let existing_map = parse_optional_object(&existing_text);
-    if req.ai == Some(AiMode::Off) {
-        delete_keys.extend(retired_ai_off_keys(catalog, &existing_map));
-        restore_quick_suggestions_if_needed(&existing_map, &mut desired_settings);
-    }
+    // Pre-write keybindings conflict & containment gate BEFORE installing XDG RTK wrappers
+    // or writing any file.
     let prev_prov = load_profile_provenance(&store.user_dir, "default");
-    if let Some(prev) = &prev_prov {
-        for old_k in &prev.managed_settings_keys {
-            if !desired_settings.contains_key(old_k) && !delete_keys.contains(old_k) {
-                delete_keys.push(old_k.clone());
-            }
-        }
-    }
-    collect_retire_on_switch_settings(
-        catalog,
-        &resolved_modules,
-        &desired_settings,
-        &mut delete_keys,
-    );
-    let delete_paths = compute_formatter_delete_paths(&resolved_modules);
     let desired_ext_ids: Vec<String> = compile_profile_extensions(catalog, &resolved_modules)?
         .into_iter()
         .map(|entry| entry.identifier.id)
@@ -1061,6 +1082,35 @@ fn run_user_default_sync(
         prev_managed_kbs,
         req.strict,
     )?;
+
+    if !req.no_rtk && resolved_modules.iter().any(|m| m == "rtk-terminal") {
+        let rtk_dir = install_rtk_xdg_wrappers(&catalog.root)?;
+        let rtk_settings = build_rtk_terminal_settings(&rtk_dir);
+        for (k, v) in rtk_settings {
+            desired_settings.insert(k, v);
+        }
+    }
+
+    let existing_text = read_optional_file_text(&settings_path)?;
+    let existing_map = parse_optional_object(&existing_text);
+    if req.ai == Some(AiMode::Off) {
+        delete_keys.extend(retired_ai_off_keys(catalog, &existing_map));
+        restore_quick_suggestions_if_needed(&existing_map, &mut desired_settings);
+    }
+    if let Some(prev) = &prev_prov {
+        for old_k in &prev.managed_settings_keys {
+            if !desired_settings.contains_key(old_k) && !delete_keys.contains(old_k) {
+                delete_keys.push(old_k.clone());
+            }
+        }
+    }
+    collect_retire_on_switch_settings(
+        catalog,
+        &resolved_modules,
+        &desired_settings,
+        &mut delete_keys,
+    );
+    let delete_paths = compute_formatter_delete_paths(&resolved_modules);
 
     let merged = merge_jsonc_object_str(
         &existing_text,
@@ -1325,6 +1375,36 @@ fn run_profile_sync_with_code(
         return Err(VspError::SafetyRefusal(
             "VS Code appears to be running; creating a new profile in storage.json while VS Code is open risks lost updates (close VS Code or pass --force)".to_string(),
         ));
+    }
+
+    // Pre-write keybinding conflict & containment gate BEFORE Step 0 uninstalls, Step 1
+    // `storage.json` / profile-dir creation, Step 2 installs, Step 3 prunes, or XDG wrappers.
+    if !extensions_only {
+        let preflight_desired_kbs = compile_profile_keybindings(catalog, &resolved_modules);
+        let preflight_prev_prov = load_profile_provenance(&store.user_dir, profile_name.as_str());
+        let preflight_prev_kbs = preflight_prev_prov
+            .as_ref()
+            .map_or(&[][..], |p| p.managed_keybindings.as_slice());
+        let preflight_kb_path = if profile_name.is_default() {
+            Some(store.user_dir.join("keybindings.json"))
+        } else {
+            pre_existing_loc.as_deref().map(|loc| {
+                store
+                    .user_dir
+                    .join("profiles")
+                    .join(loc)
+                    .join("keybindings.json")
+            })
+        };
+        preflight_keybindings_sync(
+            catalog,
+            &desired_ext_ids,
+            &store.user_dir,
+            preflight_kb_path.as_deref(),
+            &preflight_desired_kbs,
+            preflight_prev_kbs,
+            req.strict,
+        )?;
     }
 
     let code_bin = match resolved_code_bin {
@@ -1942,37 +2022,64 @@ where
             if trimmed.is_empty() {
                 return Ok(Vec::new());
             }
-            if let Ok(inner) = crate::jsonc::parse_jsonc_value(trimmed, "<bundle.keybindings>") {
-                match inner {
-                    Value::Array(items) => {
-                        return items
+            let inner = crate::jsonc::parse_jsonc_value(trimmed, "<bundle.keybindings>").map_err(
+                |err| {
+                    serde::de::Error::custom(format!("invalid JSON string in keybindings: {err}"))
+                },
+            )?;
+            match inner {
+                Value::Array(items) => items
+                    .into_iter()
+                    .map(|item| {
+                        serde_json::from_value::<KeybindingEntry>(item)
+                            .map_err(serde::de::Error::custom)
+                    })
+                    .collect(),
+                Value::Object(map) => match map.get("keybindings") {
+                    Some(Value::Null) => Ok(Vec::new()),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .cloned()
+                        .map(|item| {
+                            serde_json::from_value::<KeybindingEntry>(item)
+                                .map_err(serde::de::Error::custom)
+                        })
+                        .collect(),
+                    Some(Value::String(nested)) => {
+                        let nested_trimmed = nested.trim();
+                        if nested_trimmed.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        let nested_val = crate::jsonc::parse_jsonc_value(
+                            nested_trimmed,
+                            "<bundle.keybindings.nested>",
+                        )
+                        .map_err(|err| {
+                            serde::de::Error::custom(format!(
+                                "invalid nested JSON string in keybindings: {err}"
+                            ))
+                        })?;
+                        let Value::Array(items) = nested_val else {
+                            return Err(serde::de::Error::custom(
+                                "nested keybindings string must decode to a JSON array",
+                            ));
+                        };
+                        items
                             .into_iter()
                             .map(|item| {
                                 serde_json::from_value::<KeybindingEntry>(item)
                                     .map_err(serde::de::Error::custom)
                             })
-                            .collect();
+                            .collect()
                     }
-                    Value::Object(map) => {
-                        if let Some(Value::String(nested)) = map.get("keybindings") {
-                            if let Ok(Value::Array(items)) = crate::jsonc::parse_jsonc_value(
-                                nested,
-                                "<bundle.keybindings.nested>",
-                            ) {
-                                return items
-                                    .into_iter()
-                                    .map(|item| {
-                                        serde_json::from_value::<KeybindingEntry>(item)
-                                            .map_err(serde::de::Error::custom)
-                                    })
-                                    .collect();
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                    _ => Err(serde::de::Error::custom(
+                        "keybindings string object must contain a 'keybindings' array, JSON string, or null",
+                    )),
+                },
+                other => Err(serde::de::Error::custom(format!(
+                    "keybindings JSON string must decode to an array or envelope object, got {other}"
+                ))),
             }
-            Ok(Vec::new())
         }
         other => Err(serde::de::Error::custom(format!(
             "invalid type: {other}, expected a keybindings array, JSON string, or null"
@@ -2363,6 +2470,35 @@ fn run_bundle_import_apply(
         ));
     }
 
+    let ordered_ids = order_extensions_by_group(catalog, &install_ids);
+
+    // Pre-write keybinding conflict & containment gate BEFORE Step 0 uninstalls, VSIX preflight,
+    // Step 1 `storage.json`/profile-dir creation, Step 2 installs, or Step 3 prunes.
+    let preflight_prev_prov = load_profile_provenance(&store.user_dir, profile_name.as_str());
+    let preflight_prev_kbs = preflight_prev_prov
+        .as_ref()
+        .map_or(&[][..], |p| p.managed_keybindings.as_slice());
+    let preflight_kb_path = if profile_name.is_default() {
+        Some(store.user_dir.join("keybindings.json"))
+    } else {
+        pre_existing_loc.as_deref().map(|loc| {
+            store
+                .user_dir
+                .join("profiles")
+                .join(loc)
+                .join("keybindings.json")
+        })
+    };
+    preflight_keybindings_sync(
+        catalog,
+        &ordered_ids,
+        &store.user_dir,
+        preflight_kb_path.as_deref(),
+        &desired_keybindings,
+        preflight_prev_kbs,
+        req.strict,
+    )?;
+
     let code_bin = require_code_binary()?;
     let lock_path = profile_sync_lock_path(&store.user_dir, profile_name.as_str());
     let _target_lock = acquire_advisory_lock(&lock_path, effective_lock_timeout())?;
@@ -2396,7 +2532,6 @@ fn run_bundle_import_apply(
         installed_lc.remove(&normalize_ext_id_key(rem));
     }
 
-    let ordered_ids = order_extensions_by_group(catalog, &install_ids);
     let missing_ids: Vec<String> = ordered_ids
         .iter()
         .filter(|id| !installed_lc.contains(&normalize_ext_id_key(id)))

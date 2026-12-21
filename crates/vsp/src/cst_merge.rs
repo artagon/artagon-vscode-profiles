@@ -532,10 +532,10 @@ pub fn merge_keybindings_jsonc(
     }
     let desired_ids: BTreeSet<KeybindingIdentity> =
         collapsed_desired.iter().map(|(id, _)| id.clone()).collect();
-    let managed_identities: Vec<KeybindingIdentity> =
-        collapsed_desired.iter().map(|(id, _)| id.clone()).collect();
 
     if existing_text.trim().is_empty() {
+        let managed_identities: Vec<KeybindingIdentity> =
+            collapsed_desired.iter().map(|(id, _)| id.clone()).collect();
         if collapsed_desired.is_empty() {
             return Ok(KeybindingsMergeResult {
                 content: existing_text.to_string(),
@@ -562,6 +562,46 @@ pub fn merge_keybindings_jsonc(
     let parse_opts = default_parse_options();
     let root = CstRootNode::parse(existing_text, &parse_opts)
         .map_err(|err| VspError::Operational(format!("keybindings.json CST parse error: {err}")))?;
+
+    // Comment-only JSONC file (e.g. VS Code's default `// Place your key bindings...` banner):
+    // preserve every comment line above the emitted array without erroring.
+    if root.value().is_none() {
+        if collapsed_desired.is_empty() {
+            return Ok(KeybindingsMergeResult {
+                content: existing_text.to_string(),
+                managed_identities: Vec::new(),
+                added: 0,
+                removed: 0,
+                changed: false,
+            });
+        }
+        let arr: Vec<Value> = collapsed_desired
+            .iter()
+            .map(|(_, e)| e.to_vscode_json_value())
+            .collect();
+        let mut content = existing_text.to_string();
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&to_canonical_json_string(&arr)?);
+        let verified = parse_jsonc_value(&content, "keybindings.json")?;
+        if !verified.is_array() {
+            return Err(VspError::Operational(
+                "internal CST merge error: comment-only keybindings.json did not yield a JSON array"
+                    .to_string(),
+            ));
+        }
+        let managed_identities: Vec<KeybindingIdentity> =
+            collapsed_desired.iter().map(|(id, _)| id.clone()).collect();
+        return Ok(KeybindingsMergeResult {
+            content,
+            managed_identities,
+            added: collapsed_desired.len(),
+            removed: 0,
+            changed: true,
+        });
+    }
+
     let root_arr = root.array_value().ok_or_else(|| {
         VspError::Operational("keybindings.json root is not a JSON array".to_string())
     })?;
@@ -590,14 +630,23 @@ pub fn merge_keybindings_jsonc(
         }
     }
 
+    // Record ownership ONLY for identities that vsp already owned (`prev_managed_set`) and still
+    // desires, or that vsp appends in this sync. Never claim ownership of a pre-existing
+    // user-written entry that happens to share an identity with a pack entry.
+    let mut managed_identities: Vec<KeybindingIdentity> =
+        Vec::with_capacity(collapsed_desired.len());
     let mut added = 0usize;
     for (ident, entry) in &collapsed_desired {
         if surviving_ids.contains(ident) {
+            if prev_managed_set.contains(ident) {
+                managed_identities.push(ident.clone());
+            }
             continue;
         }
         let val = entry.to_vscode_json_value();
         append_value_to_cst_array(&root_arr, &val)?;
         surviving_ids.insert(ident.clone());
+        managed_identities.push(ident.clone());
         added += 1;
     }
 

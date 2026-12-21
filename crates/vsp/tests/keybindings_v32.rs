@@ -24,7 +24,9 @@ use tempfile::TempDir;
 use vsp::cst_merge::merge_keybindings_jsonc;
 use vsp::dev_ops::build_settings_inventory;
 use vsp::keybindings::{
-    compile_profile_keybindings, detect_keybinding_conflicts, validate_toolchain_when_scope,
+    compile_profile_keybindings, detect_keybinding_conflicts, diff_profile_keybindings,
+    filter_user_conflicting_entries, parse_existing_keybindings_array,
+    validate_toolchain_when_scope,
 };
 use vsp::model::{KeybindingEntry, KeybindingIdentity};
 use vsp::policy::validate_repository;
@@ -34,7 +36,7 @@ use vsp::schema_loader::{
     embedded_snapshot_files, load_embedded, load_from_dir, load_from_snapshot,
     InventoryKeybindingEntry, SETTINGS_INVENTORY_REL_PATH,
 };
-use vsp::sync::{run_sync, SyncOptions};
+use vsp::sync::{run_sync, RawBundleImportDto, SyncOptions};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1185,4 +1187,506 @@ fn task_8_7_readme_documented_example_syncs_on_fixture_profile() {
         ..SyncOptions::default()
     };
     let _ = run_sync;
+}
+
+#[test]
+fn regression_fix1_strict_preflight_zero_mutations_across_profile_bundle_and_user_sync() {
+    // Build a temp catalog whose `rust` pack collides with VS Code default `f12`
+    // (`editor.action.revealDefinition`).
+    let cat_tmp = copy_v2_catalog_to_temp();
+    let rust_pack_path = cat_tmp.path().join("packs/rust.jsonc");
+    let mut rust_doc = strip_jsonc_to_value(&fs::read(&rust_pack_path).expect("read rust pack"));
+    rust_doc["keybindings"]["profile"] = json!([{
+        "key": "f12",
+        "command": "rust-analyzer.expandMacro",
+        "when": "editorTextFocus && editorLangId == rust"
+    }]);
+    fs::write(
+        &rust_pack_path,
+        serde_json::to_string_pretty(&rust_doc).expect("ser rust"),
+    )
+    .expect("write conflicting rust pack");
+
+    let sb = CliSandbox::new();
+    // Wrap stub `code` binary to record every invocation to `code.log`.
+    let code_log = sb.dir.path().join("code.log");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = sb.bin_dir.join("code");
+        let list_file = sb.bin_dir.join("installed.txt");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 case \"$*\" in\n\
+                   *--list-extensions*) cat '{}' ; exit 0 ;;\n\
+                   *) exit 0 ;;\n\
+                 esac\n",
+                code_log.display(),
+                list_file.display()
+            ),
+        )
+        .expect("write logging stub code");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+
+    let storage_path = sb.data_dir.join("User/globalStorage/storage.json");
+    let storage_before = fs::read(&storage_path).expect("read initial storage.json");
+    let profiles_before: Vec<_> = fs::read_dir(sb.data_dir.join("User/profiles"))
+        .expect("read profiles dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    let rtk_dir = sb.xdg_config.join("vsp/rtk");
+
+    // 1. Named profile sync (`run_profile_sync_with_code`) on a BRAND-NEW profile with
+    //    `--with rtk-terminal --strict`: must fail BEFORE mutating storage.json, profile dirs,
+    //    XDG RTK wrappers, or invoking `code`.
+    let prof_out = sb.run_vsp(
+        Some(cat_tmp.path()),
+        &[
+            "sync",
+            "-p",
+            "brand-new-strict-rust",
+            "--preset",
+            "rust",
+            "--with",
+            "rtk-terminal",
+            "--allow-unlocked",
+            "--force",
+            "--strict",
+        ],
+    );
+    assert_exit(&prof_out, 1, "profile sync --strict preflight");
+    assert_eq!(
+        fs::read(&storage_path).expect("re-read storage.json"),
+        storage_before,
+        "profile sync --strict must not mutate storage.json"
+    );
+    let profiles_after: Vec<_> = fs::read_dir(sb.data_dir.join("User/profiles"))
+        .expect("read profiles dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(
+        profiles_after, profiles_before,
+        "profile sync --strict must not create a new profile directory"
+    );
+    assert!(
+        !rtk_dir.exists(),
+        "profile sync --strict must not install XDG RTK wrappers"
+    );
+    assert!(
+        !code_log.exists(),
+        "profile sync --strict must not invoke code (no Step 0/Step 2 mutations)"
+    );
+
+    // 2. Bundle import (`run_bundle_import_apply`) on a BRAND-NEW profile with `--strict`:
+    //    must fail BEFORE mutating storage.json, profile dirs, or invoking `code`.
+    let bundle_path = sb.dir.path().join("conflict.code-profile");
+    fs::write(
+        &bundle_path,
+        serde_json::to_string_pretty(&json!({
+            "name": "conflict-import",
+            "settings": {"editor.tabSize": 4},
+            "extensions": {"enabled": ["editorconfig.editorconfig"]},
+            "keybindings": [{
+                "key": "f12",
+                "command": "rust-analyzer.expandMacro",
+                "when": "editorTextFocus && editorLangId == rust"
+            }]
+        }))
+        .expect("ser bundle"),
+    )
+    .expect("write conflict bundle");
+
+    let import_out = sb.run_vsp(
+        None,
+        &[
+            "sync",
+            "--from",
+            bundle_path.to_str().expect("utf8"),
+            "-p",
+            "brand-new-import",
+            "--allow-unlocked",
+            "--force",
+            "--strict",
+        ],
+    );
+    assert_exit(&import_out, 1, "bundle sync --from --strict preflight");
+    assert_eq!(
+        fs::read(&storage_path).expect("re-read storage.json"),
+        storage_before,
+        "bundle sync --strict must not mutate storage.json"
+    );
+    let profiles_after_import: Vec<_> = fs::read_dir(sb.data_dir.join("User/profiles"))
+        .expect("read profiles dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(
+        profiles_after_import, profiles_before,
+        "bundle sync --strict must not create a new profile directory"
+    );
+    assert!(
+        !code_log.exists(),
+        "bundle sync --strict must not invoke code"
+    );
+
+    // 3. Default user sync (`run_user_default_sync`) with `--with rtk-terminal --strict`:
+    //    must fail BEFORE installing XDG RTK wrappers or touching Default settings/keybindings.
+    let user_settings = sb.default_user_dir().join("settings.json");
+    let user_kb = sb.default_user_dir().join("keybindings.json");
+    assert!(!user_settings.exists());
+    assert!(!user_kb.exists());
+
+    let user_out = sb.run_vsp(
+        Some(cat_tmp.path()),
+        &[
+            "sync",
+            "--user",
+            "--preset",
+            "rust",
+            "--with",
+            "rtk-terminal",
+            "--allow-unlocked",
+            "--strict",
+        ],
+    );
+    assert_exit(&user_out, 1, "user sync --strict preflight");
+    assert!(
+        !rtk_dir.exists(),
+        "user sync --strict must not install XDG RTK wrappers before checking conflicts"
+    );
+    assert!(
+        !user_settings.exists(),
+        "user sync --strict must not write Default settings.json"
+    );
+    assert!(
+        !user_kb.exists(),
+        "user sync --strict must not write Default keybindings.json"
+    );
+}
+
+#[test]
+fn regression_fix2_preexisting_user_entry_matching_pack_identity_never_claimed_or_deleted() {
+    let sb = CliSandbox::new();
+    let rust_kb_path = sb.rust_profile_dir().join("keybindings.json");
+
+    // Pre-seed a user-written entry whose `(key, command, when)` happens to match one of the
+    // entries in `packs/rust.jsonc` (`rust-analyzer.expandMacro`).
+    let user_preexisting = concat!(
+        "// User wrote expandMacro before vsp ever synced\n",
+        "[\n",
+        "  {\n",
+        "    \"key\": \"ctrl+alt+r e\",\n",
+        "    \"command\": \"rust-analyzer.expandMacro\",\n",
+        "    \"when\": \"editorTextFocus && editorLangId == rust\"\n",
+        "  }\n",
+        "]\n"
+    );
+    fs::write(&rust_kb_path, user_preexisting).expect("write user pre-existing keybinding");
+
+    // 1. Initial sync adds the OTHER 5 managed entries, leaving the user's entry intact and
+    //    NEVER claiming ownership of it in provenance.
+    let out1 = sb.run_vsp(None, &["sync", "-p", "rust", "--allow-unlocked"]);
+    assert_exit(
+        &out1,
+        0,
+        "initial sync with pre-existing matching user entry",
+    );
+
+    let prov1: ProfileProvenance = serde_json::from_str(
+        &fs::read_to_string(sb.provenance_path("rust")).expect("read provenance"),
+    )
+    .expect("parse provenance");
+    assert_eq!(
+        prov1.managed_keybindings.len(),
+        5,
+        "provenance must record ONLY the 5 entries appended by vsp, not the pre-existing user entry: {:?}",
+        prov1.managed_keybindings
+    );
+    assert!(
+        !prov1
+            .managed_keybindings
+            .iter()
+            .any(|id| id.command == "rust-analyzer.expandMacro"),
+        "vsp must never claim ownership of a pre-existing user entry"
+    );
+
+    // 2. Later sync drops BOTH `rust-analyzer.expandMacro` (user-owned!) and
+    //    `rust-analyzer.peekTests` (vsp-owned!). Only `peekTests` is removed; `expandMacro` survives!
+    let dropped_cat = copy_v2_catalog_to_temp();
+    let rust_pack_path = dropped_cat.path().join("packs/rust.jsonc");
+    let mut rust_doc = strip_jsonc_to_value(&fs::read(&rust_pack_path).expect("read rust pack"));
+    let remaining: Vec<Value> = rust_doc["keybindings"]["profile"]
+        .as_array()
+        .expect("profile array")
+        .iter()
+        .filter(|e| {
+            e["command"] != "rust-analyzer.expandMacro" && e["command"] != "rust-analyzer.peekTests"
+        })
+        .cloned()
+        .collect();
+    assert_eq!(remaining.len(), 4);
+    rust_doc["keybindings"]["profile"] = Value::Array(remaining);
+    fs::write(
+        &rust_pack_path,
+        serde_json::to_string_pretty(&rust_doc).expect("ser"),
+    )
+    .expect("write reduced rust pack");
+
+    let out2 = sb.run_vsp(
+        Some(dropped_cat.path()),
+        &["sync", "-p", "rust", "--allow-unlocked"],
+    );
+    assert_exit(
+        &out2,
+        0,
+        "sync after dropping user-written + vsp-written entries",
+    );
+
+    let final_val: Value = vsp::jsonc::parse_jsonc_value(
+        &fs::read_to_string(&rust_kb_path).expect("read final keybindings"),
+        "final",
+    )
+    .expect("valid jsonc");
+    let arr = final_val.as_array().expect("array");
+    assert_eq!(
+        arr.len(),
+        5,
+        "1 preserved user entry + 4 remaining vsp entries"
+    );
+    assert!(
+        arr.iter()
+            .any(|e| e["command"] == "rust-analyzer.expandMacro"),
+        "pre-existing user entry must survive even when pack stops declaring it"
+    );
+    assert!(
+        !arr.iter()
+            .any(|e| e["command"] == "rust-analyzer.peekTests"),
+        "vsp-written entry must still be removed when pack drops it"
+    );
+}
+
+#[test]
+fn regression_fix3_deserialize_bundle_keybindings_fails_closed_on_malformed_string() {
+    let invalid_payloads: &[(&str, &[u8])] = &[
+        (
+            "malformed json string",
+            br#"{"name":"bad","settings":{},"extensions":{"enabled":[]},"keybindings":"{not json"}"#,
+        ),
+        (
+            "scalar inside json string",
+            br#"{"name":"bad","settings":{},"extensions":{"enabled":[]},"keybindings":"123"}"#,
+        ),
+        (
+            "unexpected object envelope",
+            br#"{"name":"bad","settings":{},"extensions":{"enabled":[]},"keybindings":"{\"wrong\":[]}"}"#,
+        ),
+        (
+            "malformed nested string envelope",
+            br#"{"name":"bad","settings":{},"extensions":{"enabled":[]},"keybindings":"{\"keybindings\":\"[bad\"}"}"#,
+        ),
+        (
+            "non-array nested string envelope",
+            br#"{"name":"bad","settings":{},"extensions":{"enabled":[]},"keybindings":"{\"keybindings\":\"{}\"}"}"#,
+        ),
+    ];
+
+    for (label, bytes) in invalid_payloads {
+        let err = RawBundleImportDto::parse_bytes(bytes, label)
+            .expect_err(&format!("case '{label}' must fail closed"));
+        assert_eq!(
+            err.exit_code().as_i32(),
+            1,
+            "case '{label}' must exit 1: {err}"
+        );
+    }
+
+    // Valid native VS Code string envelopes still parse cleanly.
+    let empty_str = RawBundleImportDto::parse_bytes(
+        br#"{"name":"ok","settings":{},"extensions":{"enabled":[]},"keybindings":"[]"}"#,
+        "empty-array-str",
+    )
+    .expect("valid [] string");
+    assert!(empty_str.keybindings.is_empty());
+
+    let nested_ok = RawBundleImportDto::parse_bytes(
+        br#"{"name":"ok","settings":{},"extensions":{"enabled":[]},"keybindings":"{\"keybindings\":\"[{\\\"key\\\":\\\"ctrl+alt+r e\\\",\\\"command\\\":\\\"rust-analyzer.expandMacro\\\",\\\"when\\\":\\\"editorLangId == rust\\\"}]\"}"}"#,
+        "nested-envelope",
+    )
+    .expect("valid nested envelope");
+    assert_eq!(nested_ok.keybindings.len(), 1);
+    assert_eq!(
+        nested_ok.keybindings[0].command,
+        "rust-analyzer.expandMacro"
+    );
+}
+
+#[test]
+fn regression_fix4_comment_only_keybindings_json_preserves_comments() {
+    let comment_only = concat!(
+        "// Place your key bindings in this file to override the defaults\n",
+        "/* Personal comment header */\n"
+    );
+
+    // 1. Direct parser and empty-desired CST merge succeed and preserve comments byte-for-byte.
+    let parsed_empty =
+        parse_existing_keybindings_array(comment_only, "comment-only.json").expect("parse ok");
+    assert!(parsed_empty.is_empty());
+
+    let noop = merge_keybindings_jsonc(comment_only, &[], &[]).expect("noop merge ok");
+    assert!(!noop.changed);
+    assert_eq!(noop.content, comment_only);
+
+    // 2. End-to-end `vsp diff` and `vsp sync` preserve user comments above the emitted array.
+    let sb = CliSandbox::new();
+    let rust_kb_path = sb.rust_profile_dir().join("keybindings.json");
+    fs::write(&rust_kb_path, comment_only).expect("write comment-only keybindings.json");
+
+    let diff_out = sb.run_vsp(None, &["diff", "-p", "rust", "--allow-unlocked", "--json"]);
+    assert_exit(&diff_out, 0, "diff on comment-only keybindings.json");
+    let diff_val: Value = serde_json::from_slice(&diff_out.stdout).expect("diff json");
+    assert_eq!(
+        diff_val["keybinding_changes"]
+            .as_array()
+            .expect("keybinding_changes")
+            .len(),
+        6
+    );
+
+    let sync_out = sb.run_vsp(None, &["sync", "-p", "rust", "--allow-unlocked"]);
+    assert_exit(&sync_out, 0, "sync on comment-only keybindings.json");
+
+    let synced = fs::read_to_string(&rust_kb_path).expect("read synced");
+    assert!(
+        synced.starts_with(comment_only),
+        "comment-only banner must be preserved verbatim above emitted array; got:\n{synced}"
+    );
+    let parsed_after: Value =
+        vsp::jsonc::parse_jsonc_value(&synced, "synced").expect("valid jsonc after sync");
+    assert_eq!(parsed_after.as_array().expect("array").len(), 6);
+}
+
+#[test]
+fn regression_fix5_conflict_exclusion_keyed_on_full_identity_not_command_when() {
+    let catalog = load_embedded().expect("embedded catalog");
+    let when = Some("editorTextFocus && editorLangId == rust".to_string());
+
+    // Two distinct managed chords for the SAME `(command, when)` pair.
+    let entry_a = KeybindingEntry {
+        key: "ctrl+alt+r e".to_string(),
+        command: "rust-analyzer.expandMacro".to_string(),
+        when: when.clone(),
+        mac: None,
+        linux: None,
+        win: None,
+        args: None,
+        remove: false,
+    };
+    let entry_b = KeybindingEntry {
+        key: "ctrl+alt+r x".to_string(),
+        command: "rust-analyzer.expandMacro".to_string(),
+        when: when.clone(),
+        mac: None,
+        linux: None,
+        win: None,
+        args: None,
+        remove: false,
+    };
+    // Platform-specific override: `mac: "ctrl+f12"` conflicts with user's `ctrl+f12`, while
+    // `entry_d` shares `(command, when)` on an unrelated chord `ctrl+alt+g`.
+    let entry_c = KeybindingEntry {
+        key: "ctrl+alt+f12".to_string(),
+        command: "editor.action.goToTypeDefinition".to_string(),
+        when: when.clone(),
+        mac: Some("ctrl+f12".to_string()),
+        linux: None,
+        win: None,
+        args: None,
+        remove: false,
+    };
+    let entry_d = KeybindingEntry {
+        key: "ctrl+alt+g".to_string(),
+        command: "editor.action.goToTypeDefinition".to_string(),
+        when,
+        mac: None,
+        linux: None,
+        win: None,
+        args: None,
+        remove: false,
+    };
+
+    let desired = vec![
+        entry_a.clone(),
+        entry_b.clone(),
+        entry_c.clone(),
+        entry_d.clone(),
+    ];
+    let existing = vec![
+        json!({
+            "key": "ctrl+alt+r e",
+            "command": "my.custom.one",
+            "when": "editorTextFocus && editorLangId == rust"
+        }),
+        json!({
+            "key": "ctrl+f12",
+            "command": "my.custom.mac",
+            "when": "editorTextFocus && editorLangId == rust"
+        }),
+    ];
+
+    let (changes, conflicts) =
+        diff_profile_keybindings("keybindings.json", &catalog, &[], &existing, &[], &desired);
+    assert_eq!(
+        conflicts.len(),
+        2,
+        "expected 2 user conflicts: {conflicts:?}"
+    );
+    let planned_keys: Vec<&str> = changes.iter().map(|c| c.key.as_str()).collect();
+    assert_eq!(
+        planned_keys,
+        vec!["ctrl+alt+r x", "ctrl+alt+g"],
+        "only the conflicting managed identities may be skipped; non-conflicting chords for the same (command, when) must remain planned"
+    );
+
+    let filtered = filter_user_conflicting_entries(&desired, &conflicts);
+    let filtered_keys: Vec<&str> = filtered.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(filtered_keys, vec!["ctrl+alt+r x", "ctrl+alt+g"]);
+}
+
+#[test]
+fn regression_fix6_when_parser_parentheses_empty_or_branches_and_negation() {
+    // Valid parenthesized and scoped expressions.
+    for valid in [
+        "(editorLangId == rust) && editorTextFocus",
+        "((editorLangId == rust)) && editorTextFocus",
+        "editorLangId == rust && !(foo || bar)",
+        "(editorLangId == rust || resourceExtname == .rs) && editorTextFocus",
+        "(editorLangId == 'rust' && editorTextFocus) || (resourceExtname == '.rs' && editorTextFocus)",
+    ] {
+        assert!(
+            validate_toolchain_when_scope("rust", valid),
+            "expected valid scoped when clause: {valid}"
+        );
+    }
+
+    // Invalid / malformed / negated / bypass expressions MUST fail closed.
+    for invalid in [
+        "editorLangId == rust || ",
+        "|| editorLangId == rust",
+        "editorLangId == rust || || resourceExtname == .rs",
+        "!(editorLangId == rust) && editorTextFocus",
+        "!(editorLangId == rust || resourceExtname == .rs)",
+        "(editorLangId == rust || editorTextFocus) && editorTextFocus",
+        "editorLangId != rust && editorTextFocus",
+        "(editorLangId == rust && editorTextFocus",
+        "editorLangId == rust) && editorTextFocus",
+        "editorLangId == rust && ",
+    ] {
+        assert!(
+            !validate_toolchain_when_scope("rust", invalid),
+            "expected invalid/unscoped when clause to be rejected: {invalid}"
+        );
+    }
 }

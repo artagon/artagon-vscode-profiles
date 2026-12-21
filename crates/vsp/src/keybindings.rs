@@ -53,6 +53,10 @@ pub struct KeybindingChange {
 pub struct KeybindingConflict {
     /// Key chord where the conflict occurs.
     pub key: String,
+    /// Primary `key` chord of the managed pack entry (`entry.key`), distinguishing multiple
+    /// managed entries that share the same `(command, when)` pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_key: Option<String>,
     /// Command declared by the managed pack entry.
     pub managed_command: String,
     /// `when` clause of the managed pack entry, if any.
@@ -67,6 +71,19 @@ pub struct KeybindingConflict {
     pub source: String,
     /// Human-readable conflict summary naming both commands and the source.
     pub message: String,
+}
+
+impl KeybindingConflict {
+    /// Returns the normalized [`KeybindingIdentity`] of the conflicting managed pack entry.
+    #[must_use]
+    pub fn managed_identity(&self) -> KeybindingIdentity {
+        let primary_key = self.managed_key.as_deref().unwrap_or(&self.key);
+        KeybindingIdentity::new(
+            primary_key,
+            &self.managed_command,
+            self.managed_when.as_deref(),
+        )
+    }
 }
 
 /// Normalizes a VS Code keybinding chord for deterministic identity & conflict comparison
@@ -122,7 +139,7 @@ pub fn compile_profile_keybindings(
 
 /// Parses an existing VS Code `keybindings.json` JSONC document into its top-level array items.
 ///
-/// Empty or whitespace-only text yields an empty vector.
+/// Empty, whitespace-only, and comment-only JSONC documents yield an empty vector.
 ///
 /// # Errors
 ///
@@ -130,6 +147,13 @@ pub fn compile_profile_keybindings(
 pub fn parse_existing_keybindings_array(text: &str, label: &str) -> VspResult<Vec<Value>> {
     if text.trim().is_empty() {
         return Ok(Vec::new());
+    }
+    if let Ok(root) =
+        jsonc_parser::cst::CstRootNode::parse(text, &jsonc_parser::ParseOptions::default())
+    {
+        if root.value().is_none() {
+            return Ok(Vec::new());
+        }
     }
     let val = parse_jsonc_value(text, label)?;
     match val {
@@ -142,15 +166,25 @@ pub fn parse_existing_keybindings_array(text: &str, label: &str) -> VspResult<Ve
 
 /// Checks whether a toolchain pack's `when` clause restricts a keybinding to that toolchain's
 /// language(s) (Task 8.1 / `keybindings-management` spec).
+///
+/// Tracks parenthesis depth, rejects empty `||`/`&&` branches and unbalanced parentheses,
+/// strips balanced outer parentheses around positive atoms, and never lets negated `!(...)`
+/// expressions satisfy language scope.
 #[must_use]
 pub fn validate_toolchain_when_scope(pack_id: &str, when: &str) -> bool {
     let normalized = normalize_when_clause(when);
     if normalized.is_empty() {
         return false;
     }
-    // Extract language IDs and file extensions required as top-level `&&` conjuncts
-    // (a top-level `||` where one branch is unscoped cannot satisfy the language-scope rule).
-    let clauses = split_top_level_or(&normalized);
+    expr_matches_toolchain_scope(pack_id, &normalized)
+}
+
+fn expr_matches_toolchain_scope(pack_id: &str, expr: &str) -> bool {
+    // Every top-level `||` branch must be language-scoped (a trailing/empty `||` branch or
+    // unbalanced parentheses fails closed).
+    let Some(clauses) = split_top_level_op(expr, "||") else {
+        return false;
+    };
     if clauses.is_empty() {
         return false;
     }
@@ -160,10 +194,44 @@ pub fn validate_toolchain_when_scope(pack_id: &str, when: &str) -> bool {
 }
 
 fn branch_matches_toolchain_scope(pack_id: &str, branch: &str) -> bool {
-    let lang_ids = extract_eq_values(branch, &["editorLangId", "resourceLangId"]);
-    let exts = extract_eq_values(branch, &["resourceExtname"]);
-    let filenames = extract_eq_values(branch, &["resourceFilename"]);
+    let Some(atoms) = split_top_level_op(branch, "&&") else {
+        return false;
+    };
+    if atoms.is_empty() {
+        return false;
+    }
+    // Check direct positive equality conjuncts first.
+    let lang_ids = extract_eq_values_from_atoms(&atoms, &["editorLangId", "resourceLangId"]);
+    let exts = extract_eq_values_from_atoms(&atoms, &["resourceExtname"]);
+    let filenames = extract_eq_values_from_atoms(&atoms, &["resourceFilename"]);
+    if scope_values_match_pack(pack_id, &lang_ids, &exts, &filenames) {
+        return true;
+    }
+    // Also allow a positive parenthesized sub-expression (e.g.
+    // `(editorLangId == rust || resourceExtname == .rs) && editorTextFocus`),
+    // while strictly refusing negated `!(...)` atoms.
+    for atom in &atoms {
+        let trimmed = atom.trim();
+        if trimmed.starts_with('!') {
+            continue;
+        }
+        if trimmed.starts_with('(') {
+            if let Some(inner) = strip_balanced_outer_parens(trimmed) {
+                if inner != trimmed && expr_matches_toolchain_scope(pack_id, inner) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
+fn scope_values_match_pack(
+    pack_id: &str,
+    lang_ids: &[String],
+    exts: &[String],
+    filenames: &[String],
+) -> bool {
     if pack_id == "rust" || pack_id.starts_with("rust-") {
         return lang_ids.iter().any(|v| v.eq_ignore_ascii_case("rust"))
             || exts.iter().any(|v| v.eq_ignore_ascii_case(".rs"));
@@ -284,12 +352,20 @@ fn managed_effective_chord(entry: &KeybindingEntry, slot: PlatformSlot) -> Optio
 }
 
 fn when_allows_platform(when: &str, slot: PlatformSlot) -> bool {
-    let branches = split_top_level_or(when);
+    let Some(branches) = split_top_level_op(when, "||") else {
+        return true;
+    };
     if branches.is_empty() {
         return true;
     }
     branches.iter().any(|branch| {
-        let tokens: Vec<&str> = branch.split("&&").map(str::trim).collect();
+        let Some(atoms) = split_top_level_op(branch, "&&") else {
+            return true;
+        };
+        let tokens: Vec<&str> = atoms
+            .iter()
+            .filter_map(|a| strip_balanced_outer_parens(a.trim()))
+            .collect();
         let has_mac = tokens.contains(&"isMac");
         let has_linux = tokens.contains(&"isLinux");
         let has_win = tokens.contains(&"isWindows");
@@ -320,8 +396,12 @@ pub fn when_clauses_overlap(a: Option<&str>, b: Option<&str>) -> bool {
         return true;
     };
 
-    let branches_a = split_top_level_or(a_raw);
-    let branches_b = split_top_level_or(b_raw);
+    let Some(branches_a) = split_top_level_op(a_raw, "||") else {
+        return true;
+    };
+    let Some(branches_b) = split_top_level_op(b_raw, "||") else {
+        return true;
+    };
     for ba in &branches_a {
         for bb in &branches_b {
             if conjunctions_overlap(ba, bb) {
@@ -333,9 +413,16 @@ pub fn when_clauses_overlap(a: Option<&str>, b: Option<&str>) -> bool {
 }
 
 fn conjunctions_overlap(a: &str, b: &str) -> bool {
+    let Some(atoms_a_vec) = split_top_level_op(a, "&&") else {
+        return true;
+    };
+    let Some(atoms_b_vec) = split_top_level_op(b, "&&") else {
+        return true;
+    };
+
     // 1. Disjoint language IDs.
-    let langs_a = extract_eq_values(a, &["editorLangId", "resourceLangId"]);
-    let langs_b = extract_eq_values(b, &["editorLangId", "resourceLangId"]);
+    let langs_a = extract_eq_values_from_atoms(&atoms_a_vec, &["editorLangId", "resourceLangId"]);
+    let langs_b = extract_eq_values_from_atoms(&atoms_b_vec, &["editorLangId", "resourceLangId"]);
     if !langs_a.is_empty()
         && !langs_b.is_empty()
         && !langs_a
@@ -346,8 +433,8 @@ fn conjunctions_overlap(a: &str, b: &str) -> bool {
     }
 
     // 2. Disjoint file extensions.
-    let exts_a = extract_eq_values(a, &["resourceExtname"]);
-    let exts_b = extract_eq_values(b, &["resourceExtname"]);
+    let exts_a = extract_eq_values_from_atoms(&atoms_a_vec, &["resourceExtname"]);
+    let exts_b = extract_eq_values_from_atoms(&atoms_b_vec, &["resourceExtname"]);
     if !exts_a.is_empty()
         && !exts_b.is_empty()
         && !exts_a
@@ -358,20 +445,23 @@ fn conjunctions_overlap(a: &str, b: &str) -> bool {
     }
 
     // 3. Markdown custom-editor focus cannot overlap a non-markdown editorLangId.
-    let has_md_focus = |s: &str| {
-        s.split("&&").map(str::trim).any(|t| {
+    let has_md_focus = |atoms: &[String]| {
+        atoms.iter().any(|raw| {
+            let Some(t) = strip_balanced_outer_parens(raw.trim()) else {
+                return false;
+            };
             t == "markdownEditorFocus"
                 || t.starts_with("activeCustomEditorId == 'vscode.markdown.")
                 || t.starts_with("activeCustomEditorId == \"vscode.markdown.")
         })
     };
-    if has_md_focus(a)
+    if has_md_focus(&atoms_a_vec)
         && !langs_b.is_empty()
         && !langs_b.iter().any(|l| l.eq_ignore_ascii_case("markdown"))
     {
         return false;
     }
-    if has_md_focus(b)
+    if has_md_focus(&atoms_b_vec)
         && !langs_a.is_empty()
         && !langs_a.iter().any(|l| l.eq_ignore_ascii_case("markdown"))
     {
@@ -379,11 +469,18 @@ fn conjunctions_overlap(a: &str, b: &str) -> bool {
     }
 
     // 4. Direct boolean negation (`tok` vs `!tok`) across top-level `&&` atoms.
-    let atoms_a: BTreeSet<&str> = a.split("&&").map(str::trim).collect();
-    let atoms_b: BTreeSet<&str> = b.split("&&").map(str::trim).collect();
+    let atoms_a: BTreeSet<&str> = atoms_a_vec
+        .iter()
+        .filter_map(|s| strip_balanced_outer_parens(s.trim()))
+        .collect();
+    let atoms_b: BTreeSet<&str> = atoms_b_vec
+        .iter()
+        .filter_map(|s| strip_balanced_outer_parens(s.trim()))
+        .collect();
     for atom in &atoms_a {
         if let Some(pos) = atom.strip_prefix('!') {
-            if atoms_b.contains(pos.trim()) {
+            let pos = strip_balanced_outer_parens(pos.trim()).unwrap_or(pos.trim());
+            if atoms_b.contains(pos) {
                 return false;
             }
         } else {
@@ -397,26 +494,189 @@ fn conjunctions_overlap(a: &str, b: &str) -> bool {
     true
 }
 
-fn split_top_level_or(expr: &str) -> Vec<String> {
-    expr.split("||")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+/// Strips redundant balanced outer parentheses around `expr`, returning `None` if parentheses
+/// are unbalanced anywhere inside `expr`.
+fn strip_balanced_outer_parens(expr: &str) -> Option<&str> {
+    let mut current = expr.trim();
+    loop {
+        if !has_balanced_parens(current) {
+            return None;
+        }
+        if current.starts_with('(') && current.ends_with(')') && outer_parens_wrap_all(current) {
+            current = current[1..current.len() - 1].trim();
+        } else {
+            return Some(current);
+        }
+    }
 }
 
-fn extract_eq_values(conjunction: &str, keys: &[&str]) -> Vec<String> {
+fn has_balanced_parens(s: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => in_quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && in_quote.is_none()
+}
+
+fn outer_parens_wrap_all(s: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut iter = s.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => in_quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && iter.peek().is_some() {
+                    return false;
+                }
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {
+                if idx == 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    depth == 0
+}
+
+/// Splits `expr` on top-level occurrences of `op` (`"||"` or `"&&"`) at parenthesis depth 0
+/// outside quoted strings. Returns `None` on unbalanced parentheses or empty branches
+/// (e.g. trailing `"a || "` or `"a && && b"`).
+fn split_top_level_op(expr: &str, op: &str) -> Option<Vec<String>> {
+    let unwrapped = strip_balanced_outer_parens(expr)?;
+    if unwrapped.is_empty() {
+        return None;
+    }
+    let bytes = unwrapped.as_bytes();
+    let op_bytes = op.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                in_quote = Some(b);
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+                i += 1;
+            }
+            _ if depth == 0 && bytes[i..].starts_with(op_bytes) => {
+                let seg = unwrapped[start..i].trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                parts.push(seg.to_string());
+                i += op_bytes.len();
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if depth != 0 || in_quote.is_some() {
+        return None;
+    }
+    let tail = unwrapped[start..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    parts.push(tail.to_string());
+    Some(parts)
+}
+
+fn extract_eq_values_from_atoms(atoms: &[String], keys: &[&str]) -> Vec<String> {
     let mut vals = Vec::new();
-    for atom in conjunction.split("&&").map(str::trim) {
-        let Some((lhs, rhs)) = atom.split_once("==") else {
+    for raw_atom in atoms {
+        let trimmed = raw_atom.trim();
+        // Negated atoms (`!(editorLangId == rust)`, `!editorLangId`) never satisfy a positive equality.
+        if trimmed.starts_with('!') {
+            continue;
+        }
+        let Some(unwrapped) = strip_balanced_outer_parens(trimmed) else {
             continue;
         };
+        if unwrapped.starts_with('!') {
+            continue;
+        }
+        let Some((lhs, rhs)) = unwrapped.split_once("==") else {
+            continue;
+        };
+        // Reject `===` or nested `==` ambiguities by trimming cleanly and matching exact lhs key.
         let lhs = lhs.trim();
         if !keys.contains(&lhs) {
             continue;
         }
-        let cleaned = rhs
-            .trim()
+        let rhs_trimmed = rhs.trim();
+        // Ensure no trailing operators remain inside this atom (e.g. unparenthesized `||`).
+        if rhs_trimmed.contains("||") || rhs_trimmed.contains("&&") {
+            continue;
+        }
+        let cleaned = rhs_trimmed
             .trim_matches('\'')
             .trim_matches('"')
             .trim()
@@ -519,12 +779,13 @@ pub fn detect_keybinding_conflicts(
     }
 
     let mut conflicts = Vec::new();
-    let mut seen: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    let mut seen: BTreeSet<(String, KeybindingIdentity, String, String)> = BTreeSet::new();
 
     for entry in desired {
         if entry.remove || entry.command.starts_with('-') {
             continue;
         }
+        let managed_ident = entry.identity();
         for existing in &baselines {
             if existing.command == entry.command {
                 continue;
@@ -545,7 +806,7 @@ pub fn detect_keybinding_conflicts(
 
             let dedup_key = (
                 chord.clone(),
-                entry.command.clone(),
+                managed_ident.clone(),
                 existing.command.clone(),
                 existing.source.clone(),
             );
@@ -558,6 +819,7 @@ pub fn detect_keybinding_conflicts(
             );
             conflicts.push(KeybindingConflict {
                 key: chord,
+                managed_key: Some(entry.key.clone()),
                 managed_command: entry.command.clone(),
                 managed_when: entry.when.clone(),
                 existing_command: existing.command.clone(),
@@ -576,6 +838,8 @@ pub fn detect_keybinding_conflicts(
 ///
 /// Entries that conflict with an existing user-written binding (`source == "user"`) are NOT
 /// scheduled as additions so `vsp` reports the conflict instead of overriding the user's binding.
+/// Exclusion is keyed on the full [`KeybindingIdentity`] (`key`, `command`, `when`) so another
+/// managed chord for the same `(command, when)` is unaffected.
 #[must_use]
 pub fn diff_profile_keybindings(
     file_label: &str,
@@ -593,10 +857,10 @@ pub fn diff_profile_keybindings(
         desired,
     );
 
-    let user_conflicted_cmds: BTreeSet<(&str, Option<&str>)> = conflicts
+    let user_conflicted_ids: BTreeSet<KeybindingIdentity> = conflicts
         .iter()
         .filter(|c| c.source == "user")
-        .map(|c| (c.managed_command.as_str(), c.managed_when.as_deref()))
+        .map(KeybindingConflict::managed_identity)
         .collect();
 
     let existing_ids: BTreeSet<KeybindingIdentity> = existing_entries
@@ -609,10 +873,10 @@ pub fn diff_profile_keybindings(
     let mut changes = Vec::new();
 
     for entry in desired {
-        if user_conflicted_cmds.contains(&(entry.command.as_str(), entry.when.as_deref())) {
+        let ident = entry.identity();
+        if user_conflicted_ids.contains(&ident) {
             continue;
         }
-        let ident = entry.identity();
         if !existing_ids.contains(&ident) {
             changes.push(KeybindingChange {
                 file: file_label.to_string(),
@@ -645,22 +909,22 @@ pub fn diff_profile_keybindings(
     (changes, conflicts)
 }
 
-/// Filters `desired` to exclude entries that conflict with existing user-written bindings so
-/// non-`--strict` sync never shadows a user's binding.
+/// Filters `desired` to exclude entries whose [`KeybindingIdentity`] conflicts with existing
+/// user-written bindings so non-`--strict` sync never shadows a user's binding.
 #[must_use]
 pub fn filter_user_conflicting_entries(
     desired: &[KeybindingEntry],
     conflicts: &[KeybindingConflict],
 ) -> Vec<KeybindingEntry> {
-    let user_conflicted: BTreeSet<(&str, Option<&str>)> = conflicts
+    let user_conflicted_ids: BTreeSet<KeybindingIdentity> = conflicts
         .iter()
         .filter(|c| c.source == "user")
-        .map(|c| (c.managed_command.as_str(), c.managed_when.as_deref()))
+        .map(KeybindingConflict::managed_identity)
         .collect();
 
     desired
         .iter()
-        .filter(|e| !user_conflicted.contains(&(e.command.as_str(), e.when.as_deref())))
+        .filter(|e| !user_conflicted_ids.contains(&e.identity()))
         .cloned()
         .collect()
 }
