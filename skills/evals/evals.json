@@ -52,7 +52,7 @@
       "category": "positive",
       "expected_skill": "vsp-profile-authoring",
       "prompt": "Does a new opt-in pack like perf-experimental need a directory under modules/?",
-      "deterministic_checks": ["states new opt-in packs are Rust-only", "no new modules/ dir"]
+      "deterministic_checks": ["states legacy modules/ and profiles/ are retired", "no new modules/ dir"]
     },
     {
       "id": "core-01",

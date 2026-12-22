@@ -239,17 +239,15 @@ fn task_7_3_7_4_7_5_7_6_rust_validated_additions_and_rust_only_opt_in_packs() {
     let catalog = load_embedded().expect("embedded catalog");
     let root = repo_root();
 
-    // D4 boundary: ZERO new modules/ directories for Rust-only opt-in packs.
+    // Legacy modules/ and profiles/ directories are fully retired.
+    assert!(
+        !root.join("modules").exists() && !root.join("profiles").exists(),
+        "retired legacy directories modules/ and profiles/ must not exist"
+    );
     for opt_in in ["rust-deep-dive", "perf-experimental", "large-repo"] {
         assert!(
             catalog.modules.contains_key(opt_in),
             "expected pack {opt_in} in catalog"
-        );
-        assert!(
-            !root.join("modules/capabilities").join(opt_in).exists()
-                && !root.join("modules/toolchains").join(opt_in).exists()
-                && !root.join("modules/ux").join(opt_in).exists(),
-            "D4 violation: Rust-only pack {opt_in} must NOT have a legacy modules/ mirror"
         );
     }
 

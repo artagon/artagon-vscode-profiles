@@ -755,3 +755,160 @@ is_vscode_running() {
       ;;
   esac
 }
+
+# Shared parsed-config autonomy/exec deny-list check over a JSON object on stdin.
+# Prints matching violation descriptions (one per line) and returns 1 if ANY violation exists.
+# Used by scripts/validate-json.sh and security regression tests (pure Bash 3.2 + jq).
+check_autonomy_denylist_json() {
+  local label="${1:-stdin}"
+  local hits
+  hits="$(jq -r '
+    def norm_bool:
+      if type == "boolean" then .
+      elif type == "string" then
+        (ascii_downcase) as $s
+        | if $s == "true" then true
+          elif $s == "false" then false
+          else . end
+      else . end;
+    def is_non_empty:
+      if type == "array" then (length > 0)
+      elif type == "object" then (length > 0)
+      elif type == "string" then ((gsub("^[[:space:]]+|[[:space:]]+$"; "")) | length > 0)
+      else false end;
+    def is_positive_num:
+      if type == "number" then (. > 0)
+      elif type == "string" then
+        (gsub("^[[:space:]]+|[[:space:]]+$"; "")) as $t
+        | if ($t | test("^[+]?([0-9]+(\\.[0-9]+)?|\\.[0-9]+)$")) then
+            (($t | tonumber) > 0)
+          else false end
+      else false end;
+    def matches_key($k; $path; $target):
+      ($target | ascii_downcase) as $t
+      | ($k | ascii_downcase) as $kl
+      | ($path | ascii_downcase) as $pl
+      | ($kl == $t) or ($pl == $t) or ($pl | endswith("." + $t));
+    def matches_prefix($k; $path; $prefix):
+      ($prefix | ascii_downcase) as $p
+      | ($k | ascii_downcase) as $kl
+      | ($path | ascii_downcase) as $pl
+      | any([$kl, $pl][]; . == $p or startswith($p + ".") or endswith("." + $p) or contains("." + $p + "."));
+    def is_safe_edits_autoapprove($k; $v):
+      ($k == "chat.tools.edits.autoApprove")
+      and (($v | type) == "object")
+      and (($v | to_entries | all((.value | type) == "boolean" and .value == false)));
+    def exec_override_keys:
+      [
+        "claudeCode.claudeProcessWrapper",
+        "claudeCode.environmentVariables",
+        "antigravity.serverArgs",
+        "antigravity.releaseBaseUrl",
+        "antigravity.caCertificates",
+        "chatgpt.cliExecutable"
+      ];
+    def exec_override_prefixes:
+      [
+        "terminal.integrated.profiles",
+        "terminal.integrated.env",
+        "terminal.integrated.automationProfile",
+        "terminal.integrated.defaultProfile"
+      ];
+    def deny_true_keys:
+      [
+        "claudeCode.allowDangerouslySkipPermissions",
+        "geminicodeassist.agentYoloMode",
+        "chat.tools.terminal.ignoreDefaultAutoApproveRules",
+        "chat.autopilot.advanced.enabled",
+        "chat.agent.sandbox.allowUnsandboxedCommands",
+        "chat.agentHost.browserUse.enabled",
+        "chat.agentHost.devContainer.credentialForwarding.enabled",
+        "chat.plugins.enabled",
+        "chat.agentHost.mcpSkills.enabled",
+        "workbench.browser.enableChatTools",
+        "chat.automations.runInBackground"
+      ];
+    def deny_false_keys:
+      [
+        "extensions.verifySignature",
+        "editor.unicodeHighlight.invisibleCharacters",
+        "editor.unicodeHighlight.ambiguousCharacters",
+        "editor.unicodeHighlight.nonBasicASCII"
+      ];
+    def deny_non_empty_keys:
+      [
+        "github.copilot.chat.additionalReadAccessPaths",
+        "chat.plugins.marketplaces",
+        "chat.plugins.paths"
+      ];
+    def deny_positive_number_keys:
+      [
+        "chat.editing.autoAcceptDelay"
+      ];
+    def inspect($p):
+      if type == "object" then
+        to_entries[] as $e
+        | ($p + [$e.key]) as $np
+        | ($np | join(".")) as $path
+        | ($e.value | norm_bool) as $val
+        | (
+            if (is_safe_edits_autoapprove($e.key; $e.value) | not)
+               and (($e.key | test("^chat\\.tools\\..*autoapprov"; "i")) or ($path | test("(^|\\.)chat\\.tools\\..*autoapprov"; "i"))) then
+              "forbidden autonomy key: \($path)"
+            elif ($val == true) and any(deny_true_keys[]; matches_key($e.key; $path; .)) then
+              "forbidden autonomy setting: \($path)=true"
+            elif ($val == false) and any(deny_false_keys[]; matches_key($e.key; $path; .)) then
+              "forbidden autonomy setting: \($path)=false"
+            elif matches_key($e.key; $path; "claudeCode.initialPermissionMode")
+                 and (($e.value | type) == "string")
+                 and ((($e.value | ascii_downcase) == "bypasspermissions") or (($e.value | ascii_downcase) == "acceptedits")) then
+              "forbidden autonomy setting: \($path)=\($e.value)"
+            elif matches_key($e.key; $path; "task.allowAutomaticTasks")
+                 and (($e.value | type) == "string")
+                 and (($e.value | ascii_downcase) == "on") then
+              "forbidden autonomy setting: \($path)=on"
+            elif matches_key($e.key; $path; "chat.tools.terminal.blockDetectedFileWrites")
+                 and (($e.value | type) == "string")
+                 and (($e.value | ascii_downcase) == "never") then
+              "forbidden autonomy setting: \($path)=never"
+            elif matches_key($e.key; $path; "chat.mcp.autostart")
+                 and (((($e.value | type) != "string") or (($e.value | ascii_downcase) != "never"))) then
+              "forbidden autonomy setting: \($path)=\($e.value | tojson)"
+            elif ($e.value | is_non_empty) and any(deny_non_empty_keys[]; matches_key($e.key; $path; .)) then
+              "forbidden non-empty autonomy setting: \($path)"
+            elif ($e.value | is_positive_num) and any(deny_positive_number_keys[]; matches_key($e.key; $path; .)) then
+              "forbidden positive autonomy delay/count: \($path)=\($e.value)"
+            elif matches_key($e.key; $path; "chat.defaultConfiguration.approvals")
+                 and (($e.value | type) == "string")
+                 and (($e.value | ascii_downcase) == "allowall") then
+              "forbidden autonomy object field: \($path)=allowAll"
+            elif matches_key($e.key; $path; "chat.defaultConfiguration.mode")
+                 and (($e.value | type) == "string")
+                 and (($e.value | ascii_downcase) == "autopilot") then
+              "forbidden autonomy object field: \($path)=autopilot"
+            elif any(exec_override_prefixes[]; matches_prefix($e.key; $path; .))
+                 or any(exec_override_keys[]; matches_key($e.key; $path; .)) then
+              "forbidden exec-override key: \($path)"
+            else empty end
+          ),
+          (if is_safe_edits_autoapprove($e.key; $e.value) then empty else ($e.value | inspect($np)) end)
+      elif type == "array" then
+        .[] | inspect($p)
+      elif type == "string" then
+        if test("bypassPermissions|--dangerously-skip-permissions"; "i") then
+          "forbidden bypassPermissions value at: \($p | join("."))"
+        else empty end
+      else empty end;
+    inspect([])
+  ')" || return 2
+
+  if [[ -n "${hits}" ]]; then
+    local line
+    while IFS= read -r line; do
+      [[ -n "${line}" ]] || continue
+      printf 'Error: autonomy deny-list violation in %s: %s\n' "${label}" "${line}" >&2
+    done <<< "${hits}"
+    return 1
+  fi
+  return 0
+}

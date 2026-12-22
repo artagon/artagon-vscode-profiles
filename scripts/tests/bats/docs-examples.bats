@@ -3,40 +3,69 @@
 bats_require_minimum_version 1.5.0
 load test_helper
 
-install_empty_marketplace_curl_mock() {
-  local bin_dir="${1}"
-  mkdir -p "${bin_dir}"
-  cat > "${bin_dir}/curl" <<'MOCK'
-#!/bin/sh
-out=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o) out="$2"; shift 2 ;;
-    *)  shift ;;
-  esac
-done
-if [ -n "${out}" ]; then
-  printf '{"results":[{"extensions":[]}]}\n' > "${out}"
-else
-  printf '{"results":[{"extensions":[]}]}\n'
-fi
-MOCK
-  chmod 0755 "${bin_dir}/curl"
-  export PATH="${bin_dir}:${PATH}"
+start_empty_mock_marketplace() {
+  local port_file="${TEST_TMP}/doc-mp-port.$$"
+  ruby -rsocket -e '
+    port_file = ARGV[0]
+    srv = TCPServer.new("127.0.0.1", 0)
+    File.write(port_file, srv.addr[1].to_s)
+    body = "{\"results\":[{\"extensions\":[]}]}"
+    loop do
+      sock = srv.accept
+      req = ""
+      while (line = sock.gets)
+        req << line
+        break if line == "\r\n" || line == "\n"
+      end
+      if req =~ /Content-Length:\s*(\d+)/i
+        sock.read($1.to_i)
+      end
+      sock.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+      sock.close
+    end
+  ' "${port_file}" >/dev/null 2>&1 &
+  DOC_MP_PID=$!
+  local i=0
+  while [[ ! -s "${port_file}" && "${i}" -lt 50 ]]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  local port
+  port="$(cat "${port_file}")"
+  DOC_MP_URL="http://127.0.0.1:${port}"
 }
 
-@test "docs: v3.0 README.md Quick Start and CLI commands pass flag parsing cleanly on a clean checkout" {
+teardown() {
+  if [[ -n "${DOC_MP_PID:-}" ]]; then
+    kill "${DOC_MP_PID}" 2>/dev/null || true
+    wait "${DOC_MP_PID}" 2>/dev/null || true
+    unset DOC_MP_PID
+  fi
+  unset ARTAGON_VSCODE_DEPRECATION_SEEN ARTAGON_VSCODE_DEPRECATION_ACK \
+        ARTAGON_VSCODE_DEPRECATION_SUMMARY ARTAGON_VSCODE_DEPRECATION_COUNT \
+        ARTAGON_VSCODE_TRUST_UNKNOWN_PUBLISHER ARTAGON_VSCODE_BYPASS_PINS \
+        ARTAGON_VSCODE_ALLOW_TEST_PIN_URL ARTAGON_VSCODE_ALLOW_UNLOCKED \
+        ARTAGON_VSCODE_MARKETPLACE_API_URL VSP_MARKETPLACE_API_URL ARTAGON_VSCODE_PINS_FILE \
+        FAILING_EXTS VSCODE_USER_DIR VSCODE_USER_DATA_DIR VSPCLI_ROOT \
+        VSCODE_VSIX_CACHE_DIR VSCODE_BATCH_INSTALL VSP_COMPAT_VSPCLI \
+        VSP_FORCE_BASH VSP_USE_RUST_SHIM CODE_MOCK_STATE_DIR CODE_LOG
+  export PATH="${REAL_ORIG_PATH}"
+  if [[ -n "${TEST_TMP:-}" ]] && [[ "${TEST_TMP}" != "${BATS_TEST_TMPDIR:-}" ]]; then
+    rm -rf "${TEST_TMP}"
+  fi
+}
+
+@test "docs: README.md Quick Start and CLI commands execute cleanly against compiled vsp" {
   require_bin jq
   install_code_mock "${TEST_TMP}/bin"
-  install_empty_marketplace_curl_mock "${TEST_TMP}/mp-bin"
 
-  # Never document unsupported --ux flag on import-profile.sh/vspcli import, retired v2 script invocations,
+  # Never document unsupported --ux flag on import-profile.sh, retired v2 script invocations,
   # or dead raw-branch exports/*.code-profile markdown links.
   ! grep -E 'import-profile\.sh.*--ux|vspcli[[:space:]]+import.*--ux' "${REPO_ROOT}/README.md"
-  ! grep -Eq 'bash[[:space:]]+scripts/(setup-rust-toolchain|setup-cpp-toolchain)\.sh|source[[:space:]]+scripts/\.vspcli-completion\.' "${REPO_ROOT}/README.md"
+  ! grep -Eq 'bash[[:space:]]+scripts/(setup-rust-toolchain|setup-cpp-toolchain|compose-settings|export-profiles|check-extension-compatibility)\.sh|source[[:space:]]+scripts/\.vspcli-completion\.' "${REPO_ROOT}/README.md"
   ! grep -Eq '\]\(exports/[^)]+\.code-profile\)' "${REPO_ROOT}/README.md"
 
-  # v3.0 README uses native Packs matrix headers and documents core unified `vsp` commands.
+  # README uses native Packs matrix headers and documents core unified `vsp` commands.
   grep -Fq '| Profile | Description | Included Packs | Extensions | Bundle Artifact |' "${REPO_ROOT}/README.md"
   grep -Fq '### Packs (`packs/`)' "${REPO_ROOT}/README.md"
   for expected_cmd in "vsp --version" "vsp list" "vsp show" "vsp detect" "vsp diff" "vsp sync" "vsp use" "vsp open" "vsp doctor"; do
@@ -71,14 +100,11 @@ MOCK
   cmd_count="$(wc -l < "${cmds_file}" | tr -d ' ')"
   [[ "${cmd_count}" -ge 8 ]]
 
-  # Provide an offline `vsp` shim on PATH using bin/vsp Bash fallback so tests run identically
-  # on clean checkouts with zero tracked exports/ and zero pre-built target/ binary.
+  # Put compiled Rust `vsp` on PATH via a thin wrapper delegating to bin/vsp.
   vsp_shim_bin="${TEST_TMP}/vsp-shim-bin"
   mkdir -p "${vsp_shim_bin}"
   cat > "${vsp_shim_bin}/vsp" <<EOF
 #!/usr/bin/env bash
-unset VSP_BIN
-export VSP_FORCE_BASH=1
 exec "${REPO_ROOT}/bin/vsp" "\$@"
 EOF
   chmod 0755 "${vsp_shim_bin}/vsp"
@@ -104,7 +130,7 @@ EOF
       echo "README command failed flag/arg validation (exit=${rc}): ${cmd}" >&2
       return 1
     fi
-    # Core read/sync/export/open/use examples must succeed cleanly offline (doctor --strict may exit 1 on clean Default profile).
+    # Core read/sync/export/open/use examples must succeed cleanly offline.
     case "${cmd}" in
       "vsp --version"|"vsp list "*|"vsp show "*|"vsp detect "*|"vsp diff "*|"vsp sync "*|"vsp open "*|"vsp use "*|"vsp export "*)
         if [[ "${rc}" -ne 0 ]]; then
@@ -122,29 +148,26 @@ EOF
   [[ -f "${VSCODE_USER_DIR}/profiles/${rust_loc}/settings.json" ]]
   grep -q 'action=open profile=rust' "${CODE_LOG}"
 
-  # Verify legacy vspcli compatibility commands and check-extension-compatibility.sh cleanly on clean checkout.
+  # Verify legacy vspcli compatibility commands cleanly on packs/-only checkout.
   run vspcli list
   [[ "${status}" -eq 0 ]]
   run vspcli detect --json "${ws_repo}"
   [[ "${status}" -eq 0 ]]
-  set +e
-  (cd "${REPO_ROOT}" && bash scripts/check-extension-compatibility.sh --all --marketplace-only --json) >/dev/null 2>&1
-  compat_rc=$?
-  set -e
-  [[ "${compat_rc}" -ne 2 && "${compat_rc}" -ne 4 ]]
 }
 
-@test "docs: docs/EXTENSION_COMPATIBILITY.md options and commands match check-extension-compatibility.sh --help" {
+@test "docs: docs/EXTENSION_COMPATIBILITY.md options and commands match vsp dev compat --help" {
+  require_bin ruby
   install_code_mock "${TEST_TMP}/bin"
-  install_empty_marketplace_curl_mock "${TEST_TMP}/mp-bin"
+  start_empty_mock_marketplace
 
   doc="${REPO_ROOT}/docs/EXTENSION_COMPATIBILITY.md"
 
-  # Dead/nonexistent flags must not appear anywhere in docs/EXTENSION_COMPATIBILITY.md.
+  # Dead/retired script invocations must not appear in docs/EXTENSION_COMPATIBILITY.md.
+  ! grep -Eq 'check-extension-compatibility\.sh|profiles/[a-z-]+/extensions\.json' "${doc}"
   ! grep -Eq '(^|[[:space:]])(--verbose|--no-cache|-v)([[:space:]]|$)' "${doc}"
 
-  # Every option listed in the Options: block must exist in --help output.
-  help_out="$("${BASH}" "${SCRIPTS_DIR}/check-extension-compatibility.sh" --help)"
+  # Every option listed in the Options: block must exist in `vsp dev compat --help`.
+  help_out="$(vsp_run dev compat --help)"
   doc_flags="$(awk '
     /^Options:/ { in_opts=1; next }
     /^```/      { in_opts=0; next }
@@ -159,14 +182,17 @@ EOF
   while IFS= read -r flag; do
     [[ -n "${flag}" ]] || continue
     if [[ "${help_out}" != *"${flag}"* ]]; then
-      echo "Documented option not present in check-extension-compatibility.sh --help: ${flag}" >&2
+      echo "Documented option not present in vsp dev compat --help: ${flag}" >&2
       return 1
     fi
   done <<< "${doc_flags}"
 
-  # Extract every bash scripts/check-extension-compatibility.sh command in the guide and run it offline.
+  # Extract every `vsp dev compat ...` command inside fenced bash blocks and run it against the local mock server.
   cmds_file="${TEST_TMP}/compat-doc-cmds.txt"
   awk '
+    /^```bash/ { in_code=1; buf=""; next }
+    /^```/     { in_code=0; buf=""; next }
+    !in_code   { next }
     /\\$/ {
       sub(/\\$/, "")
       buf = buf $0 " "
@@ -175,7 +201,7 @@ EOF
     {
       line = buf $0
       buf = ""
-      pos = index(line, "bash scripts/check-extension-compatibility.sh")
+      pos = index(line, "vsp dev compat")
       if (pos > 0) {
         cmd = substr(line, pos)
         sub(/[[:space:]]*\|\|.*$/, "", cmd)
@@ -187,18 +213,24 @@ EOF
   ' "${doc}" > "${cmds_file}"
 
   cmd_count="$(wc -l < "${cmds_file}" | tr -d ' ')"
-  [[ "${cmd_count}" -ge 8 ]]
+  [[ "${cmd_count}" -ge 6 ]]
 
-  # Build profiles once in a temp repo copy so `--all` and `--extensions-file profiles/rust/extensions.json` run fast on a clean checkout.
-  compat_repo="${TEST_TMP}/compat-doc-repo"
-  mkdir -p "${compat_repo}"
-  cp -R "${REPO_ROOT}/catalog" "${REPO_ROOT}/modules" "${REPO_ROOT}/profiles" "${REPO_ROOT}/scripts" "${compat_repo}/"
-  VSPCLI_ROOT="${compat_repo}" "${BASH}" "${compat_repo}/scripts/compose-settings.sh" >/dev/null
+  vsp_shim_bin="${TEST_TMP}/compat-vsp-bin"
+  mkdir -p "${vsp_shim_bin}"
+  cat > "${vsp_shim_bin}/vsp" <<EOF
+#!/usr/bin/env bash
+exec "${REPO_ROOT}/bin/vsp" "\$@"
+EOF
+  chmod 0755 "${vsp_shim_bin}/vsp"
+
+  compat_work="${TEST_TMP}/compat-doc-work"
+  mkdir -p "${compat_work}"
+  printf 'rust-lang.rust-analyzer\n' > "${compat_work}/extensions.txt"
 
   while IFS= read -r cmd; do
     [[ -n "${cmd}" ]] || continue
     set +e
-    (cd "${compat_repo}" && VSPCLI_ROOT="${compat_repo}" eval "${cmd}") >/dev/null 2>&1
+    (cd "${compat_work}" && PATH="${vsp_shim_bin}:${PATH}" VSP_MARKETPLACE_API_URL="${DOC_MP_URL}" eval "${cmd}") >/dev/null 2>&1
     rc=$?
     set -e
     if [[ "${rc}" -eq 2 || "${rc}" -eq 4 ]]; then
@@ -273,33 +305,4 @@ EOF
   [[ "${status}" -ne 0 ]]
   [[ "${stderr}" == *"malformed"* ]]
   cmp -s "${TEST_TMP}/snap-duplicate" "${fix}/AGENTS.md"
-}
-
-@test "setup-java-toolchain: preserves existing .vscode/tasks.json untouched and directs user to vspcli apply" {
-  install_code_mock "${TEST_TMP}/bin"
-
-  ws_existing="$(make_workspace java-existing-tasks build.gradle)"
-  mkdir -p "${ws_existing}/.vscode"
-  cat > "${ws_existing}/.vscode/tasks.json" <<'EOF'
-{
-  // Custom user task must never be overwritten
-  "version": "2.0.0",
-  "tasks": [
-    { "label": "Custom: User Task", "type": "shell", "command": "./custom.sh" }
-  ]
-}
-EOF
-  cp "${ws_existing}/.vscode/tasks.json" "${TEST_TMP}/tasks-snap.json"
-
-  run --separate-stderr "${BASH}" "${SCRIPTS_DIR}/setup-java-toolchain.sh" java-gradle "${ws_existing}"
-  [[ "${status}" -ne 0 ]]
-  [[ "${stderr}" == *"refusing to overwrite"* ]]
-  [[ "${stderr}" == *"vspcli apply"* ]]
-  cmp -s "${TEST_TMP}/tasks-snap.json" "${ws_existing}/.vscode/tasks.json"
-
-  # Clean workspace without existing tasks.json still copies tasks.example.json cleanly.
-  ws_clean="$(make_workspace java-clean-tasks build.gradle)"
-  run --separate-stderr "${BASH}" "${SCRIPTS_DIR}/setup-java-toolchain.sh" java-gradle "${ws_clean}"
-  [[ "${status}" -eq 0 ]]
-  cmp -s "${REPO_ROOT}/profiles/java-gradle/tasks.example.json" "${ws_clean}/.vscode/tasks.json"
 }

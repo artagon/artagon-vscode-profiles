@@ -1,5 +1,5 @@
 {
-  "note": "Install-time verified SHA-256 VSIX pins for universal core/UX extensions. Refresh via scripts/refresh-pins.sh.",
+  "note": "Install-time verified SHA-256 VSIX pins for universal core/UX extensions. Refresh via vsp dev pins --refresh.",
   "pins": {
     "catppuccin.catppuccin-vsc": {
       "sha256": "ebf347664837edbe91c9920ff3d14c96d4a28beeec0b95137c76058326329780",

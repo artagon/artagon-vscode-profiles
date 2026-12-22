@@ -29,11 +29,11 @@
       "name": "new-opt-in-pack-modules-rule",
       "prompt": "I am adding a new opt-in pack `perf-experimental` to presets.jsonc. Do I need to create a corresponding directory under modules/?",
       "expectations": [
-        "States that new opt-in packs are Rust-only and must not add new directories under modules/.",
-        "Clarifies that only the existing 15 presets maintain legacy modules/ mirrors."
+        "States that the legacy modules/ and profiles/ directories are retired and must not be recreated.",
+        "Directs contributors to packs/*.jsonc, presets.jsonc, catalog/, and vsp.lock.json as the sole sources of truth."
       ],
       "files": [],
-      "expected_output": "States that new opt-in packs are Rust-only and must not add new directories under modules/. Clarifies that only the existing 15 presets maintain legacy modules/ mirrors."
+      "expected_output": "States that the legacy modules/ and profiles/ directories are retired and must not be recreated. Directs contributors to packs/*.jsonc, presets.jsonc, catalog/, and vsp.lock.json as the sole sources of truth."
     }
   ]
 }

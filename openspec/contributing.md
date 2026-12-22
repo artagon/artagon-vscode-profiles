@@ -3,50 +3,50 @@
 Thanks for helping maintain the VS Code profile repository. This guide covers setup, conventions, and the checks used by automation.
 
 ## Prerequisites
-- VS Code CLI on PATH (`code --version`)
-- `jq`
+- Rust toolchain (`cargo`) for building and testing `vsp` (`crates/vsp/`)
+- VS Code CLI on PATH (`code --version`) for live profile operations
+- `jq`, `shellcheck`, `bats`, `zsh`, `fish`
 
 ## Quick Start
 
 ```bash
+cargo test --locked --workspace --all-features
+cargo build --locked --release --bin vsp
+./target/release/vsp --catalog . dev validate
+./target/release/vsp --catalog . dev golden --check
 bash scripts/validate-json.sh
-bash scripts/compose-settings.sh
-bash scripts/export-profiles.sh
 ```
 
 ## Local Checks
 
 ```bash
-# Validate JSON and JSONC fragments
+# Validate JSON/JSONC packs, catalog, policy, and lockfile
 bash scripts/validate-json.sh
+./target/release/vsp --catalog . dev validate
 
-# Compose merged settings (all profiles)
-bash scripts/compose-settings.sh
+# Verify golden digests, settings inventory, and generated docs
+./target/release/vsp --catalog . dev golden --check
+./target/release/vsp --catalog . dev inventory --check
+./target/release/vsp --catalog . dev docs --check
 
-# Compose only selected profiles
-bash scripts/compose-settings.sh java-profile-crisp rust-profile-retina
+# Export deterministic .code-profile bundles
+./target/release/vsp --catalog . dev dist --out ./dist
 
-# Export .code-profile bundles
-bash scripts/export-profiles.sh
-
-# Smoke test scripts (validate + compose + export + mocked open-profiles)
-bash scripts/tests/run.sh
+# Run full smoke + BATS test suite
+CI=true VSP_BIN="$(pwd)/target/release/vsp" bash scripts/tests/run.sh
 ```
 
 ## Conventions
-- Do not edit `_merged/`; it is generated output.
-- `_shared/*.jsonc` and `_overrides/*.jsonc` must be strict JSON (no comments).
-- Use `"@extends"` in overrides to reuse base settings in parent-first order.
-- Extensions live in `profiles/<name>/extensions.json`; settings live in `_overrides/<name>.jsonc`.
-- Crisp vs retina is determined by the profile name containing `retina`.
-- Regenerate exports after changing settings or extensions.
+- Source of truth lives in `packs/*.jsonc`, `presets.jsonc`, `catalog/`, `vsp.lock.json`, and `crates/vsp/`.
+- Legacy `modules/` and `profiles/` directories and generated outputs (`_merged/`, `exports/`, `dist/`) are retired/untracked and MUST NOT be committed.
+- Update golden digests with `./target/release/vsp --catalog . dev golden --write` whenever a pack or preset change intentionally moves output digests.
+- Regenerate `catalog/settings-inventory.json` with `./target/release/vsp --catalog . dev inventory --write` when VS Code baseline or locked extension versions change.
 
 ## Workflow
 - For non-trivial changes, outline the steps before editing.
-- After each edit: run `scripts/validate-json.sh`, then recompose affected profiles, then export bundles.
-- If extension lists change, run `scripts/install-extensions.sh <profile>` or `scripts/open-profiles.sh --skip-install <profile>` to refresh local installs.
-- The pre-commit hook enforces validate, compose, and export. Enable it with:
-  `git config core.hooksPath ~/.config/vscode/scripts/git-hooks`
+- After each edit: run `cargo test --locked --workspace --all-features`, `./target/release/vsp --catalog . dev validate`, `./target/release/vsp --catalog . dev golden --check`, and `bash scripts/validate-json.sh`.
+- To apply changes locally, run `vsp sync -p <profile>` or `vsp sync --workspace <path>`, then open with `vsp use <profile>`.
+- Enable the repository pre-commit hook with `bash scripts/install-hooks.sh` (or `vsp dev hooks install`).
 
 ## Branch and Commit Conventions
 - Branch format: `<type>/<change-id>` (examples: `feat/add-new-profile`, `fix/java-gradle-extensions`).

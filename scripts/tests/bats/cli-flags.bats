@@ -7,7 +7,6 @@ load test_helper
   run vspcli --help
   [[ "${status}" -eq 0 ]]
   [[ "${output}" == *"vspcli"* ]]
-  [[ "${output}" == *"build"* ]]
   [[ "${output}" == *"reconcile"* ]]
   [[ "${output}" == *"doctor"* ]]
   [[ "${output}" == *"--list"* ]]
@@ -63,10 +62,10 @@ load test_helper
   [[ -f "${ws}/.vscode/settings.json" ]]
 }
 
-@test "cli: --migrate-catalog --doctor returns 0 when clean" {
-  run vspcli --migrate-catalog --doctor
-  [[ "${status}" -eq 0 ]]
-  [[ "${output}" == *"15 profiles present"* ]]
+@test "cli: retired --migrate-catalog exits 4 with vsp 3 guidance" {
+  run --separate-stderr vspcli --migrate-catalog --doctor
+  [[ "${status}" -eq 4 ]]
+  [[ "${stderr}" == *"not available in vsp 3"* ]]
 }
 
 @test "cli: unknown flag exits non-zero" {
@@ -94,13 +93,17 @@ load test_helper
   [[ "${output}" == *"--target accepts only one"* ]]
 }
 
-@test "cli: migration cannot be combined with other actions" {
-  run vspcli --migrate-catalog --detect
+@test "cli: retired build and migrate verbs exit 4 with guidance" {
+  run --separate-stderr vspcli build
   [[ "${status}" -eq 4 ]]
-  [[ "${output}" == *"--migrate-catalog cannot be combined with: --detect"* ]]
+  [[ "${stderr}" == *"vsp dev dist"* ]]
+
+  run --separate-stderr vspcli --migrate-catalog --detect
+  [[ "${status}" -eq 4 ]]
+  [[ "${stderr}" == *"not available in vsp 3"* ]]
 }
 
-@test "cli: relative symlink chain on PATH resolves scripts/lib and exits 0 on --help" {
+@test "cli: relative symlink chain on PATH resolves vspcli shim and exits 0 on --help" {
   hop_dir="${TEST_TMP}/hop dir"
   bin_dir="${TEST_TMP}/my bin"
   mkdir -p "${hop_dir}" "${bin_dir}"
@@ -113,7 +116,7 @@ load test_helper
 
   run env PATH="${bin_dir}:${PATH}" vspcli --help
   [[ "${status}" -eq 0 ]]
-  [[ "${output}" == *"vspcli — Manage Artagon VS Code"* ]]
+  [[ "${output}" == *"vsp compatibility mode"* ]]
   [[ "${output}" == *"reconcile"* ]]
 }
 
@@ -122,19 +125,26 @@ load test_helper
   run --separate-stderr vspcli --detect --check-compat=off "${ws}"
   [[ "${status}" -eq 0 ]]
   [[ "${stderr}" == *"deprecated"* ]]
-  [[ "${stderr}" == *"vspcli detect"* ]]
-  [[ "${stderr}" == *"vspcli apply"* ]]
+  [[ "${stderr}" == *"vsp detect"* ]]
+  [[ "${stderr}" == *"vsp sync"* ]]
   [[ -f "${ws}/.vscode/extensions.json" ]]
   [[ -f "${ws}/.vscode/settings.json" ]]
 }
 
-@test "cli: detect propagates module discovery failure instead of exiting 3 (no toolchain detected)" {
-  bad_repo="${TEST_TMP}/bad-detect-repo"
-  mkdir -p "${bad_repo}/modules/toolchains/rust"
-  printf '{broken json\n' > "${bad_repo}/modules/toolchains/rust/module.json"
+@test "cli: detect propagates broken packs/ catalog failure and retired legacy catalog fails closed with exit 4" {
   ws="$(make_workspace rust-bad-cat Cargo.toml)"
 
-  run env VSPCLI_ROOT="${bad_repo}" "${BASH}" "${SCRIPTS_DIR}/detect-toolchain.sh" "${ws}"
+  bad_repo="${TEST_TMP}/bad-detect-repo"
+  mkdir -p "${bad_repo}/packs"
+  printf '{broken jsonc\n' > "${bad_repo}/packs/rust.jsonc"
+  run vsp_run --catalog "${bad_repo}" detect "${ws}"
   [[ "${status}" -ne 0 ]]
   [[ "${status}" -ne 3 ]]
+
+  legacy_repo="${TEST_TMP}/legacy-v2-repo"
+  mkdir -p "${legacy_repo}/catalog" "${legacy_repo}/modules/toolchains/rust" "${legacy_repo}/profiles/rust"
+  printf '{"version":1,"extensions":{}}\n' > "${legacy_repo}/catalog/extensions.json"
+  run --separate-stderr vsp_run --catalog "${legacy_repo}" detect "${ws}"
+  [[ "${status}" -eq 4 ]]
+  [[ "${stderr}" == *"retired"* && "${stderr}" == *"packs/"* ]]
 }

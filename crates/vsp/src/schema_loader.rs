@@ -2167,14 +2167,15 @@ pub fn load_from_dir(root: &Path) -> VspResult<WorkspaceCatalog> {
     load_catalog_from_slices(canon_root, &borrowed, false).map(|p| p.catalog)
 }
 
-/// Loads a [`WorkspaceCatalog`] using the authoritative v2.2 CLI resolution policy:
+/// Loads a [`WorkspaceCatalog`] using the authoritative consolidated `packs/` CLI resolution policy:
 ///
 /// 1. When `--catalog <DIR>` or non-empty `VSPCLI_ROOT` (via [`RuntimeSettings`]) is provided:
 ///    - Rejects missing paths with [`VspError::TargetMissing`] (exit `2`) and non-directories
 ///      with [`VspError::UsageOrConfig`] (exit `4`).
-///    - Detects v2.2 layout (`presets.jsonc` / `packs/`) vs legacy layout
-///      (`catalog/extensions.json`, `modules/`, `profiles/`) and loads strictly from that
-///      directory. **NEVER** falls back to the embedded snapshot on an explicit external dir.
+///    - Requires the consolidated `packs/` layout (`packs/`, `presets.jsonc`,
+///      `catalog/extensions.jsonc`, `catalog/policy.jsonc`, `vsp.lock.json`) and fails closed
+///      with [`VspError::UsageOrConfig`] (exit `4`) on retired v2 `modules/` + `profiles/`
+///      checkouts. **NEVER** falls back to the embedded snapshot on an explicit external dir.
 /// 2. When neither `--catalog` nor `VSPCLI_ROOT` is provided:
 ///    - Loads directly from [`load_embedded`] (**NEVER** auto-loads an untrusted catalog from
 ///      the current working directory).
@@ -2204,16 +2205,20 @@ pub fn load_catalog_auto(cli_catalog: Option<&Path>) -> VspResult<WorkspaceCatal
     Ok(catalog)
 }
 
-/// Loads strictly from an explicit external directory, auto-detecting v2.2 layout
-/// (`presets.jsonc` / `packs/`) vs legacy layout (`catalog/extensions.json` + `modules/` + `profiles/`).
+/// Loads strictly from an explicit external catalog directory requiring the consolidated
+/// `packs/` layout (`packs/`, `presets.jsonc`, `catalog/extensions.jsonc`,
+/// `catalog/policy.jsonc`, and `vsp.lock.json`).
 ///
-/// Never falls back to the compile-time embedded snapshot.
+/// Fails closed with a migration diagnostic ([`VspError::UsageOrConfig`], exit `4`) if `dir`
+/// points to a retired v2 `modules/` + `profiles/` checkout (including mixed checkouts that
+/// retain `modules/` or `profiles/` alongside `packs/`), and never falls back to the
+/// compile-time embedded snapshot.
 ///
 /// # Errors
 ///
 /// - [`VspError::TargetMissing`] (exit `2`) when `dir` does not exist.
 /// - [`VspError::UsageOrConfig`] (exit `4`) when `dir` is not a directory, is incomplete, or
-///   matches neither v2.2 nor legacy layout.
+///   contains the retired v2 `modules/` or `profiles/` layout instead of `packs/` only.
 /// - [`VspError::SafetyRefusal`] (exit `5`) on symlink escapes or security invariant failures.
 /// - [`VspError::Operational`] (exit `1`) on unreadable or malformed JSON/JSONC.
 pub fn load_explicit_catalog_dir(dir: &Path) -> VspResult<WorkspaceCatalog> {
@@ -2236,24 +2241,36 @@ pub fn load_explicit_catalog_dir(dir: &Path) -> VspResult<WorkspaceCatalog> {
         || dir.join("catalog/extensions.jsonc").exists()
         || dir.join("catalog/policy.jsonc").exists();
 
+    // Fail closed whenever retired `modules/` or `profiles/` paths are present — even in a
+    // mixed checkout that also contains `packs/`.
+    if dir.join("modules").symlink_metadata().is_ok()
+        || dir.join("profiles").symlink_metadata().is_ok()
+    {
+        if has_v2_markers {
+            return Err(VspError::UsageOrConfig(format!(
+                "unsupported retired legacy catalog layout at {}: retired modules/ or profiles/ directory found alongside packs/; if you pulled onto an older checkout, remove leftover directories with `rm -rf modules profiles`",
+                dir.display()
+            )));
+        }
+        return Err(crate::legacy_loader::retired_legacy_layout_error(dir));
+    }
+
     if has_v2_markers {
         return load_from_dir(dir);
     }
 
-    if crate::legacy_loader::is_valid_legacy_root(dir)
-        || dir.join("catalog/extensions.json").is_file()
-    {
-        return crate::legacy_loader::load_legacy_catalog(dir);
+    if crate::legacy_loader::is_retired_legacy_catalog_dir(dir) {
+        return Err(crate::legacy_loader::retired_legacy_layout_error(dir));
     }
 
     Err(VspError::UsageOrConfig(format!(
-        "invalid catalog root {}: expected v2.2 layout (presets.jsonc + packs/) or legacy layout (catalog/extensions.json + modules/ + profiles/)",
+        "invalid catalog root {}: expected packs/ layout (packs/, presets.jsonc, catalog/extensions.jsonc, catalog/policy.jsonc, and vsp.lock.json)",
         dir.display()
     )))
 }
 
 /// Resolves a physical repository checkout directory for maintainer file operations
-/// (`vsp dev hooks`, `vsp dev docs`), supporting both v2.2 and legacy repository layouts.
+/// (`vsp dev hooks`, `vsp dev docs`), matching the consolidated `packs/` repository layout.
 ///
 /// # Errors
 ///
@@ -2281,9 +2298,7 @@ pub fn resolve_repo_dir(cli_catalog: Option<&Path>) -> VspResult<PathBuf> {
     }
 
     let is_repo = |d: &Path| {
-        is_valid_v2_root(d)
-            || crate::legacy_loader::is_valid_legacy_root(d)
-            || (d.join("README.md").is_file() && d.join("docs/rust.md").is_file())
+        is_valid_v2_root(d) || (d.join("README.md").is_file() && d.join("docs/rust.md").is_file())
     };
 
     if let Ok(cwd) = std::env::current_dir() {

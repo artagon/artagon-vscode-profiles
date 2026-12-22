@@ -1,4 +1,4 @@
-//! `vsp` — Typed domain model, legacy-layout offline catalog loader, DAG module
+//! `vsp` — Typed domain model, embedded and disk `packs/` catalog loader, DAG module
 //! resolver, security policy validator, unified `vsp-plan/v1` planner, lossless JSONC
 //! CST merger, OS-locked `storage.json` CAS manager, SHA-256 VSIX verifier, mutating
 //! `sync` engine, `open` launcher, and deterministic `.code-profile` bundle compiler.
@@ -13,7 +13,7 @@
 //! - [`jsonc`]: Neutral strict JSONC and JSON parsing helpers shared across loaders, CST merging, and validators.
 //! - [`keybindings`]: Declarative profile keybindings compilation, `(key, command, when)` ownership identity, toolchain scope validation, and conflict detection.
 //! - [`model`]: Typed catalog, module, profile recipe, extension, and bundle structs.
-//! - [`legacy_loader`]: Offline reader for `catalog/`, `modules/`, and `profiles/` using strict JSONC parsing.
+//! - [`legacy_loader`]: Legacy pin-override loader (`ARTAGON_VSCODE_PINS_FILE`), retired v2 layout detection (D3 fail-closed), and neutral JSONC re-exports.
 //! - [`schema_loader`]: Consolidated v2.2 schema loader supporting embedded build snapshots and explicit catalog directories.
 //! - [`resolver`]: Topological DAG module resolver, deterministic settings/extensions/tasks compiler, `dev dist`, and golden snapshot/diff compiler.
 //! - [`policy`]: Nested-safe autonomy deny-list, Marketplace VSIX URL/pin checks, scope checks, collision detection, and UX symmetry.

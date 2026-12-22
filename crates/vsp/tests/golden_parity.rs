@@ -9,7 +9,7 @@ use std::process::Command;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use vsp::legacy_loader::{load_legacy_catalog, parse_jsonc_value};
+use vsp::jsonc::parse_jsonc_value;
 use vsp::model::{
     AiMode, ExtensionStatus, ModuleDefinition, ModuleExtensions, ModuleKind, ModuleManifest,
     ModuleSettingsRefs, UxPreset, LEGACY_BUNDLE_ALIASES,
@@ -104,25 +104,25 @@ fn golden_parity_all_15_profile_settings_byte_identical() {
         "oracle must contain exactly 15 profiles"
     );
 
-    let legacy = load_legacy_catalog(&root).expect("load legacy catalog");
-    let embedded = load_embedded().expect("load embedded v2.2 catalog");
-    assert_eq!(legacy.profiles.len(), 15);
+    let from_dir = load_from_dir(&root).expect("load packs catalog from dir");
+    let embedded = load_embedded().expect("load embedded packs catalog");
+    assert_eq!(from_dir.profiles.len(), 15);
     assert_eq!(embedded.profiles.len(), 15);
 
     for (profile_name, exp_sha_val) in expected {
         let exp_sha = exp_sha_val.as_str().expect("sha256 str");
 
-        let leg_compiled = compile_canonical_profile_settings(&legacy, profile_name)
-            .unwrap_or_else(|e| panic!("compile legacy settings for {profile_name}: {e}"));
-        let leg_bytes = to_canonical_json_string(&leg_compiled).expect("serialize legacy");
+        let dir_compiled = compile_canonical_profile_settings(&from_dir, profile_name)
+            .unwrap_or_else(|e| panic!("compile dir settings for {profile_name}: {e}"));
+        let dir_bytes = to_canonical_json_string(&dir_compiled).expect("serialize dir");
 
         let emb_compiled = compile_canonical_profile_settings(&embedded, profile_name)
             .unwrap_or_else(|e| panic!("compile embedded settings for {profile_name}: {e}"));
         let emb_bytes = to_canonical_json_string(&emb_compiled).expect("serialize embedded");
 
         assert_eq!(
-            emb_bytes, leg_bytes,
-            "embedded vs legacy canonical settings mismatch for '{profile_name}'"
+            emb_bytes, dir_bytes,
+            "embedded vs dir canonical settings mismatch for '{profile_name}'"
         );
         assert_eq!(
             sha256_hex(emb_bytes.as_bytes()),
@@ -141,26 +141,26 @@ fn golden_parity_all_15_profile_extensions_byte_identical() {
         .expect("oracle profile_extensions");
     assert_eq!(expected.len(), 15);
 
-    let legacy = load_legacy_catalog(&root).expect("load legacy catalog");
-    let embedded = load_embedded().expect("load embedded v2.2 catalog");
-    assert_eq!(legacy.profiles.len(), 15);
+    let from_dir = load_from_dir(&root).expect("load packs catalog from dir");
+    let embedded = load_embedded().expect("load embedded packs catalog");
+    assert_eq!(from_dir.profiles.len(), 15);
     assert_eq!(embedded.profiles.len(), 15);
 
     for (profile_name, exp_sha_val) in expected {
         let exp_sha = exp_sha_val.as_str().expect("sha256 str");
 
-        let leg_resolved = resolve_profile_recipe(
-            &legacy,
+        let dir_resolved = resolve_profile_recipe(
+            &from_dir,
             profile_name,
             &[],
             &[],
             Some(UxPreset::Default),
             None,
         )
-        .unwrap_or_else(|e| panic!("resolve legacy {profile_name}: {e}"));
-        let leg_exts = compile_profile_extensions(&legacy, &leg_resolved)
-            .unwrap_or_else(|e| panic!("compile legacy extensions for {profile_name}: {e}"));
-        let leg_str = to_canonical_json_string(&leg_exts).expect("serialize legacy extensions");
+        .unwrap_or_else(|e| panic!("resolve dir {profile_name}: {e}"));
+        let dir_exts = compile_profile_extensions(&from_dir, &dir_resolved)
+            .unwrap_or_else(|e| panic!("compile dir extensions for {profile_name}: {e}"));
+        let dir_str = to_canonical_json_string(&dir_exts).expect("serialize dir extensions");
 
         let emb_resolved = resolve_profile_recipe(
             &embedded,
@@ -176,13 +176,13 @@ fn golden_parity_all_15_profile_extensions_byte_identical() {
         let emb_str = to_canonical_json_string(&emb_exts).expect("serialize embedded extensions");
 
         assert_eq!(
-            emb_str, leg_str,
-            "embedded vs legacy extensions mismatch for profiles/{profile_name}/extensions.json"
+            emb_str, dir_str,
+            "embedded vs dir extensions mismatch for preset '{profile_name}'"
         );
         assert_eq!(
             sha256_hex(emb_str.as_bytes()),
             exp_sha,
-            "v2.1 golden SHA-256 mismatch for profiles/{profile_name}/extensions.json"
+            "v2.1 golden SHA-256 mismatch for preset '{profile_name}' extensions"
         );
     }
 }
@@ -196,48 +196,26 @@ fn golden_parity_all_15_exported_bundles_and_sha256sums() {
         .expect("oracle canonical_bundles");
     assert_eq!(expected_bundles.len(), 15);
 
-    let legacy = load_legacy_catalog(&root).expect("load legacy catalog");
-    let embedded = load_embedded().expect("load embedded v2.2 catalog");
+    let from_dir = load_from_dir(&root).expect("load packs catalog from dir");
+    let embedded = load_embedded().expect("load embedded packs catalog");
 
     let mut lines_15 = Vec::new();
     for (fname, exp_sha_val) in expected_bundles {
         let exp_sha = exp_sha_val.as_str().expect("sha256 str");
         let profile_name = fname.strip_suffix(".code-profile").expect("bundle suffix");
 
-        let leg_bundle = compile_code_profile_bundle(&legacy, profile_name)
-            .unwrap_or_else(|e| panic!("legacy bundle {profile_name}: {e}"));
-        let leg_str = to_canonical_json_string(&leg_bundle).expect("serialize legacy bundle");
+        let dir_bundle = compile_code_profile_bundle(&from_dir, profile_name)
+            .unwrap_or_else(|e| panic!("dir bundle {profile_name}: {e}"));
+        let dir_str = to_canonical_json_string(&dir_bundle).expect("serialize dir bundle");
 
         let emb_bundle = compile_code_profile_bundle(&embedded, profile_name)
             .unwrap_or_else(|e| panic!("embedded bundle {profile_name}: {e}"));
         let emb_str = to_canonical_json_string(&emb_bundle).expect("serialize embedded bundle");
 
-        // Keybindings management is Rust-pack-only (D4: no legacy modules/ keybindings).
-        // Presets without managed keybindings remain byte-identical to legacy modules/, while
-        // presets carrying managed keybindings match legacy name/settings/extensions identically.
         assert_eq!(
-            emb_bundle.name, leg_bundle.name,
-            "embedded vs legacy bundle name mismatch for exports/{fname}"
+            emb_str, dir_str,
+            "embedded vs dir bundle mismatch for exports/{fname}"
         );
-        assert_eq!(
-            emb_bundle.settings, leg_bundle.settings,
-            "embedded vs legacy bundle settings mismatch for exports/{fname}"
-        );
-        assert_eq!(
-            emb_bundle.extensions, leg_bundle.extensions,
-            "embedded vs legacy bundle extensions mismatch for exports/{fname}"
-        );
-        if emb_bundle.keybindings.is_empty() {
-            assert_eq!(
-                emb_str, leg_str,
-                "embedded vs legacy bundle mismatch for exports/{fname}"
-            );
-        } else {
-            assert!(
-                leg_bundle.keybindings.is_empty(),
-                "legacy catalog must not declare keybindings for exports/{fname}"
-            );
-        }
         let actual_sha = sha256_hex(emb_str.as_bytes());
         assert_eq!(actual_sha, exp_sha, "golden SHA-256 mismatch for {fname}");
         lines_15.push(format!("{actual_sha}  {fname}\n"));
@@ -484,15 +462,6 @@ fn n1_security_autonomy_denylist_rejects_all_5_payloads() {
 #[test]
 fn repo_dev_validate_passes_cleanly() {
     let root = repo_root();
-    let legacy = load_legacy_catalog(&root).expect("load legacy catalog");
-    let legacy_report = validate_repository(&legacy);
-    assert!(
-        legacy_report.is_ok(),
-        "expected 0 validation violations on legacy catalog, got: {:#?}",
-        legacy_report.violations
-    );
-    assert!(legacy_report.checked_files >= 90);
-
     let v2_dir = load_from_dir(&root).expect("load v2.2 catalog from dir");
     let v2_report = validate_repository(&v2_dir);
     assert!(
@@ -500,6 +469,7 @@ fn repo_dev_validate_passes_cleanly() {
         "expected 0 validation violations on v2.2 catalog dir, got: {:#?}",
         v2_report.violations
     );
+    assert!(v2_report.checked_files >= 40);
 
     let embedded = load_embedded().expect("load embedded v2.2 catalog");
     let emb_report = validate_repository(&embedded);
@@ -627,6 +597,46 @@ fn cli_embedded_default_works_from_empty_cwd_ignores_untrusted_cwd_and_never_fal
         .output()
         .expect("empty VSPCLI_ROOT");
     assert_eq!(empty_env_out.status.code(), Some(4));
+
+    // 5. Decision D3: retired v2 `modules/` + `profiles/` catalog fails closed (exit 4)
+    //    with an explicit migration error naming the `packs/` layout requirement.
+    let legacy_v2 = TempDir::new().expect("legacy v2");
+    fs::create_dir_all(legacy_v2.path().join("catalog")).expect("mkdir catalog");
+    fs::create_dir_all(legacy_v2.path().join("modules/capabilities/core-editor"))
+        .expect("mkdir modules");
+    fs::create_dir_all(legacy_v2.path().join("profiles/rust")).expect("mkdir profiles");
+    fs::write(
+        legacy_v2.path().join("catalog/extensions.json"),
+        r#"{"version":1,"extensions":{}}"#,
+    )
+    .expect("write extensions");
+
+    let legacy_flag_out = vsp_cmd()
+        .args([
+            "--catalog",
+            legacy_v2.path().to_str().expect("utf8"),
+            "list",
+        ])
+        .output()
+        .expect("legacy --catalog");
+    assert_eq!(legacy_flag_out.status.code(), Some(4));
+    let legacy_flag_err = String::from_utf8_lossy(&legacy_flag_out.stderr);
+    assert!(
+        legacy_flag_err.contains("retired") && legacy_flag_err.contains("packs/"),
+        "expected D3 migration error naming packs/, got: {legacy_flag_err}"
+    );
+
+    let legacy_env_out = vsp_cmd()
+        .env("VSPCLI_ROOT", legacy_v2.path())
+        .args(["list"])
+        .output()
+        .expect("legacy VSPCLI_ROOT");
+    assert_eq!(legacy_env_out.status.code(), Some(4));
+    let legacy_env_err = String::from_utf8_lossy(&legacy_env_out.stderr);
+    assert!(
+        legacy_env_err.contains("retired") && legacy_env_err.contains("packs/"),
+        "expected D3 migration error via VSPCLI_ROOT, got: {legacy_env_err}"
+    );
 }
 
 #[test]
@@ -654,7 +664,47 @@ fn marketplace_url_validator_rejects_spoofed_hosts() {
 #[test]
 fn dag_resolver_handles_cycles_conflicts_default_with_and_union_merge() {
     let root = repo_root();
-    let mut catalog = load_legacy_catalog(&root).expect("load catalog");
+    let mut catalog = load_from_dir(&root).expect("load catalog");
+
+    // Transitive requires[] resolves core-editor -> ts-base -> astro in deterministic order,
+    // and defaultWith[] pulls in ts-eslint-prettier.
+    let astro_only = resolve_modules(
+        &catalog,
+        &ResolveRequest {
+            roots: vec!["astro".to_string()],
+            ..Default::default()
+        },
+    )
+    .expect("resolve astro");
+    let pos_core = astro_only
+        .iter()
+        .position(|m| m == "core-editor")
+        .expect("core-editor");
+    let pos_ts = astro_only
+        .iter()
+        .position(|m| m == "ts-base")
+        .expect("ts-base");
+    let pos_astro = astro_only.iter().position(|m| m == "astro").expect("astro");
+    assert!(pos_core < pos_ts && pos_ts < pos_astro, "{astro_only:?}");
+    assert!(
+        astro_only.contains(&"ts-eslint-prettier".to_string()),
+        "{astro_only:?}"
+    );
+
+    // Unified EXCLUDED suppresses defaultWith[] before conflict evaluation
+    // (astro + biome - ts-eslint-prettier).
+    let astro_biome_direct = resolve_modules(
+        &catalog,
+        &ResolveRequest {
+            roots: vec!["astro".to_string(), "biome".to_string()],
+            cli_without: vec!["ts-eslint-prettier".to_string()],
+            ..Default::default()
+        },
+    )
+    .expect("astro + biome without ts-eslint-prettier");
+    assert!(astro_biome_direct.contains(&"astro".to_string()));
+    assert!(astro_biome_direct.contains(&"biome".to_string()));
+    assert!(!astro_biome_direct.contains(&"ts-eslint-prettier".to_string()));
 
     // Conditional defaultWith: astro + --with biome suppresses ts-eslint-prettier cleanly.
     let astro_biome = resolve_profile_recipe(
@@ -669,16 +719,53 @@ fn dag_resolver_handles_cycles_conflicts_default_with_and_union_merge() {
     assert!(astro_biome.contains(&"biome".to_string()));
     assert!(!astro_biome.contains(&"ts-eslint-prettier".to_string()));
 
-    // Conflict: biome + ts-eslint-prettier must fail with exit 4.
-    let conflict = resolve_modules(
+    // Conflicts: biome + ts-eslint-prettier AND ai-agents + ai-copilot must fail with exit 4.
+    for pair in [["biome", "ts-eslint-prettier"], ["ai-agents", "ai-copilot"]] {
+        let conflict = resolve_modules(
+            &catalog,
+            &ResolveRequest {
+                roots: pair.iter().map(|s| (*s).to_string()).collect(),
+                ..Default::default()
+            },
+        )
+        .expect_err("conflict should fail");
+        assert_eq!(conflict.exit_code().as_i32(), 4);
+    }
+
+    // Invalid module ID regex (`../evil`) and excluding a hard-required dependency (`core-editor`)
+    // must both fail with exit 4.
+    let invalid_id = resolve_modules(
         &catalog,
         &ResolveRequest {
-            roots: vec!["biome".to_string(), "ts-eslint-prettier".to_string()],
+            roots: vec!["../evil".to_string()],
             ..Default::default()
         },
     )
-    .expect_err("conflict should fail");
-    assert_eq!(conflict.exit_code().as_i32(), 4);
+    .expect_err("invalid module ID must fail");
+    assert_eq!(invalid_id.exit_code().as_i32(), 4);
+
+    let excluded_req = resolve_modules(
+        &catalog,
+        &ResolveRequest {
+            roots: vec!["rust".to_string()],
+            cli_without: vec!["core-editor".to_string()],
+            ..Default::default()
+        },
+    )
+    .expect_err("excluding required dependency must fail");
+    assert_eq!(excluded_req.exit_code().as_i32(), 4);
+
+    // Profile recipe resolution: general-minimal excludes AI; ai-copilot includes ai-copilot only.
+    let gen_min = resolve_profile_recipe(&catalog, "general-minimal", &[], &[], None, None)
+        .expect("resolve general-minimal");
+    assert!(gen_min.contains(&"core-editor".to_string()));
+    assert!(!gen_min.contains(&"ai-agents".to_string()));
+    assert!(!gen_min.contains(&"ai-copilot".to_string()));
+
+    let copilot_only = resolve_profile_recipe(&catalog, "ai-copilot", &[], &[], None, None)
+        .expect("resolve ai-copilot");
+    assert!(copilot_only.contains(&"ai-copilot".to_string()));
+    assert!(!copilot_only.contains(&"ai-agents".to_string()));
 
     // Contradictory --with and --without must fail with exit 4.
     let contra = resolve_modules(
@@ -883,7 +970,7 @@ fn cli_exit_codes_help_unknown_flag_missing_path_detect_and_diff_check() {
     assert_eq!(sync_dry.stdout, diff_drifted.stdout);
 
     // Populate clean workspace files and verify diff --check exits 0!
-    let catalog = load_legacy_catalog(&root).expect("load catalog");
+    let catalog = load_from_dir(&root).expect("load catalog");
     let mods = resolve_profile_recipe(&catalog, "rust", &[], &[], Some(UxPreset::Default), None)
         .expect("resolve rust");
     let ws_settings =
@@ -1188,8 +1275,8 @@ fn strict_jsonc_parser_handles_comments_and_rejects_empty_or_multi_doc() {
     assert!(parse_jsonc_value("// only comments\n", "empty.jsonc").is_err());
     assert!(parse_jsonc_value("{}{}", "multi.jsonc").is_err());
 
-    // Verify compromised extension is tracked in catalog/extensions.json.
-    let catalog = load_legacy_catalog(&repo_root()).expect("catalog");
+    // Verify compromised extension is tracked in catalog/extensions.jsonc.
+    let catalog = load_from_dir(&repo_root()).expect("catalog");
     let comp = catalog
         .extension_record("jscearcy.rust-doc-viewer")
         .expect("compromised record");
@@ -1355,7 +1442,7 @@ fn diff_supports_user_profile_ux_and_ai_flags_and_rejects_contradictions() {
 }
 
 #[test]
-fn golden_snapshot_and_baseline_fixture_match_embedded_and_legacy_byte_for_byte() {
+fn golden_snapshot_and_baseline_fixture_match_embedded_and_disk_byte_for_byte() {
     let root = repo_root();
     let fixture_path = root.join(GOLDEN_FIXTURE_REL_PATH);
     let baseline_path = root.join(GOLDEN_BASELINE_REL_PATH);
@@ -1378,52 +1465,21 @@ fn golden_snapshot_and_baseline_fixture_match_embedded_and_legacy_byte_for_byte(
     );
 
     let embedded = load_embedded().expect("load embedded catalog");
-    let legacy = load_legacy_catalog(&root).expect("load legacy catalog");
+    let from_dir = load_from_dir(&root).expect("load disk catalog");
 
     let emb_compiled =
         compile_golden_snapshot(&embedded, Some(&expected_oracle)).expect("compile embedded");
-    let leg_compiled =
-        compile_golden_snapshot(&legacy, Some(&expected_oracle)).expect("compile legacy");
+    let dir_compiled =
+        compile_golden_snapshot(&from_dir, Some(&expected_oracle)).expect("compile disk");
 
-    // Keybindings management is Rust-pack-only (D4: no legacy modules/ keybindings).
-    // Settings, extensions, and all presets without managed keybindings must remain identical
-    // between embedded v2.2 packs and legacy modules/.
     assert_eq!(
-        emb_compiled.fixture.merged_settings, leg_compiled.fixture.merged_settings,
-        "embedded and legacy merged_settings digests must remain identical"
+        emb_compiled.fixture, dir_compiled.fixture,
+        "embedded and disk golden oracle fixtures must be identical"
     );
     assert_eq!(
-        emb_compiled.fixture.profile_extensions, leg_compiled.fixture.profile_extensions,
-        "embedded and legacy profile_extensions digests must remain identical"
+        emb_compiled.baseline, dir_compiled.baseline,
+        "embedded and disk golden baselines must be identical"
     );
-    for (preset, emb_snap) in &emb_compiled.baseline.presets {
-        let leg_snap = leg_compiled
-            .baseline
-            .presets
-            .get(preset)
-            .unwrap_or_else(|| panic!("legacy baseline missing preset '{preset}'"));
-        assert_eq!(
-            emb_snap.settings, leg_snap.settings,
-            "embedded vs legacy baseline settings mismatch for '{preset}'"
-        );
-        assert_eq!(
-            emb_snap.extensions, leg_snap.extensions,
-            "embedded vs legacy baseline extensions mismatch for '{preset}'"
-        );
-        if emb_snap.keybindings.is_empty() {
-            let fname = format!("{preset}.code-profile");
-            assert_eq!(
-                emb_compiled.fixture.canonical_bundles.get(&fname),
-                leg_compiled.fixture.canonical_bundles.get(&fname),
-                "embedded vs legacy canonical bundle digest mismatch for '{fname}'"
-            );
-        } else {
-            assert!(
-                leg_snap.keybindings.is_empty(),
-                "legacy modules/ must not declare keybindings for '{preset}'"
-            );
-        }
-    }
     assert_eq!(
         emb_compiled.baseline, tracked_baseline,
         "tracked v2_1_golden_baseline.json must match compiled canonical snapshots"

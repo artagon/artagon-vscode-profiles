@@ -29,8 +29,8 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Run scripts/compose-settings.sh
-        2. Open profile web-astro-crisp
+        1. Run vsp dev validate / vsp sync -p astro
+        2. Open profile astro
         3. ...
     validations:
       required: true

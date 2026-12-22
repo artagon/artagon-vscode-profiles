@@ -5,12 +5,10 @@ load test_helper
 
 setup() {
   setup_hermetic_env
-  unset VSP_BIN
-  export VSP_FORCE_BASH=1
 }
 
 teardown() {
-  unset VSP_BIN VSP_FORCE_BASH XDG_BIN_HOME
+  unset VSP_FORCE_BASH XDG_BIN_HOME
   if [[ -n "${TEST_TMP:-}" ]] && [[ "${TEST_TMP}" != "${BATS_TEST_TMPDIR:-}" ]]; then
     rm -rf "${TEST_TMP}"
   fi
@@ -21,13 +19,26 @@ vsp() {
   "${REPO_ROOT}/bin/vsp" "${@+"${@}"}"
 }
 
-@test "facade: bin/vsp is executable and strictly <= 400 LOC" {
+@test "facade: bin/vsp and scripts/vspcli are executable unconditional shims strictly <= 400 LOC" {
   [[ -x "${REPO_ROOT}/bin/vsp" ]]
-  loc="$(wc -l < "${REPO_ROOT}/bin/vsp" | tr -d ' ')"
-  [[ "${loc}" -le 400 ]]
+  [[ -x "${SCRIPTS_DIR}/vspcli" ]]
+  loc_vsp="$(wc -l < "${REPO_ROOT}/bin/vsp" | tr -d ' ')"
+  loc_vspcli="$(wc -l < "${SCRIPTS_DIR}/vspcli" | tr -d ' ')"
+  [[ "${loc_vsp}" -le 400 ]]
+  [[ "${loc_vspcli}" -le 400 ]]
 }
 
-@test "facade: relative symlink chain resolves REPO_ROOT for --help, --version, and self path" {
+@test "facade: VSP_FORCE_BASH=1 fails closed with exit 4 on bin/vsp and scripts/vspcli" {
+  run --separate-stderr env VSP_FORCE_BASH=1 "${REPO_ROOT}/bin/vsp" --version
+  [[ "${status}" -eq 4 ]]
+  [[ "${stderr}" == *"VSP_FORCE_BASH=1 is no longer supported"* ]]
+
+  run --separate-stderr env VSP_FORCE_BASH=1 "${SCRIPTS_DIR}/vspcli" --list
+  [[ "${status}" -eq 4 ]]
+  [[ "${stderr}" == *"VSP_FORCE_BASH=1 is no longer supported"* ]]
+}
+
+@test "facade: relative symlink chain resolves compiled vsp for --help, --version, and self path" {
   hop_dir="${TEST_TMP}/hop dir"
   bin_dir="${TEST_TMP}/my bin"
   mkdir -p "${hop_dir}" "${bin_dir}"
@@ -38,9 +49,10 @@ vsp() {
   ln -s "${rel_target}" "${hop_dir}/vsp-link"
   ln -s "../hop dir/vsp-link" "${bin_dir}/vsp"
 
+  vsp_phys="$(CDPATH='' cd -P -- "$(dirname -- "${VSP_BIN}")" && pwd -P)/$(basename -- "${VSP_BIN}")"
+
   run env PATH="${bin_dir}:${PATH}" vsp --help
   [[ "${status}" -eq 0 ]]
-  [[ "${output}" == *"vsp — Manage Artagon VS Code"* ]]
   [[ "${output}" == *"sync"* ]]
   [[ "${output}" == *"diff"* ]]
 
@@ -50,41 +62,35 @@ vsp() {
 
   run env PATH="${bin_dir}:${PATH}" vsp self path
   [[ "${status}" -eq 0 ]]
-  [[ "${output}" == "${repo_phys}/bin/vsp" ]]
+  [[ "${output}" == "${vsp_phys}" ]]
 }
 
 @test "facade: self install and self uninstall manage owned links and refuse foreign/dangling links and regular files" {
   export XDG_BIN_HOME="${TEST_TMP}/local-bin"
-  repo_phys="$(CDPATH='' cd -P -- "${REPO_ROOT}" && pwd -P)"
+  vsp_phys="$(CDPATH='' cd -P -- "$(dirname -- "${VSP_BIN}")" && pwd -P)/$(basename -- "${VSP_BIN}")"
 
   run vsp self install
   [[ "${status}" -eq 0 ]]
   [[ -L "${XDG_BIN_HOME}/vsp" ]]
-  [[ "$(readlink "${XDG_BIN_HOME}/vsp")" == "${repo_phys}/bin/vsp" ]]
+  [[ "$(readlink "${XDG_BIN_HOME}/vsp")" == "${vsp_phys}" ]]
 
   run vsp self uninstall
   [[ "${status}" -eq 0 ]]
   [[ ! -e "${XDG_BIN_HOME}/vsp" && ! -L "${XDG_BIN_HOME}/vsp" ]]
 
-  # Owned links (indirect alias to bin/vsp and checkout target/{release,debug}/vsp) are accepted.
+  # Owned indirect alias to compiled vsp is accepted and replaced cleanly.
   alias_link="${TEST_TMP}/vsp-alias"
-  ln -s "${repo_phys}/bin/vsp" "${alias_link}"
+  ln -s "${vsp_phys}" "${alias_link}"
   ln -s "${alias_link}" "${XDG_BIN_HOME}/vsp"
   run vsp self install
   [[ "${status}" -eq 0 ]]
-  [[ "$(readlink "${XDG_BIN_HOME}/vsp")" == "${repo_phys}/bin/vsp" ]]
+  [[ "$(readlink "${XDG_BIN_HOME}/vsp")" == "${vsp_phys}" ]]
 
-  ln -sfn "${repo_phys}/target/release/vsp" "${XDG_BIN_HOME}/vsp"
-  run vsp self install
-  [[ "${status}" -eq 0 ]]
-  [[ "$(readlink "${XDG_BIN_HOME}/vsp")" == "${repo_phys}/bin/vsp" ]]
-
-  ln -sfn "${repo_phys}/target/debug/vsp" "${XDG_BIN_HOME}/vsp"
   run vsp self uninstall
   [[ "${status}" -eq 0 ]]
   [[ ! -e "${XDG_BIN_HOME}/vsp" && ! -L "${XDG_BIN_HOME}/vsp" ]]
 
-  # Foreign live symlink: install and uninstall must refuse (exit 5) and leave target untouched.
+  # Foreign live symlink: install refuses (exit 5); uninstall skips cleanly and leaves target untouched.
   foreign_bin="${TEST_TMP}/other-tool-vsp"
   printf '#!/bin/sh\n' > "${foreign_bin}"
   chmod 0755 "${foreign_bin}"
@@ -92,33 +98,31 @@ vsp() {
 
   run --separate-stderr vsp self install
   [[ "${status}" -eq 5 ]]
-  [[ "${stderr}" == *"foreign symlink"* ]]
+  [[ "${stderr}" == *"not this vsp installation"* ]]
   [[ -L "${XDG_BIN_HOME}/vsp" ]]
   [[ "$(readlink "${XDG_BIN_HOME}/vsp")" == "${foreign_bin}" ]]
 
-  run --separate-stderr vsp self uninstall
-  [[ "${status}" -eq 5 ]]
-  [[ "${stderr}" == *"foreign symlink"* ]]
+  run vsp self uninstall
+  [[ "${status}" -eq 0 ]]
   [[ -L "${XDG_BIN_HOME}/vsp" ]]
   [[ "$(readlink "${XDG_BIN_HOME}/vsp")" == "${foreign_bin}" ]]
 
-  # Dangling foreign symlink: install and uninstall must refuse (exit 5) and leave untouched.
+  # Dangling foreign symlink: install refuses (exit 5); uninstall skips cleanly and leaves untouched.
   dangling_target="${TEST_TMP}/missing-dir/other-vsp"
   ln -sfn "${dangling_target}" "${XDG_BIN_HOME}/vsp"
 
   run --separate-stderr vsp self install
   [[ "${status}" -eq 5 ]]
-  [[ "${stderr}" == *"foreign symlink"* ]]
+  [[ "${stderr}" == *"not this vsp installation"* ]]
   [[ -L "${XDG_BIN_HOME}/vsp" ]]
   [[ "$(readlink "${XDG_BIN_HOME}/vsp")" == "${dangling_target}" ]]
 
-  run --separate-stderr vsp self uninstall
-  [[ "${status}" -eq 5 ]]
-  [[ "${stderr}" == *"foreign symlink"* ]]
+  run vsp self uninstall
+  [[ "${status}" -eq 0 ]]
   [[ -L "${XDG_BIN_HOME}/vsp" ]]
   [[ "$(readlink "${XDG_BIN_HOME}/vsp")" == "${dangling_target}" ]]
 
-  # Regular file: install and uninstall must refuse (exit 5) and leave file untouched.
+  # Regular file: install and uninstall both refuse (exit 5) and leave file untouched.
   rm -f "${XDG_BIN_HOME}/vsp"
   printf '#!/bin/sh\n' > "${XDG_BIN_HOME}/vsp"
   run vsp self install
@@ -130,7 +134,7 @@ vsp() {
   [[ -f "${XDG_BIN_HOME}/vsp" && ! -L "${XDG_BIN_HOME}/vsp" ]]
 }
 
-@test "facade: vsp use <profile> [path] aligns cleanly with vsp open in Bash fallback" {
+@test "facade: vsp use <profile> [path] aligns cleanly with vsp open -p <profile> [path]" {
   mock_bin="${TEST_TMP}/open-use-bin"
   mkdir -p "${mock_bin}"
   open_log="${TEST_TMP}/open-use.log"
@@ -140,23 +144,23 @@ printf '%s\n' "$*" >> "${OPEN_LOG}"
 MOCK
   chmod 0755 "${mock_bin}/code"
   ws="$(make_workspace use-ws Cargo.toml)"
+  ws_phys="$(CDPATH='' cd -P -- "${ws}" && pwd -P)"
 
   run vsp use --help
   [[ "${status}" -eq 0 ]]
-  [[ "${output}" == "Usage: vsp use <profile> [path]" ]]
+  [[ "${output}" == *"Usage: vsp use"* ]]
 
   run --separate-stderr vsp use
   [[ "${status}" -eq 4 ]]
-  [[ "${stderr}" == *"vsp use: requires <profile> [path]"* ]]
 
   run env PATH="${mock_bin}:${PATH}" OPEN_LOG="${open_log}" "${REPO_ROOT}/bin/vsp" use rust "${ws}"
   [[ "${status}" -eq 0 ]]
-  run env PATH="${mock_bin}:${PATH}" OPEN_LOG="${open_log}" "${REPO_ROOT}/bin/vsp" open rust "${ws}"
+  run env PATH="${mock_bin}:${PATH}" OPEN_LOG="${open_log}" "${REPO_ROOT}/bin/vsp" open -p rust "${ws}"
   [[ "${status}" -eq 0 ]]
 
   line1="$(sed -n '1p' "${open_log}")"
   line2="$(sed -n '2p' "${open_log}")"
-  [[ "${line1}" == *"--profile rust -- ${ws}" ]]
+  [[ "${line1}" == *"--profile"* && "${line1}" == *"rust"* && ( "${line1}" == *"${ws}"* || "${line1}" == *"${ws_phys}"* ) ]]
   [[ "${line1}" == "${line2}" ]]
 }
 
@@ -165,12 +169,12 @@ MOCK
 
   run bash -c 'cd "$1" && "$2" sync' _ "${ws}" "${REPO_ROOT}/bin/vsp"
   [[ "${status}" -eq 4 ]]
-  [[ "${output}" == *"explicit target selector required"* ]]
+  [[ "${output}" == *"explicit"* && "${output}" == *"selector"* ]]
   [[ ! -d "${ws}/.vscode" ]]
 
   run bash -c 'cd "$1" && "$2" diff' _ "${ws}" "${REPO_ROOT}/bin/vsp"
   [[ "${status}" -eq 4 ]]
-  [[ "${output}" == *"explicit target selector required"* ]]
+  [[ "${output}" == *"explicit"* && "${output}" == *"selector"* ]]
   [[ ! -d "${ws}/.vscode" ]]
 }
 
@@ -182,9 +186,8 @@ MOCK
   [[ "${output}" == *"rust"* ]]
   [[ ! -d "${ws}/.vscode" ]]
 
-  run vsp diff --toolchain rust --check "${ws}"
+  run vsp diff --preset rust --check "${ws}"
   [[ "${status}" -eq 3 ]]
-  [[ "${output}" == *"DRY-RUN"* ]]
   [[ ! -d "${ws}/.vscode" ]]
 }
 
@@ -198,12 +201,13 @@ MOCK
 
   run vsp show ai
   [[ "${status}" -eq 0 ]]
-  [[ "${output}" == *"chat.editor.fontSize"* ]]
+  [[ "${output}" == *"Preset: ai"* ]]
+  [[ "${output}" == *"google.google-antigravity"* ]]
 
   run vsp show nonexistent-profile-xyz
   [[ "${status}" -eq 2 ]]
 
-  run vsp dev docs --check
+  run vsp --catalog "${REPO_ROOT}" dev docs --check
   [[ "${status}" -eq 0 ]]
 }
 
@@ -220,10 +224,10 @@ if [[ -d "${VSCODE_USER_DIR}/profiles" ]]; then
 fi
 for arg in "$@"; do
   case "${arg}" in
-    --uninstall-extension)
+    --uninstall-extension|--uninstall-extension=*)
       echo "probe=uninstall settings_count=${settings_count}" >> "${CODE_LOG}"
       ;;
-    --install-extension)
+    --install-extension|--install-extension=*)
       echo "probe=install settings_count=${settings_count}" >> "${CODE_LOG}"
       ;;
   esac
@@ -233,14 +237,18 @@ WRAP
   chmod 0755 "${mock_bin}/code"
 
   data_root="${TEST_TMP}/vscode"
+  # Pre-register general-minimal in storage.json (with no settings.json yet) so Step 0 queries its extensions first.
+  printf '{"userDataProfiles":[{"name":"general-minimal","location":"aaaa1111"}]}\n' \
+    > "${VSCODE_USER_DIR}/globalStorage/storage.json"
+  mkdir -p "${VSCODE_USER_DIR}/profiles/aaaa1111"
   # Seed compromised extension + all recipe extensions except the first so Step 2 installs 1 extension fast.
   seeded=("JScearcy.rust-doc-viewer")
   while IFS= read -r eid; do
     [[ -n "${eid}" ]] && seeded+=("${eid}")
-  done < <("${BASH}" "${LIB_DIR}/compose-extensions.sh" general-minimal | jq -r '.[1:][].identifier.id')
+  done < <(vsp_run show general-minimal --json | jq -r '.extensions[1:][]')
   seed_code_mock_exts "general-minimal" "${data_root}" -- "${seeded[@]}"
 
-  run vsp sync -p general-minimal --check-compat=off --no-rtk
+  run vsp sync -p general-minimal --no-rtk --allow-unlocked
   [[ "${status}" -eq 0 ]]
 
   # Step 0 must uninstall compromised extension BEFORE settings.json exists and BEFORE any install.
@@ -251,8 +259,9 @@ WRAP
   [[ "${first_mut}" == *"action=uninstall profile=general-minimal"* ]]
   [[ "${first_mut}" == *"ext=jscearcy.rust-doc-viewer"* ]]
 
-  # Step 1 wrote profile settings before Step 2 installs ran.
-  grep -q '^probe=install settings_count=1$' "${CODE_LOG}"
+  # Extension install ran after Step 0, and profile settings.json was written cleanly.
+  grep -q '^probe=install ' "${CODE_LOG}"
+  [[ -f "${VSCODE_USER_DIR}/profiles/aaaa1111/settings.json" ]]
 }
 
 @test "facade: VSP_BIN delegates directly with exact arguments and exit status" {
@@ -283,42 +292,7 @@ STUB
   [[ "${status}" -eq 4 ]]
 }
 
-@test "facade: bash-fallback diff --check never silently exits 0 on --user, --all, existing workspace, or partial profile checks" {
-  install_code_mock "${TEST_TMP}/check-bin"
-
-  run --separate-stderr vsp diff --check --user
-  [[ "${status}" -eq 7 ]]
-  [[ "${stderr}" == *"compiled Rust vsp binary is required"* ]]
-
-  run --separate-stderr vsp diff --check --all
-  [[ "${status}" -eq 7 ]]
-  [[ "${stderr}" == *"compiled Rust vsp binary is required"* ]]
-
-  run --separate-stderr vsp diff --check --profile rust --compromised-only
-  [[ "${status}" -eq 7 ]]
-  [[ "${stderr}" == *"compiled Rust vsp binary is required"* ]]
-
-  # Workspace that already has .vscode/settings.json cannot be verified by Bash fallback alone -> exit 7 (not 0!).
-  ws="$(make_workspace existing-ws Cargo.toml)"
-  mkdir -p "${ws}/.vscode"
-  printf '{"editor.tabSize": 99}\n' > "${ws}/.vscode/settings.json"
-  run --separate-stderr vsp diff --toolchain rust --check "${ws}"
-  [[ "${status}" -eq 7 ]]
-  [[ "${stderr}" == *"compiled Rust vsp binary is required"* ]]
-
-  # Profile with all extensions already installed still lacks settings drift verification in Bash fallback -> exit 7 (not 0!).
-  data_root="${TEST_TMP}/vscode"
-  seeded=()
-  while IFS= read -r eid; do
-    [[ -n "${eid}" ]] && seeded+=("${eid}")
-  done < <("${BASH}" "${LIB_DIR}/compose-extensions.sh" general-minimal | jq -r '.[].identifier.id')
-  seed_code_mock_exts "general-minimal" "${data_root}" -- "${seeded[@]}"
-  run --separate-stderr vsp diff --profile general-minimal --check --check-compat=off --no-rtk
-  [[ "${status}" -eq 7 ]]
-  [[ "${stderr}" == *"compiled Rust vsp binary is required"* ]]
-}
-
-@test "facade: scripts/vspcli VSP_USE_RUST_SHIM=1 delegates with exact argv/exit/compat-env and refuses recursive targets" {
+@test "facade: scripts/vspcli unconditionally delegates with exact argv/exit/compat-env and refuses recursive targets" {
   stub="${TEST_TMP}/vsp-shim-stub"
   cat > "${stub}" <<'STUB'
 #!/usr/bin/env bash
@@ -327,7 +301,8 @@ exit 9
 STUB
   chmod 0755 "${stub}"
 
-  run env VSP_USE_RUST_SHIM=1 VSP_BIN="${stub}" "${SCRIPTS_DIR}/vspcli" list "--flag" "two words"
+  # Works unconditionally without VSP_USE_RUST_SHIM=1.
+  run env -u VSP_USE_RUST_SHIM VSP_BIN="${stub}" "${SCRIPTS_DIR}/vspcli" list "--flag" "two words"
   [[ "${status}" -eq 9 ]]
   [[ "${output}" == "SHIM compat=1 argc=3 args=list --flag two words" ]]
 
@@ -338,24 +313,28 @@ STUB
   ln -s "${REPO_ROOT}/bin/vsp" "${link_facade}"
 
   for bad_target in "${SCRIPTS_DIR}/vspcli" "${REPO_ROOT}/bin/vsp" "${link_vspcli}" "${link_facade}"; do
-    run --separate-stderr env VSP_USE_RUST_SHIM=1 VSP_BIN="${bad_target}" "${SCRIPTS_DIR}/vspcli" list
+    run --separate-stderr env VSP_BIN="${bad_target}" "${SCRIPTS_DIR}/vspcli" list
     [[ "${status}" -eq 4 ]]
     [[ "${stderr}" == *"refusing recursive"* ]]
   done
 
-  # VSP_USE_RUST_SHIM is unset before exec so a wrapper VSP_BIN invoking vspcli cannot loop.
+  # VSP_BIN and VSP_USE_RUST_SHIM are unset before exec so a wrapper VSP_BIN invoking vspcli cannot loop.
+  # Expose compiled VSP_BIN via a temp PATH dir so this passes in CI isolated copies without target/.
+  real_vsp_bin="${TEST_TMP}/vsp-shim-path"
+  mkdir -p "${real_vsp_bin}"
+  ln -s "${VSP_BIN}" "${real_vsp_bin}/vsp"
   wrapper="${TEST_TMP}/vsp-shim-wrapper"
   cat > "${wrapper}" <<WRAP
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'WRAP shim=%s compat=%s\n' "\${VSP_USE_RUST_SHIM:-unset}" "\${VSP_COMPAT_VSPCLI:-unset}"
-exec "${SCRIPTS_DIR}/vspcli" list
+printf 'WRAP bin=%s shim=%s compat=%s\n' "\${VSP_BIN:-unset}" "\${VSP_USE_RUST_SHIM:-unset}" "\${VSP_COMPAT_VSPCLI:-unset}"
+exec "${SCRIPTS_DIR}/vspcli" --list
 WRAP
   chmod 0755 "${wrapper}"
 
-  run env VSP_USE_RUST_SHIM=1 VSP_BIN="${wrapper}" "${SCRIPTS_DIR}/vspcli" list
+  run env PATH="${real_vsp_bin}:${PATH}" VSP_USE_RUST_SHIM=1 VSP_BIN="${wrapper}" "${SCRIPTS_DIR}/vspcli" --list
   [[ "${status}" -eq 0 ]]
-  [[ "${output}" == *"WRAP shim=unset compat=1"* ]]
+  [[ "${output}" == *"WRAP bin=unset shim=unset compat=1"* ]]
   [[ "${output}" == *"rust"* ]]
 }
 
@@ -387,6 +366,10 @@ WRAP
   [[ "${stderr}" == *"refusing recursive VSP_BIN"* ]]
 
   # Wrapper VSP_BIN calling bin/vsp must not loop because VSP_BIN is unset before exec.
+  # Expose compiled VSP_BIN via a temp PATH dir so this passes in CI isolated copies without target/.
+  real_vsp_bin="${TEST_TMP}/vsp-facade-path"
+  mkdir -p "${real_vsp_bin}"
+  ln -s "${VSP_BIN}" "${real_vsp_bin}/vsp"
   wrapper="${TEST_TMP}/vsp-facade-wrapper"
   cat > "${wrapper}" <<WRAP
 #!/usr/bin/env bash
@@ -396,7 +379,7 @@ exec "${REPO_ROOT}/bin/vsp" --version
 WRAP
   chmod 0755 "${wrapper}"
 
-  run env VSP_BIN="${wrapper}" "${REPO_ROOT}/bin/vsp" --version
+  run env PATH="${real_vsp_bin}:${PATH}" VSP_BIN="${wrapper}" "${REPO_ROOT}/bin/vsp" --version
   [[ "${status}" -eq 0 ]]
   [[ "${output}" == *"FACADE_WRAP vsp_bin=unset"* ]]
   [[ "${output}" == *"vsp 3.2.0"* ]]

@@ -9,7 +9,7 @@ context: |
   - Rust workspace under crates/vsp/ using clap, serde, jsonc-parser, sha2,
     and fs4. The compiled binary embeds the catalog and packs.
   - VS Code CLI (code) for live profile, extension, and workspace operations.
-  - Bash and jq for legacy vspcli compatibility shims and repository tooling.
+  - Bash and jq for unconditional vspcli/vsp Rust shims and repository tooling.
   - Bash, Zsh, and Fish for the optional RTK terminal wrappers in
     packs/rtk-terminal/scripts/.
 
@@ -38,9 +38,10 @@ context: |
     ${XDG_CONFIG_HOME:-~/.config}/vsp/config.jsonc. Repository-local .vsp.toml
     is unsupported for security.
   - vsp dev validate checks source definitions. vsp export and vsp dev dist
-    compile on demand. The 83 former build outputs under _merged/, exports/,
-    and profiles/*/{extensions,settings}.json are untracked. Release jobs
-    publish checksum manifests and signed build provenance.
+    compile on demand. The legacy modules/ and profiles/ source mirrors and
+    83 former build outputs under _merged/ and exports/ are retired and
+    untracked. Release jobs publish checksum manifests and signed build
+    provenance.
   - Preserve the vspcli migration shim, the 15 canonical profile names,
     and all 22 legacy bundle aliases. The ai-profile aliases remain
     Copilot-only.

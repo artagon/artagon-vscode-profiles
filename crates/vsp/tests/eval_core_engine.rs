@@ -15,7 +15,7 @@ use vsp::exit_codes::{ExitCode, VspError};
 use vsp::jsonc::{
     parse_jsonc_bytes, parse_jsonc_settings_object, parse_jsonc_value, read_strict_json_value,
 };
-use vsp::legacy_loader::{self, load_legacy_catalog};
+use vsp::legacy_loader;
 use vsp::model::{PinsLoadState, TypedJsonValue, UxPreset};
 use vsp::policy::{
     check_autonomy_denylist_with_policy, check_default_profile_expectations,
@@ -134,13 +134,6 @@ fn workspace_catalog_retains_loaded_schema_policy_retire_and_lockfile() {
         // Verify groupOrder is retained on WorkspaceCatalog.
         assert_eq!(catalog.group_order, schema.group_order);
     }
-
-    // Legacy catalog retains None/empty for v2-only fields and reports legacy layout.
-    let legacy = load_legacy_catalog(&repo_root()).expect("legacy catalog");
-    assert!(!legacy.is_v2_layout());
-    assert!(legacy.policy.is_none());
-    assert!(legacy.lockfile.is_none());
-    assert!(legacy.retire_on_switch.is_empty());
 }
 
 #[test]
@@ -174,15 +167,6 @@ fn presets_legacy_aliases_are_single_source_of_truth_for_v2_catalog() {
         .bundle_alias_pairs()
         .iter()
         .any(|(a, c)| { a == "custom-rust-crisp.code-profile" && c == "rust.code-profile" }));
-
-    // Legacy layout still uses the built-in fallback table.
-    let legacy = load_legacy_catalog(&repo_root()).expect("legacy");
-    assert!(legacy.legacy_aliases.is_empty());
-    assert_eq!(
-        legacy.resolve_alias("rust-profile-crisp"),
-        Some(("rust".to_string(), UxPreset::Crisp))
-    );
-    assert_eq!(legacy.bundle_alias_pairs().len(), 22);
 }
 
 #[test]
@@ -441,10 +425,10 @@ fn v2_validation_diagnostics_use_v2_layout_labels_not_legacy_paths() {
 
 #[test]
 fn collision_checker_detects_scalar_type_and_object_prefix_parity() {
-    let mut v2 = load_embedded().expect("embedded");
-    let mut legacy = load_legacy_catalog(&repo_root()).expect("legacy");
+    let mut embedded = load_embedded().expect("embedded");
+    let mut from_dir = load_from_dir(&repo_root()).expect("from_dir");
 
-    for cat in [&mut v2, &mut legacy] {
+    for cat in [&mut embedded, &mut from_dir] {
         // 1. Scalar value mismatch across jointly selectable siblings (`git-pro` vs `dx-pro`).
         cat.modules
             .get_mut("git-pro")
@@ -494,10 +478,10 @@ fn collision_checker_detects_scalar_type_and_object_prefix_parity() {
             .insert("shellcheck.exclude".to_string(), json!(["SC2000"]));
     }
 
-    let r_v2 = validate_repository(&v2);
-    let r_leg = validate_repository(&legacy);
+    let r_emb = validate_repository(&embedded);
+    let r_dir = validate_repository(&from_dir);
 
-    for (label, report) in [("v2", &r_v2), ("legacy", &r_leg)] {
+    for (label, report) in [("embedded", &r_emb), ("from_dir", &r_dir)] {
         assert!(
             report
                 .violations

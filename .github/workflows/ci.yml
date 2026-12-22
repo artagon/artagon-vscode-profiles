@@ -34,17 +34,17 @@ jobs:
             command -v "${tool}" >/dev/null || { echo "missing required CI tool: ${tool}" >&2; exit 1; }
           done
 
-      - name: Assert zero generated artifacts or retired legacy scripts are tracked in git
+      - name: Assert zero generated artifacts or retired legacy files are tracked in git
         run: |
-          tracked_gen="$(git ls-files _merged exports 'profiles/*/extensions.json' 'profiles/*/settings.json')"
+          tracked_gen="$(git ls-files _merged exports)"
           if [[ -n "${tracked_gen}" ]]; then
             echo "ERROR: generated artifacts must not be tracked in git:" >&2
             printf '%s\n' "${tracked_gen}" >&2
             exit 1
           fi
-          retired="$(git ls-files scripts/.vspcli-completion.zsh scripts/.vspcli-completion.fish scripts/setup-rust-toolchain.sh scripts/setup-cpp-toolchain.sh profiles/rust/tasks.example.json)"
+          retired="$(git ls-files modules profiles scripts/.vspcli-completion.zsh scripts/.vspcli-completion.fish scripts/setup-rust-toolchain.sh scripts/setup-cpp-toolchain.sh scripts/setup-java-toolchain.sh scripts/compose-settings.sh scripts/detect-toolchain.sh scripts/export-profiles.sh scripts/import-profile.sh scripts/install-extensions.sh scripts/install-workspace.sh scripts/migrate-catalog.sh scripts/open-profiles.sh scripts/refresh-pins.sh scripts/check-extension-compatibility.sh scripts/lib/compiler.sh scripts/lib/module-resolver.sh scripts/lib/compose-extensions.sh scripts/lib/catalog.sh scripts/lib/extension-id.sh scripts/lib/jsonc-merge.sh scripts/lib/legacy-profile-name.sh scripts/lib/vscode-storage.sh scripts/lib/vsix-pin.sh)"
           if [[ -n "${retired}" ]]; then
-            echo "ERROR: retired v2 legacy files must not be tracked in git:" >&2
+            echo "ERROR: retired legacy files must not be tracked in git:" >&2
             printf '%s\n' "${retired}" >&2
             exit 1
           fi
@@ -64,8 +64,7 @@ jobs:
             scripts/git-hooks/pre-commit \
             scripts/tests/check-ux-symmetry.sh \
             scripts/tests/run.sh \
-            packs/rtk-terminal/scripts/rtk-init.bash \
-            modules/capabilities/rtk-terminal/scripts/rtk-init.bash; do
+            packs/rtk-terminal/scripts/rtk-init.bash; do
             /bin/bash -n "${s}"
           done
           shellcheck --exclude=SC1091 \
@@ -76,26 +75,16 @@ jobs:
             scripts/git-hooks/pre-commit \
             scripts/tests/check-ux-symmetry.sh \
             scripts/tests/run.sh \
-            packs/rtk-terminal/scripts/rtk-init.bash \
-            modules/capabilities/rtk-terminal/scripts/rtk-init.bash
+            packs/rtk-terminal/scripts/rtk-init.bash
           for s in \
             packs/rtk-terminal/scripts/rtk-init.zsh \
             packs/rtk-terminal/scripts/zsh/.zshenv \
             packs/rtk-terminal/scripts/zsh/.zprofile \
             packs/rtk-terminal/scripts/zsh/.zshrc \
-            packs/rtk-terminal/scripts/zsh/.zlogin \
-            modules/capabilities/rtk-terminal/scripts/rtk-init.zsh \
-            modules/capabilities/rtk-terminal/scripts/zsh/.zshenv \
-            modules/capabilities/rtk-terminal/scripts/zsh/.zprofile \
-            modules/capabilities/rtk-terminal/scripts/zsh/.zshrc \
-            modules/capabilities/rtk-terminal/scripts/zsh/.zlogin; do
+            packs/rtk-terminal/scripts/zsh/.zlogin; do
             zsh -n "${s}"
           done
-          for s in \
-            packs/rtk-terminal/scripts/rtk-init.fish \
-            modules/capabilities/rtk-terminal/scripts/rtk-init.fish; do
-            fish -n "${s}"
-          done
+          fish -n packs/rtk-terminal/scripts/rtk-init.fish
 
       - name: Check canonical skills mirror parity
         run: bash scripts/sync-skills.sh --check
@@ -189,7 +178,7 @@ jobs:
             fi
           fi
 
-      - name: Validate catalog, packs, modules, UX symmetry, Rust docs policy, Homebrew formula, and README matrix
+      - name: Validate catalog, packs, UX symmetry, Rust docs policy, Homebrew formula, and README matrix
         run: |
           bash scripts/validate-json.sh
           bash scripts/tests/check-ux-symmetry.sh
@@ -231,9 +220,9 @@ jobs:
           for tool in jq openssl bats fish zsh shellcheck cargo ruby; do
             command -v "${tool}" >/dev/null || { echo "missing required macOS CI tool: ${tool}" >&2; exit 1; }
           done
-          tracked_gen="$(git ls-files _merged exports 'profiles/*/extensions.json' 'profiles/*/settings.json')"
+          tracked_gen="$(git ls-files _merged exports)"
           test -z "${tracked_gen}"
-          retired="$(git ls-files scripts/.vspcli-completion.zsh scripts/.vspcli-completion.fish scripts/setup-rust-toolchain.sh scripts/setup-cpp-toolchain.sh profiles/rust/tasks.example.json)"
+          retired="$(git ls-files modules profiles scripts/.vspcli-completion.zsh scripts/.vspcli-completion.fish scripts/setup-rust-toolchain.sh scripts/setup-cpp-toolchain.sh scripts/setup-java-toolchain.sh scripts/compose-settings.sh scripts/detect-toolchain.sh scripts/export-profiles.sh scripts/import-profile.sh scripts/install-extensions.sh scripts/install-workspace.sh scripts/migrate-catalog.sh scripts/open-profiles.sh scripts/refresh-pins.sh scripts/check-extension-compatibility.sh scripts/lib/compiler.sh scripts/lib/module-resolver.sh scripts/lib/compose-extensions.sh scripts/lib/catalog.sh scripts/lib/extension-id.sh scripts/lib/jsonc-merge.sh scripts/lib/legacy-profile-name.sh scripts/lib/vscode-storage.sh scripts/lib/vsix-pin.sh)"
           test -z "${retired}"
           loc="$(wc -l < bin/vsp | tr -d ' ')"
           test "${loc}" -le 400
@@ -245,8 +234,7 @@ jobs:
             scripts/git-hooks/pre-commit \
             scripts/tests/check-ux-symmetry.sh \
             scripts/tests/run.sh \
-            packs/rtk-terminal/scripts/rtk-init.bash \
-            modules/capabilities/rtk-terminal/scripts/rtk-init.bash; do
+            packs/rtk-terminal/scripts/rtk-init.bash; do
             /bin/bash -n "${s}"
           done
           shellcheck --exclude=SC1091 \
@@ -257,26 +245,16 @@ jobs:
             scripts/git-hooks/pre-commit \
             scripts/tests/check-ux-symmetry.sh \
             scripts/tests/run.sh \
-            packs/rtk-terminal/scripts/rtk-init.bash \
-            modules/capabilities/rtk-terminal/scripts/rtk-init.bash
+            packs/rtk-terminal/scripts/rtk-init.bash
           for s in \
             packs/rtk-terminal/scripts/rtk-init.zsh \
             packs/rtk-terminal/scripts/zsh/.zshenv \
             packs/rtk-terminal/scripts/zsh/.zprofile \
             packs/rtk-terminal/scripts/zsh/.zshrc \
-            packs/rtk-terminal/scripts/zsh/.zlogin \
-            modules/capabilities/rtk-terminal/scripts/rtk-init.zsh \
-            modules/capabilities/rtk-terminal/scripts/zsh/.zshenv \
-            modules/capabilities/rtk-terminal/scripts/zsh/.zprofile \
-            modules/capabilities/rtk-terminal/scripts/zsh/.zshrc \
-            modules/capabilities/rtk-terminal/scripts/zsh/.zlogin; do
+            packs/rtk-terminal/scripts/zsh/.zlogin; do
             zsh -n "${s}"
           done
-          for s in \
-            packs/rtk-terminal/scripts/rtk-init.fish \
-            modules/capabilities/rtk-terminal/scripts/rtk-init.fish; do
-            fish -n "${s}"
-          done
+          fish -n packs/rtk-terminal/scripts/rtk-init.fish
 
       - name: Check canonical skills mirror parity
         run: bash scripts/sync-skills.sh --check
@@ -305,7 +283,7 @@ jobs:
           (cd "${EMPTY_CWD}" && "${VSP_BIN}" dev dist --out "${DIST2}")
           diff -ru "${DIST1}" "${DIST2}"
 
-      - name: Validate clean checkout (catalog, packs, modules, UX symmetry, docs policy, Homebrew formula, README matrix)
+      - name: Validate clean checkout (catalog, packs, UX symmetry, docs policy, Homebrew formula, README matrix)
         run: |
           bash scripts/validate-json.sh
           bash scripts/tests/check-ux-symmetry.sh

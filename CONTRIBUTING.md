@@ -4,7 +4,7 @@ The unified `vsp` CLI and composition engine live in `crates/vsp/`. Install Rust
 
 ## Edit source definitions
 
-Edit the canonical v3 source definitions below. Legacy `modules/`, `profiles/`, and `catalog/*.json` trees remain in the repository only for legacy BATS compatibility suites.
+Edit the canonical v3 source definitions below. The legacy `modules/` and `profiles/` source mirrors and Bash compiler scripts are retired; `packs/`, `presets.jsonc`, `catalog/`, and `vsp.lock.json` are the sole sources of truth.
 
 | Change | Source |
 | --- | --- |
@@ -63,7 +63,7 @@ fish -n packs/rtk-terminal/scripts/rtk-init.fish
 
 ## Prepare a change
 
-1. Stage source and test changes. Leave `_merged/`, `exports/`, `dist/`, and `profiles/*/{extensions,settings}.json` outside the commit.
+1. Stage source and test changes. Leave `_merged/`, `exports/`, and `dist/` outside the commit, and never re-introduce retired `modules/` or `profiles/` directories.
 2. If a pack or preset change moves golden digests, inspect the per-preset key diff with `./target/release/vsp --catalog . dev golden --check` (or `cargo run --quiet --bin vsp -- --catalog . dev golden --check`), regenerate `crates/vsp/tests/fixtures/v2_1_golden_sha256.json` and `crates/vsp/tests/fixtures/v2_1_golden_baseline.json` atomically with `./target/release/vsp --catalog . dev golden --write`, re-run `--check`, and list the moved presets in `CHANGELOG.md`.
 3. If `catalog/policy.jsonc` (`vscodeVersion`) or any pinned version in `vsp.lock.json` changes, regenerate `catalog/settings-inventory.json` atomically from the baseline VS Code app bundle and locked extension manifests with `./target/release/vsp --catalog . dev inventory --write` (passing `--fetch-manifests` or `--extensions-dir <DIR>` when locked versions are not installed locally), re-run `./target/release/vsp --catalog . dev inventory --check`, and re-run `vsp dev validate` on both the on-disk (`--catalog .`) and embedded catalogs. Never hand-edit `catalog/settings-inventory.json`; both loaders reject tampered `contentSha256` digests offline.
 4. If `dev docs --check` reports drift, regenerate the marked sections with `./target/release/vsp --catalog . dev docs --write` (or `cargo run --quiet --bin vsp -- --catalog . dev docs --write`) and re-run `--check`.
